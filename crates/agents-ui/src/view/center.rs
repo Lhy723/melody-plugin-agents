@@ -29,7 +29,18 @@ impl AgentsView {
         if dirty {
             header.push(badge("未保存", ColorToken::Warning));
         }
-        header.push(save_button(scope, self.open_file.is_some()));
+        // 只读文件（大文件 / 非 UTF-8）不允许保存：按钮禁用，tooltip 说明原因。
+        let save_enabled = self
+            .open_file
+            .as_ref()
+            .map(|file| !file.is_read_only())
+            .unwrap_or(false);
+        let save_tooltip = match &self.open_file {
+            None => "没有打开的文件".to_string(),
+            Some(file) if file.is_read_only() => file.read_only_reason(),
+            Some(_) => "写回磁盘".to_string(),
+        };
+        header.push(save_button(scope, save_enabled, &save_tooltip));
         header.push(small_button(
             &format!("{scope}-quicklook"),
             "预览",
@@ -120,11 +131,8 @@ impl AgentsView {
                 Spacing::Xs,
                 vec![
                     alert(
-                        "文件较大，只读展示",
-                        Some(format!(
-                            "宿主可编辑文本上限是 {} 字符，完整内容请用「预览」查看。",
-                            EDITABLE_CHAR_LIMIT
-                        )),
+                        "只读展示",
+                        Some(file.read_only_reason()),
                         ColorToken::Warning,
                     ),
                     ViewNode::Widget {
@@ -228,15 +236,15 @@ fn code_props(file: &OpenFileVm, limit: usize) -> serde_json::Value {
 /// 「可编辑上限」在调用点读起来像同一件事）。
 const READ_ONLY_CHARS: usize = EDITABLE_CHAR_LIMIT;
 
-/// 保存按钮：没有打开文件时禁用。
-fn save_button(scope: &str, enabled: bool) -> ViewNode {
+/// 保存按钮：没有打开文件 / 文件只读时禁用，tooltip 说明原因。
+fn save_button(scope: &str, enabled: bool, tooltip: &str) -> ViewNode {
     ViewNode::Button {
         id: format!("{scope}-save-file"),
         label: "保存".to_string(),
         style: ButtonStyle::Secondary,
         disabled: !enabled,
         icon: Some("save".to_string()),
-        tooltip: Some("写回磁盘".to_string()),
+        tooltip: Some(tooltip.to_string()),
         loading: false,
         size: ControlSize::Sm,
     }

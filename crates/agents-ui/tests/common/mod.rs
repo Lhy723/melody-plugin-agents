@@ -467,6 +467,9 @@ pub fn fixture() -> AgentsView {
             language: "rust".to_string(),
             content: "fn main() {}\n".to_string(),
             dirty: false,
+            editable: true,
+            notice: String::new(),
+            truncated: false,
         },
     });
     view.apply(ViewUpdate::DiffUpdated { diff: diff() });

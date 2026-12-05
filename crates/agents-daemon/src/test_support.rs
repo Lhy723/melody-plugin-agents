@@ -89,6 +89,7 @@ impl TestRig {
             delegations: Delegations::new(),
             message_pages: Arc::new(Mutex::new(BTreeMap::new())),
             file_tabs: crate::file_tabs::FileTabs::new(),
+            open_files: crate::open_files::OpenFiles::new(),
         };
         Ok(Self {
             services,

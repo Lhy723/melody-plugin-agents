@@ -33,6 +33,7 @@ pub mod effects;
 pub mod env;
 pub mod file_tabs;
 pub mod files;
+pub mod open_files;
 pub mod paths;
 pub mod pty;
 pub mod settings;

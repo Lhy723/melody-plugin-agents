@@ -325,7 +325,15 @@ pub struct FileNodeVm {
     pub children: Vec<FileNodeVm>,
 }
 
+/// 旧 daemon 不带 `editable` 字段：默认按可编辑处理，保持兼容。
+fn editable_by_default() -> bool {
+    true
+}
+
 /// 当前打开的文件。
+///
+/// `Default` 表示「没有打开文件」（`editable=false`）；反序列化时缺省
+/// `editable` 由 [`editable_by_default`] 补成 `true`，两者语义不同。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpenFileVm {
     /// 路径。
@@ -339,14 +347,37 @@ pub struct OpenFileVm {
     /// 是否有未保存改动。
     #[serde(default)]
     pub dirty: bool,
+    /// daemon 判定是否允许编辑保存（大文件 / 非 UTF-8 为 `false`）。
+    ///
+    /// `serde` 默认 `true`：旧版本 daemon 的 `FileContent` 里没有这个字段，
+    /// 不能因为升级 UI 就把正常文件全变成只读。
+    #[serde(default = "editable_by_default")]
+    pub editable: bool,
+    /// 只读原因（「文件过大，仅显示前 16 KiB（只读）」之类）；可编辑时为空。
+    #[serde(default)]
+    pub notice: String,
+    /// 内容是否被截断（只展示前 16 KiB）。
+    #[serde(default)]
+    pub truncated: bool,
 }
 
 impl OpenFileVm {
     /// 宿主编辑器（`Textarea` / `Input`）与 `code-view` 都只接受 16 KiB 字符。
     ///
     /// 超过就只能只读展示：硬塞进可编辑控件会被宿主校验直接拒绝整棵树。
+    /// daemon 显式标了 `editable=false`（大文件 / 非 UTF-8）时同样只读 ——
+    /// 那类内容截断过，保存回去会覆盖掉文件尾部。
     pub fn is_read_only(&self) -> bool {
-        self.content.chars().count() > EDITABLE_CHAR_LIMIT
+        !self.editable || self.content.chars().count() > EDITABLE_CHAR_LIMIT
+    }
+
+    /// 只读原因（没有 `notice` 时给一句兜底文案）。
+    pub fn read_only_reason(&self) -> String {
+        if !self.notice.is_empty() {
+            self.notice.clone()
+        } else {
+            "当前文件只读，无法保存".to_string()
+        }
     }
 }
 
@@ -1114,12 +1145,45 @@ mod tests {
     #[test]
     fn editable_files_stop_at_the_host_text_limit() {
         let mut file = OpenFileVm {
+            editable: true,
             content: "a".repeat(EDITABLE_CHAR_LIMIT),
             ..OpenFileVm::default()
         };
         assert!(!file.is_read_only());
         file.content.push('b');
         assert!(file.is_read_only());
+    }
+
+    #[test]
+    fn daemon_read_only_flag_wins_over_content_length() {
+        let file = OpenFileVm {
+            editable: false,
+            content: "short".to_string(),
+            notice: "文件过大，仅显示前 16 KiB（只读）".to_string(),
+            ..OpenFileVm::default()
+        };
+        assert!(file.is_read_only());
+        assert_eq!(file.read_only_reason(), "文件过大，仅显示前 16 KiB（只读）");
+    }
+
+    #[test]
+    fn legacy_file_content_without_editable_stays_editable() {
+        let json = r#"{
+            "type": "file_content",
+            "file": {
+                "path": "/repo/a.rs",
+                "language": "rust",
+                "content": "fn a() {}",
+                "dirty": false
+            }
+        }"#;
+        let update: crate::ViewUpdate =
+            serde_json::from_str(json).unwrap_or_else(|error| panic!("旧载荷必须能解析：{error}"));
+        let crate::ViewUpdate::FileContent { file } = update else {
+            panic!("必须是 FileContent");
+        };
+        assert!(file.editable, "旧 daemon 不带 editable 时应默认可编辑");
+        assert!(!file.is_read_only());
     }
 
     #[test]

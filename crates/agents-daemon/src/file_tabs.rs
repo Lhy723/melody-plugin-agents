@@ -141,7 +141,7 @@ async fn persist(services: &Services, workspace_id: &str, tabs: &[String]) {
     }
 }
 
-/// 读一个文件并推给 UI（内容 + 语言高亮信息）。
+/// 读一个文件并推给 UI（内容 + 语言高亮信息 + 只读标记）。
 async fn push_file(services: &Services, context: &EffectContext, path: &str) {
     let guard = Guard::new(&context.authorized_dirs);
     let resolved = match guard.read_file(path) {
@@ -151,29 +151,10 @@ async fn push_file(services: &Services, context: &EffectContext, path: &str) {
             return;
         }
     };
-    let language = files::language_for(&resolved);
-    let display = resolved.to_string_lossy().to_string();
-    let read = crate::blocking(move || {
-        let (text, _truncated) =
-            files::read_text_limited(&resolved).map_err(|error| error.to_string())?;
-        Ok(text)
-    })
-    .await;
-    match read {
-        Ok(content) => {
-            services
-                .update(ViewUpdate::FileContent {
-                    file: OpenFileVm {
-                        path: display,
-                        language,
-                        content,
-                        dirty: false,
-                    },
-                })
-                .await;
-        }
-        Err(error) => services.error(format!("读取文件失败：{error}")).await,
-    }
+    let Some(opened) = crate::open_files::read(services, &resolved).await else {
+        return;
+    };
+    crate::open_files::publish(services, &resolved, opened).await;
 }
 
 /// 推一次标签条（整体替换）。
@@ -204,6 +185,11 @@ pub async fn open(services: &Services, context: &EffectContext, path: &str) {
         }
     };
     let display = resolved.to_string_lossy().to_string();
+    // 规则 1：先按「打开规则」读一遍。超过 5 MiB / 不可读时直接拒绝，
+    // 不登记标签 —— 否则标签条里会出现一个永远打不开的条目。
+    let Some(opened) = crate::open_files::read(services, &resolved).await else {
+        return;
+    };
     let mut state = match load_state(services, &workspace_id).await {
         Ok(state) => state,
         Err(error) => {
@@ -226,7 +212,7 @@ pub async fn open(services: &Services, context: &EffectContext, path: &str) {
     services.file_tabs.set(&workspace_id, state.clone());
     persist(services, &workspace_id, &state.tabs).await;
     push_tabs(services, &state).await;
-    push_file(services, context, &display).await;
+    crate::open_files::publish(services, &resolved, opened).await;
 }
 
 /// 切换到一个已经打开的标签并重读内容。
@@ -291,6 +277,8 @@ pub async fn close(services: &Services, context: &EffectContext, path: &str) {
         return;
     };
     state.tabs.remove(index);
+    // 关掉标签 = 不再「打开」：之后的保存请求必须重新打开文件。
+    services.open_files.forget(path);
     let was_active = state.active.as_deref() == Some(path);
     if was_active || state.active.is_none() {
         state.active = state
@@ -321,8 +309,8 @@ pub async fn close(services: &Services, context: &EffectContext, path: &str) {
 
 /// 按数据库里的 `open_tabs` 重建标签（启动、切工作区时调用）。
 ///
-/// 缺失的文件跳过并点名；列表因此发生变化时回写数据库，避免每次启动都重复
-/// 报告同一批已经不存在的文件。
+/// 缺失 / 超过 5 MiB 的文件跳过并分别点名；列表因此发生变化时回写数据库，
+/// 避免每次启动都重复报告同一批已经不存在的文件。
 pub async fn restore(services: &Services, workspace_id: &str) {
     let state = match load_state(services, workspace_id).await {
         Ok(state) => state,
@@ -338,12 +326,23 @@ pub async fn restore(services: &Services, workspace_id: &str) {
     let guard = Guard::new(&services.authorized_dirs());
     let mut kept: Vec<String> = Vec::new();
     let mut missing: Vec<String> = Vec::new();
+    let mut oversized: Vec<String> = Vec::new();
     for path in &state.tabs {
         match guard.read_file(path) {
             Ok(resolved) => {
-                let display = resolved.to_string_lossy().to_string();
-                if !kept.contains(&display) {
-                    kept.push(display);
+                // 规则 4：恢复也要过「打开规则」，超限文件不塞回标签条。
+                let target = resolved.clone();
+                match crate::blocking(move || files::inspect(&target)).await {
+                    Ok(_) => {
+                        let display = resolved.to_string_lossy().to_string();
+                        if !kept.contains(&display) {
+                            kept.push(display);
+                        }
+                    }
+                    Err(error) if error == files::TOO_LARGE_NOTICE => {
+                        oversized.push(path.clone());
+                    }
+                    Err(_) => missing.push(path.clone()),
                 }
             }
             Err(_) => missing.push(path.clone()),
@@ -378,29 +377,32 @@ pub async fn restore(services: &Services, workspace_id: &str) {
             ))
             .await;
     }
+    if !oversized.is_empty() {
+        let names: Vec<String> = oversized
+            .iter()
+            .take(3)
+            .map(|path| agents_ui::file_name(path))
+            .collect();
+        let more = if oversized.len() > names.len() {
+            format!(" 等 {} 个", oversized.len())
+        } else {
+            String::new()
+        };
+        services
+            .error(format!(
+                "以下标签超过 5 MiB，已跳过：{}{more}",
+                names.join("、")
+            ))
+            .await;
+    }
     if kept.len() != state.tabs.len() {
         persist(services, workspace_id, &kept).await;
     }
     if let Some(path) = active {
         let digests = Guard::new(&services.authorized_dirs());
         if let Ok(resolved) = digests.read_file(&path) {
-            let language = files::language_for(&resolved);
-            let display = resolved.to_string_lossy().to_string();
-            let read = crate::blocking(move || {
-                files::read_text_limited(&resolved).map_err(|error| error.to_string())
-            })
-            .await;
-            if let Ok((content, _)) = read {
-                services
-                    .update(ViewUpdate::FileContent {
-                        file: OpenFileVm {
-                            path: display,
-                            language,
-                            content,
-                            dirty: false,
-                        },
-                    })
-                    .await;
+            if let Some(opened) = crate::open_files::read(services, &resolved).await {
+                crate::open_files::publish(services, &resolved, opened).await;
             }
         }
     }

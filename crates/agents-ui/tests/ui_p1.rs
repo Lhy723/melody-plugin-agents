@@ -285,6 +285,9 @@ fn file_content_registers_a_tab_and_the_tree_click_opens_one() {
             language: "markdown".to_string(),
             content: "# 说明".to_string(),
             dirty: false,
+            editable: true,
+            notice: String::new(),
+            truncated: false,
         },
     });
     let tree = rendered(&view);
@@ -338,6 +341,9 @@ fn file_content_patches_the_tab_strip_in_place() {
             language: "markdown".to_string(),
             content: "# 说明".to_string(),
             dirty: false,
+            editable: true,
+            notice: String::new(),
+            truncated: false,
         },
     });
     assert!(!view.take_full_render(), "内容到达不该退化成整树重发");
@@ -352,6 +358,155 @@ fn file_content_patches_the_tab_strip_in_place() {
     assert!(
         find(&tree, "file-tab-1").is_some(),
         "新文件的标签要立刻出现"
+    );
+}
+
+#[test]
+fn read_only_file_disables_save_and_explains_why() {
+    let mut view = fixture();
+    open_tab(&mut view, "right-tabs", "right-tab-code");
+    view.apply(ViewUpdate::FileContent {
+        file: agents_ui::OpenFileVm {
+            path: "/repo/big.txt".to_string(),
+            language: "text".to_string(),
+            content: "a".repeat(16 * 1024),
+            dirty: false,
+            editable: false,
+            notice: "文件过大，仅显示前 16 KiB（只读）".to_string(),
+            truncated: true,
+        },
+    });
+    let tree = rendered(&view);
+    assert!(
+        button_disabled(&tree, "right-save-file"),
+        "只读文件的保存按钮必须禁用"
+    );
+    assert_eq!(
+        button_tooltip(&tree, "right-save-file"),
+        "文件过大，仅显示前 16 KiB（只读）",
+        "tooltip 要说明为什么不能保存"
+    );
+    assert!(
+        find(&tree, "right-file-editor").is_none(),
+        "只读文件不能出现在可编辑 Textarea 里"
+    );
+    assert!(
+        find(&tree, "right-code-view").is_some(),
+        "只读文件要用 code-view 展示"
+    );
+    let text = flat_text(&tree);
+    assert!(
+        text.contains("文件过大，仅显示前 16 KiB（只读）"),
+        "只读原因要在页面上可见：{text}"
+    );
+
+    // 即使过期事件把点击送进来，也不能产出保存意图。
+    let effects = view.handle(click("right-save-file"));
+    assert!(
+        !effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::SaveFile { .. })),
+        "只读时不能发 SaveFile：{effects:?}"
+    );
+}
+
+#[test]
+fn a_failed_open_leaves_the_code_pane_out_of_loading() {
+    let mut view = fixture();
+    // 默认右抽屉在「文件」页：先点树，再切到代码页观察加载态。
+    let tree = rendered(&view);
+    // 找到 README.md 的树节点 id（fixture 的文件树里一定存在）。
+    let target = {
+        let files = some(find(&tree, "right-file-tree"), "文件树");
+        let ViewNode::Tree { nodes, .. } = files else {
+            panic!("文件页必须是 Tree");
+        };
+        let mut stack: Vec<&agents_protocol::TreeNode> = nodes.iter().collect();
+        let mut target = None;
+        while let Some(node) = stack.pop() {
+            if node.label == "README.md" {
+                target = Some(node.id.clone());
+            }
+            for child in &node.children {
+                stack.push(child);
+            }
+        }
+        some(target, "README.md 的树节点")
+    };
+    let effects = view.handle(UiEvent::TreeNodeSelected {
+        id: "right-file-tree".to_string(),
+        node_id: target,
+    });
+    assert!(
+        effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::OpenFile { .. })),
+        "点文件要请求打开：{effects:?}"
+    );
+    open_tab(&mut view, "right-tabs", "right-tab-code");
+    rendered(&view);
+
+    // daemon 拒绝打开（例如超过 5 MiB）：加载态必须结束，代码面板要重绘。
+    let ops = view.apply(ViewUpdate::Error {
+        message: "文件超过 5 MiB，已拒绝打开".to_string(),
+    });
+    assert!(
+        ops.iter().any(|op| matches!(
+            op,
+            agents_ui::ViewPatchOp::ReplaceNode { id, .. } if id == "right-code-pane"
+        )),
+        "打开失败后要把代码面板从骨架屏换回来：{ops:?}"
+    );
+    let tree = rendered(&view);
+    assert!(
+        find(&tree, "right-code-view").is_some() || find(&tree, "right-file-editor").is_some(),
+        "失败后应回到内容 / 空态，而不是一直停在骨架屏"
+    );
+}
+
+#[test]
+fn file_saved_keeps_the_editor_enabled_and_clears_dirty() {
+    let mut view = fixture();
+    open_tab(&mut view, "right-tabs", "right-tab-code");
+    view.apply(ViewUpdate::FileContent {
+        file: agents_ui::OpenFileVm {
+            path: "/repo/src/main.rs".to_string(),
+            language: "rust".to_string(),
+            content: "fn main() {}\n".to_string(),
+            dirty: false,
+            editable: true,
+            notice: String::new(),
+            truncated: false,
+        },
+    });
+    let effects = view.handle(UiEvent::TextareaChanged {
+        id: "right-file-editor".to_string(),
+        value: "fn main() { /* 改过 */ }\n".to_string(),
+    });
+    assert!(effects.is_empty(), "输入不该有副作用");
+    let tree = rendered(&view);
+    assert!(
+        !button_disabled(&tree, "right-save-file"),
+        "可编辑文件的保存按钮必须可用"
+    );
+    assert!(flat_text(&tree).contains("未保存"), "改过之后要有脏标记");
+
+    let effects = view.handle(click("right-save-file"));
+    assert!(
+        matches!(effects.as_slice(), [Effect::SaveFile { .. }]),
+        "保存按钮必须发 SaveFile：{effects:?}"
+    );
+    view.apply(ViewUpdate::FileSaved {
+        path: "/repo/src/main.rs".to_string(),
+    });
+    let tree = rendered(&view);
+    assert!(
+        !button_disabled(&tree, "right-save-file"),
+        "FileSaved 之后必须继续可编辑、可保存"
+    );
+    assert!(
+        !flat_text(&tree).contains("未保存"),
+        "FileSaved 之后脏标记要消失"
     );
 }
 

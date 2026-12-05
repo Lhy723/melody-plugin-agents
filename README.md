@@ -17,3 +17,12 @@
 | [03-MELODY-PLUGIN-SYSTEM-UPGRADE-SPEC.md](docs/03-MELODY-PLUGIN-SYSTEM-UPGRADE-SPEC.md) | 宿主通信与组件契约真源（逐字段对齐 `melody-alpha` `220a034` 源码） |
 | [04-IMPLEMENTATION-ROADMAP.md](docs/04-IMPLEMENTATION-ROADMAP.md) | `melody-plugin-agents` 终态 Workspace 架构、SQLite Schema、页面结构与垂直交付计划 |
 | [05-AGENT-EXECUTION-PROMPT.md](docs/05-AGENT-EXECUTION-PROMPT.md) | 可直接交给调度 Agent 的完整终态实现提示词 |
+| [08-DELIVERY-STATUS.md](docs/08-DELIVERY-STATUS.md) | 交付状态、18 域判定、安装验收步骤与下一版清单 |
+
+## 当前状态与已知边界
+
+- **基线**：`99a8710` + 本轮 `fix: 封死大文件截断保存的数据损坏路径并补交付状态文档`（哈希见 `git log -1`），版本 `0.1.0`；`cargo test --workspace` 为 845 passed / 0 failed / 4 ignored，fmt / clippy / test / package 四条门禁全绿。
+- **产物**：`dist/melody.agents-0.1.0-aarch64-apple-darwin.zip`（4,414,999 B，sha256 `14909b43…`），进程级冒烟 13/13。
+- **18 域**：按「关键行为」口径 6 PASS / 12 PARTIAL / 0 FAIL；按 docs/07 严格口径 0 PASS / 18 PARTIAL / 0 FAIL。完整状态见 [08-DELIVERY-STATUS.md](docs/08-DELIVERY-STATUS.md)。
+- **已知边界**：未做真实宿主 GUI 安装验收；Browser 的 DOM/console/截图与 CUA 后端未实现；IM 渠道（Telegram/飞书/企微）未接线；MCP Registry 搜索/权限预览未实现；Windows 包未构建；大文件编辑已改为 >16 KiB 只读、>5 MiB 拒绝、保存前检测外部修改（详见 08 §六.6），行分页仍未实现。
+- **发版**：未 push、未打 tag、未构建 Windows 包；发版前需补真实宿主 GUI 验收。

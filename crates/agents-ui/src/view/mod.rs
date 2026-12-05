@@ -1505,11 +1505,15 @@ impl AgentsView {
                 }
             }
             CENTER_SAVE_FILE | RIGHT_SAVE_FILE => {
+                // 只读文件（大文件 / 非 UTF-8）一律不发保存意图：宿主理论上
+                // 点不到禁用按钮，但过期帧 / 脚本事件仍可能把点击送进来。
                 if let Some(file) = &self.open_file {
-                    effects.push(Effect::SaveFile {
-                        path: file.path.clone(),
-                        content: file.content.clone(),
-                    });
+                    if !file.is_read_only() {
+                        effects.push(Effect::SaveFile {
+                            path: file.path.clone(),
+                            content: file.content.clone(),
+                        });
+                    }
                 }
             }
             CENTER_QUICKLOOK | RIGHT_QUICKLOOK => {
@@ -3059,6 +3063,12 @@ impl AgentsView {
                 self.replace_notices(&mut ops);
             }
             ViewUpdate::Error { message } => {
+                // 打开文件失败（例如超过 5 MiB 被拒）时不能一直停在骨架屏：
+                // 清掉加载态，把代码面板换回空态 / 上一次内容。
+                if self.file_loading {
+                    self.file_loading = false;
+                    self.replace_code_panes(&mut ops);
+                }
                 self.last_error = Some(message.clone());
                 self.notices.push(NoticeVm {
                     level: NoticeLevel::Danger,

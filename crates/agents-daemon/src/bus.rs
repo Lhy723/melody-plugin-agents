@@ -216,6 +216,8 @@ pub struct Services {
     pub message_pages: Arc<Mutex<BTreeMap<String, u32>>>,
     /// 每个工作区打开中的文件标签（内存态，DB 里另有一份持久化）。
     pub file_tabs: crate::file_tabs::FileTabs,
+    /// 已打开文件的磁盘快照（保存时用来挡「未打开 / 只读 / 外部修改」）。
+    pub open_files: crate::open_files::OpenFiles,
 }
 
 impl Services {

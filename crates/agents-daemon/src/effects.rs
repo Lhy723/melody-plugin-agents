@@ -34,7 +34,7 @@ use agents_runtime::office::{OfficePreview, SystemCommandRunner};
 use agents_runtime::skills::{ConflictPolicy as SkillConflict, SkillsRegistry};
 use agents_runtime::todos::{TodoMerger, TodoStatus as RuntimeTodoStatus};
 use agents_runtime::webdav::{WebDavClient, WebDavConfig};
-use agents_ui::{DiffVm, Effect, OpenFileVm, ViewUpdate};
+use agents_ui::{DiffVm, Effect, ViewUpdate};
 
 use crate::adapters;
 use crate::app::EffectContext;
@@ -1206,29 +1206,10 @@ async fn open_file(services: &Services, context: &EffectContext, path: &str) {
             return;
         }
     };
-    let language = files::language_for(&resolved);
-    let display = resolved.to_string_lossy().to_string();
-    let read = crate::blocking(move || {
-        let (text, _truncated) =
-            files::read_text_limited(&resolved).map_err(|error| error.to_string())?;
-        Ok(text)
-    })
-    .await;
-    match read {
-        Ok(content) => {
-            services
-                .update(ViewUpdate::FileContent {
-                    file: OpenFileVm {
-                        path: display,
-                        language,
-                        content,
-                        dirty: false,
-                    },
-                })
-                .await;
-        }
-        Err(error) => services.error(format!("读取文件失败：{error}")).await,
-    }
+    let Some(opened) = crate::open_files::read(services, &resolved).await else {
+        return;
+    };
+    crate::open_files::publish(services, &resolved, opened).await;
 }
 
 async fn save_file(services: &Services, context: &EffectContext, path: &str, content: &str) {
@@ -1240,24 +1221,43 @@ async fn save_file(services: &Services, context: &EffectContext, path: &str, con
             return;
         }
     };
+    let display = resolved.to_string_lossy().to_string();
+    // 规则 2.1：必须「已打开」且「可编辑」才能写回。
+    let Some(entry) = services.open_files.get(&display) else {
+        services
+            .error(format!(
+                "文件未打开，已拒绝保存：请先打开 `{}` 再编辑",
+                agents_ui::file_name(&display)
+            ))
+            .await;
+        return;
+    };
+    if !entry.editable {
+        let reason = if entry.notice.is_empty() {
+            "当前文件是只读的".to_string()
+        } else {
+            entry.notice.clone()
+        };
+        services.error(format!("{reason}，已拒绝保存")).await;
+        return;
+    }
     let bytes = content.as_bytes().to_vec();
     let target = resolved.clone();
-    let written = crate::blocking(move || {
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-        }
-        std::fs::write(&target, bytes).map_err(|error| error.to_string())
-    })
-    .await;
+    let meta = entry.meta;
+    let written = crate::blocking(move || files::verify_and_write(&target, meta, &bytes)).await;
     match written {
-        Ok(()) => {
+        Ok(meta) => {
+            // 规则 2.5：用新的 mtime/size 覆盖基准，下一次保存继续可用。
             services
-                .update(ViewUpdate::FileSaved {
-                    path: resolved.to_string_lossy().to_string(),
-                })
+                .open_files
+                .remember(&display, meta, true, String::new());
+            services
+                .update(ViewUpdate::FileSaved { path: display })
                 .await;
         }
-        Err(error) => services.error(format!("保存文件失败：{error}")).await,
+        // `verify_and_write` 的所有错误都已经是面向用户的中文原因（外部修改 /
+        // 超过 16 KiB / 非 UTF-8 / IO），原样透出，不再套一层前缀。
+        Err(error) => services.error(error).await,
     }
 }
 
@@ -6929,6 +6929,460 @@ mod p1_tests {
         assert!(message.contains("未能恢复"), "缺失标签要说明：{message}");
         assert!(message.contains("gone.md"), "缺失清单要点名：{message}");
         // 回写：数据库里只剩存在的那个。
+        let row = rig
+            .services
+            .repos
+            .workspaces
+            .get(&workspace.id)?
+            .ok_or("工作区不见了")?;
+        assert_eq!(row.open_tabs(), vec![keep.to_string_lossy().to_string()]);
+        Ok(())
+    }
+
+    // ── 大文件截断 / 外部修改（安全红线） ───────────────────────────
+
+    fn file_content(updates: &[ViewUpdate]) -> Option<agents_ui::OpenFileVm> {
+        updates.iter().rev().find_map(|update| match update {
+            ViewUpdate::FileContent { file } if !file.path.is_empty() => Some(file.clone()),
+            _ => None,
+        })
+    }
+
+    fn saved_paths(updates: &[ViewUpdate]) -> Vec<String> {
+        updates
+            .iter()
+            .filter_map(|update| match update {
+                ViewUpdate::FileSaved { path } => Some(path.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn open_effect(path: &Path) -> Effect {
+        Effect::OpenFile {
+            path: path.to_string_lossy().to_string(),
+        }
+    }
+
+    fn save_effect(path: &Path, content: &str) -> Effect {
+        Effect::SaveFile {
+            path: path.to_string_lossy().to_string(),
+            content: content.to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_twenty_kib_file_opens_read_only_and_save_is_refused() -> TestResult {
+        let mut rig = TestRig::new()?;
+        let ctx = context(&rig);
+        let path = rig.authorized.path().join("big.txt");
+        let original = "a".repeat(20 * 1024);
+        write_file(&path, &original)?;
+
+        execute(&rig.services, &ctx, open_effect(&path)).await;
+        let updates = rig.updates();
+        let file = file_content(&updates).ok_or("20 KiB 文件应当推 FileContent")?;
+        assert!(!file.editable, "超过 16 KiB 必须是只读");
+        assert!(file.truncated, "截断标记要说清楚");
+        assert_eq!(file.notice, crate::files::TRUNCATED_NOTICE);
+        assert_eq!(file.content.len(), 16 * 1024, "只展示前 16 KiB");
+        assert!(
+            rig.services.open_files.get(&file.path).is_some(),
+            "打开成功要登记快照（哪怕只读）"
+        );
+
+        execute(
+            &rig.services,
+            &ctx,
+            save_effect(Path::new(&file.path), "篡改"),
+        )
+        .await;
+        let updates = rig.updates();
+        assert!(
+            errors(&updates).contains("拒绝保存"),
+            "只读文件保存必须被拒：{}",
+            errors(&updates)
+        );
+        assert!(saved_paths(&updates).is_empty(), "不该回 FileSaved");
+        assert_eq!(
+            std::fs::read(&path)?,
+            original.as_bytes(),
+            "磁盘字节一个都不能变"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_six_mib_file_is_refused_without_content() -> TestResult {
+        let mut rig = TestRig::new()?;
+        let ctx = context(&rig);
+        let path = rig.authorized.path().join("huge.bin");
+        let file = std::fs::File::create(&path)?;
+        file.set_len(6 * 1024 * 1024)?;
+        drop(file);
+
+        execute(&rig.services, &ctx, open_effect(&path)).await;
+        let updates = rig.updates();
+        let message = errors(&updates);
+        assert!(
+            message.contains(crate::files::TOO_LARGE_NOTICE),
+            "必须原样给出 5 MiB 拒绝原因：{message}"
+        );
+        assert!(file_content(&updates).is_none(), "拒绝打开时不能推任何内容");
+        assert!(
+            rig.services
+                .open_files
+                .get(&path.to_string_lossy())
+                .is_none(),
+            "拒绝打开的文件不能登记"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn non_utf8_files_are_read_only_and_cannot_be_saved() -> TestResult {
+        let mut rig = TestRig::new()?;
+        let ctx = context(&rig);
+        let path = rig.authorized.path().join("bin.dat");
+        let original: [u8; 4] = [0xff, 0xfe, b'h', b'i'];
+        std::fs::write(&path, original)?;
+
+        execute(&rig.services, &ctx, open_effect(&path)).await;
+        let updates = rig.updates();
+        let file = file_content(&updates).ok_or("非 UTF-8 文件仍应只读展示")?;
+        assert!(!file.editable);
+        assert_eq!(file.notice, crate::files::NON_UTF8_NOTICE);
+
+        execute(
+            &rig.services,
+            &ctx,
+            save_effect(Path::new(&file.path), "乱码"),
+        )
+        .await;
+        let updates = rig.updates();
+        assert!(
+            errors(&updates).contains("拒绝保存"),
+            "非 UTF-8 文件保存必须被拒：{}",
+            errors(&updates)
+        );
+        assert_eq!(std::fs::read(&path)?, original, "磁盘字节不能变");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn saving_a_small_file_keeps_content_and_permissions() -> TestResult {
+        let mut rig = TestRig::new()?;
+        let ctx = context(&rig);
+        let path = rig.authorized.path().join("note.md");
+        write_file(&path, "旧内容")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut permissions = std::fs::metadata(&path)?.permissions();
+            permissions.set_mode(0o640);
+            std::fs::set_permissions(&path, permissions)?;
+        }
+
+        execute(&rig.services, &ctx, open_effect(&path)).await;
+        let updates = rig.updates();
+        let file = file_content(&updates).ok_or("小文件应当打开")?;
+        assert!(file.editable, "正常文本文件必须可编辑");
+        assert!(!file.truncated);
+        assert!(file.notice.is_empty());
+
+        execute(
+            &rig.services,
+            &ctx,
+            save_effect(Path::new(&file.path), "新内容\n第二行"),
+        )
+        .await;
+        let updates = rig.updates();
+        assert_eq!(
+            saved_paths(&updates),
+            vec![file.path.clone()],
+            "保存成功要回 FileSaved：{}",
+            errors(&updates)
+        );
+        assert_eq!(std::fs::read_to_string(&path)?, "新内容\n第二行");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&path)?.permissions().mode() & 0o777,
+                0o640,
+                "原子写必须保留原权限"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn saving_after_external_modification_is_refused() -> TestResult {
+        let mut rig = TestRig::new()?;
+        let ctx = context(&rig);
+        let path = rig.authorized.path().join("note.md");
+        write_file(&path, "原始")?;
+        execute(&rig.services, &ctx, open_effect(&path)).await;
+        let file = file_content(&rig.updates()).ok_or("应当打开")?;
+
+        // 外部改动：内容 + mtime 都变（显式把 mtime 推到未来，避免文件系统
+        // 时间精度让两次写入看起来一样）。
+        write_file(&path, "外部版本")?;
+        {
+            use std::time::{Duration, SystemTime};
+            let handle = std::fs::OpenOptions::new().write(true).open(&path)?;
+            let future = SystemTime::now() + Duration::from_secs(120);
+            handle.set_modified(future)?;
+        }
+
+        execute(
+            &rig.services,
+            &ctx,
+            save_effect(Path::new(&file.path), "我的版本"),
+        )
+        .await;
+        let updates = rig.updates();
+        let message = errors(&updates);
+        assert!(
+            message.contains("文件已被外部修改，请重新打开后再保存"),
+            "外部修改必须指向明确原因：{message}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path)?,
+            "外部版本",
+            "磁盘必须保留外部版本"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn saving_a_file_that_was_never_opened_is_refused() -> TestResult {
+        let mut rig = TestRig::new()?;
+        let ctx = context(&rig);
+        let path = rig.authorized.path().join("note.md");
+        write_file(&path, "原文")?;
+
+        execute(&rig.services, &ctx, save_effect(&path, "直接覆盖")).await;
+        let updates = rig.updates();
+        assert!(
+            errors(&updates).contains("未打开"),
+            "未打开的文件必须拒绝：{}",
+            errors(&updates)
+        );
+        assert_eq!(std::fs::read_to_string(&path)?, "原文");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn saving_outside_the_authorized_roots_is_refused() -> TestResult {
+        let mut rig = TestRig::new()?;
+        let ctx = context(&rig);
+        let outside = tempfile::tempdir()?;
+        let path = outside.path().join("secret.md");
+        write_file(&path, "机密")?;
+
+        execute(&rig.services, &ctx, save_effect(&path, "篡改")).await;
+        let updates = rig.updates();
+        assert!(
+            errors(&updates).contains("拒绝写入"),
+            "授权目录外必须拒绝：{}",
+            errors(&updates)
+        );
+        assert_eq!(std::fs::read_to_string(&path)?, "机密");
+
+        // `..` 逃逸：词法层就该被拦下，连磁盘都不用碰。
+        let escape = format!("{}/../escape.md", rig.authorized.path().display());
+        execute(
+            &rig.services,
+            &ctx,
+            Effect::SaveFile {
+                path: escape,
+                content: "逃逸".to_string(),
+            },
+        )
+        .await;
+        let updates = rig.updates();
+        assert!(
+            errors(&updates).contains("拒绝写入"),
+            "`..` 逃逸必须拒绝：{}",
+            errors(&updates)
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn saving_through_a_symlink_escape_is_refused() -> TestResult {
+        let mut rig = TestRig::new()?;
+        let ctx = context(&rig);
+        let outside = tempfile::tempdir()?;
+        let secret = outside.path().join("secret.md");
+        write_file(&secret, "机密")?;
+        let link = rig.authorized.path().join("link.md");
+        std::os::unix::fs::symlink(&secret, &link)?;
+
+        execute(&rig.services, &ctx, save_effect(&link, "篡改")).await;
+        let updates = rig.updates();
+        assert!(
+            errors(&updates).contains("拒绝写入"),
+            "符号链接逃逸必须拒绝：{}",
+            errors(&updates)
+        );
+        assert_eq!(std::fs::read_to_string(&secret)?, "机密");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn saving_twice_reuses_the_refreshed_snapshot() -> TestResult {
+        let mut rig = TestRig::new()?;
+        let ctx = context(&rig);
+        let path = rig.authorized.path().join("note.md");
+        write_file(&path, "第一版")?;
+        execute(&rig.services, &ctx, open_effect(&path)).await;
+        let file = file_content(&rig.updates()).ok_or("应当打开")?;
+
+        execute(
+            &rig.services,
+            &ctx,
+            save_effect(Path::new(&file.path), "第二版"),
+        )
+        .await;
+        let first = rig.updates();
+        assert_eq!(
+            saved_paths(&first).len(),
+            1,
+            "第一次保存要成功：{}",
+            errors(&first)
+        );
+        assert_eq!(std::fs::read_to_string(&path)?, "第二版");
+        // 第二次保存必须用 FileSaved 之后的新 mtime/size，否则会被自己的
+        // 上一次写入判成「外部修改」。
+        execute(
+            &rig.services,
+            &ctx,
+            save_effect(Path::new(&file.path), "第三版"),
+        )
+        .await;
+        let updates = rig.updates();
+        assert_eq!(
+            std::fs::read_to_string(&path)?,
+            "第三版",
+            "连续保存不能误判外部修改：{}",
+            errors(&updates)
+        );
+        assert_eq!(saved_paths(&updates).len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn closing_a_tab_forgets_the_save_snapshot() -> TestResult {
+        let mut rig = TestRig::new()?;
+        let workspace = rig.add_workspace_blocking("项目", rig.authorized.path())?;
+        let ctx = context_for(&rig, &workspace);
+        let path = rig.authorized.path().join("note.md");
+        write_file(&path, "原文")?;
+        crate::file_tabs::open(&rig.services, &ctx, &path.to_string_lossy()).await;
+        let _ = rig.updates();
+
+        crate::file_tabs::close(&rig.services, &ctx, &path.to_string_lossy()).await;
+        let _ = rig.updates();
+        assert!(
+            rig.services
+                .open_files
+                .get(&path.to_string_lossy())
+                .is_none(),
+            "关掉标签后不能再保存"
+        );
+        execute(&rig.services, &ctx, save_effect(&path, "覆盖")).await;
+        let updates = rig.updates();
+        assert!(
+            errors(&updates).contains("未打开"),
+            "关闭后保存必须拒绝：{}",
+            errors(&updates)
+        );
+        assert_eq!(std::fs::read_to_string(&path)?, "原文");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn opening_a_tab_with_an_oversized_file_is_rejected_and_not_registered() -> TestResult {
+        let mut rig = TestRig::new()?;
+        let workspace = rig.add_workspace_blocking("项目", rig.authorized.path())?;
+        let ctx = context_for(&rig, &workspace);
+        let path = rig.authorized.path().join("huge.bin");
+        let file = std::fs::File::create(&path)?;
+        file.set_len(6 * 1024 * 1024)?;
+        drop(file);
+
+        crate::file_tabs::open(&rig.services, &ctx, &path.to_string_lossy()).await;
+        let updates = rig.updates();
+        assert!(
+            errors(&updates).contains(crate::files::TOO_LARGE_NOTICE),
+            "超限文件必须拒绝：{}",
+            errors(&updates)
+        );
+        assert!(file_tabs(&updates).is_none(), "失败时不该推标签条");
+        let row = rig
+            .services
+            .repos
+            .workspaces
+            .get(&workspace.id)?
+            .ok_or("工作区不见了")?;
+        assert!(row.open_tabs().is_empty(), "拒绝打开的文件不能进 open_tabs");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn opening_a_tab_with_a_twenty_kib_file_is_read_only() -> TestResult {
+        let mut rig = TestRig::new()?;
+        let workspace = rig.add_workspace_blocking("项目", rig.authorized.path())?;
+        let ctx = context_for(&rig, &workspace);
+        let path = rig.authorized.path().join("big.txt");
+        write_file(&path, &"a".repeat(20 * 1024))?;
+
+        crate::file_tabs::open(&rig.services, &ctx, &path.to_string_lossy()).await;
+        let updates = rig.updates();
+        let file = file_content(&updates).ok_or("20 KiB 文件应当只读展示")?;
+        assert!(!file.editable);
+        assert!(file.truncated);
+        assert_eq!(file.notice, crate::files::TRUNCATED_NOTICE);
+        assert_eq!(file.content.len(), 16 * 1024);
+        let (tabs, _) = file_tabs(&updates).ok_or("只读文件仍然是一个标签")?;
+        assert_eq!(tabs, vec![path.to_string_lossy().to_string()]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn restoring_tabs_skips_oversized_files_and_reports_them() -> TestResult {
+        let mut rig = TestRig::new()?;
+        let workspace = rig.add_workspace_blocking("项目", rig.authorized.path())?;
+        let keep = rig.authorized.path().join("keep.md");
+        let big = rig.authorized.path().join("big.bin");
+        write_file(&keep, "还在")?;
+        let file = std::fs::File::create(&big)?;
+        file.set_len(6 * 1024 * 1024)?;
+        drop(file);
+
+        // 模拟上一次会话留下的标签（直接写数据库，绕开「打开」拒绝）。
+        let tabs = vec![
+            keep.to_string_lossy().to_string(),
+            big.to_string_lossy().to_string(),
+        ];
+        let encoded = serde_json::to_string(&tabs)?;
+        rig.services
+            .repos
+            .workspaces
+            .set_open_tabs(&workspace.id, Some(&encoded))?;
+        rig.services.file_tabs.forget(&workspace.id);
+
+        crate::file_tabs::restore(&rig.services, &workspace.id).await;
+        let updates = rig.updates();
+        let (restored, active) = file_tabs(&updates).ok_or("没有 FileTabs")?;
+        assert_eq!(restored, vec![keep.to_string_lossy().to_string()]);
+        assert_eq!(active.as_deref(), Some(keep.to_string_lossy().as_ref()));
+        let message = errors(&updates);
+        assert!(message.contains("超过 5 MiB"), "超限说明缺失：{message}");
+        assert!(message.contains("big.bin"), "超限清单要点名：{message}");
         let row = rig
             .services
             .repos

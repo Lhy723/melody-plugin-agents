@@ -92,6 +92,7 @@ async fn run() -> i32 {
         delegations: agents_daemon::delegations::Delegations::new(),
         message_pages: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
         file_tabs: agents_daemon::file_tabs::FileTabs::new(),
+        open_files: agents_daemon::open_files::OpenFiles::new(),
     };
 
     // 恢复 daemon 私有状态（会话 → worktree 映射）。
