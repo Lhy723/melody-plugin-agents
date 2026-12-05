@@ -59,7 +59,8 @@ pub use bridge::{
 pub use error::{ProtocolError, ProtocolResult};
 pub use frame::{
     check_protocol, check_range, FrameReader, FrameWriter, HostFrame, LogLevel, PluginFrame,
-    MAX_LINE_BYTES, MAX_PANE_ID_BYTES, MAX_TERMINAL_CHUNK,
+    MAX_LINE_BYTES, MAX_PANE_ID_BYTES, MAX_TERMINAL_CHUNK, SIDECAR_PROTOCOL_MIN,
+    SIDECAR_PROTOCOL_VERSION,
 };
 pub use pane::{
     is_local_pane_id, is_this_plugin_pane, local_pane_id, qualify_pane_id, validate_local_pane_id,

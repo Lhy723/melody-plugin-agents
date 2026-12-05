@@ -112,6 +112,7 @@ fn stat_card(label: &str, value: String) -> ViewNode {
     ViewNode::Card {
         title: Some(label.to_string()),
         child: Box::new(ViewNode::Text {
+            id: None,
             content: value,
             style: agents_protocol::TextStyle {
                 size: agents_protocol::TextSize::Xl,

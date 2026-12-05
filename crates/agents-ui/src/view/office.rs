@@ -33,6 +33,22 @@ pub(crate) struct OfficePreviewState {
     pub active_sheet: String,
 }
 
+/// 图片类预览的 `file:` 来源（非图片 / 路径为空时返回 `None`）。
+///
+/// 宿主只接受 `plugin:` / `file:` 两种前缀，且 `file:` 必须落在授权目录内；
+/// 路径由 daemon 的 `Guard` 校验过，这里只负责拼前缀。
+fn image_src(preview: &OfficePreviewState) -> Option<String> {
+    let kind = preview.kind.trim().to_ascii_lowercase();
+    let is_image = matches!(
+        kind.as_str(),
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg" | "image"
+    );
+    if !is_image || preview.path.trim().is_empty() {
+        return None;
+    }
+    Some(format!("file:{}", preview.path.trim()))
+}
+
 impl AgentsView {
     /// 预览页根节点：左侧对话、右侧预览，一边看文档一边看 Agent 的说明。
     pub(crate) fn build_office_page(&self) -> ViewNode {
@@ -52,6 +68,16 @@ impl AgentsView {
                 label: None,
                 placeholder: Some("Office / PDF 文件路径".to_string()),
                 secret: false,
+            },
+            ViewNode::Button {
+                id: OFFICE_PICK.to_string(),
+                label: "选择文件".to_string(),
+                style: agents_protocol::ButtonStyle::Ghost,
+                disabled: false,
+                icon: Some("folder-open".to_string()),
+                tooltip: Some("用系统选择器挑一个 Office / PDF / 图片".to_string()),
+                loading: false,
+                size: agents_protocol::ControlSize::Sm,
             },
             ViewNode::Button {
                 id: OFFICE_PREVIEW.to_string(),
@@ -197,6 +223,7 @@ impl AgentsView {
                                             },
                                         ),
                                         ViewNode::Text {
+                                            id: None,
                                             content: crate::text::truncate_chars(&author, 24),
                                             style: agents_protocol::TextStyle {
                                                 size: agents_protocol::TextSize::Sm,
@@ -245,6 +272,20 @@ impl AgentsView {
                 header.push(ViewNode::Spacer);
                 header.push(muted_text(crate::text::truncate_chars(&preview.path, 80)));
                 let mut children = vec![hstack_wrap(header)];
+
+                // 图片类文件（png / jpg / pdf 缩略图）直接用宿主 `Image` 内嵌，
+                // 比「列一行路径 + 用系统应用打开」有用得多。
+                if let Some(src) = image_src(preview) {
+                    children.push(ViewNode::Image {
+                        id: Some(OFFICE_IMAGE.to_string()),
+                        src,
+                        alt: Some(title.clone()),
+                        width: None,
+                        height: None,
+                        fit: agents_protocol::host_api::ImageFit::Contain,
+                        radius: agents_protocol::RadiusToken::Sm,
+                    });
+                }
 
                 if let Some(markdown) = &preview.markdown {
                     if !markdown.trim().is_empty() {

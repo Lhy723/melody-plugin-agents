@@ -96,6 +96,7 @@ impl AgentsView {
                         muted_text(card.elapsed_label.clone()),
                     ]),
                     ViewNode::Text {
+                        id: None,
                         content: crate::text::truncate_chars(&card.title, 60),
                         style: agents_protocol::TextStyle {
                             size: agents_protocol::TextSize::Sm,
@@ -212,6 +213,7 @@ impl AgentsView {
             };
             let mut lead = status_row;
             lead.push(ViewNode::Text {
+                id: None,
                 content: crate::text::truncate_chars(&todo.title, 60),
                 style: agents_protocol::TextStyle {
                     size: agents_protocol::TextSize::Sm,

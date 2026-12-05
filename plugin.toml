@@ -1,12 +1,13 @@
 # `melody.agents` 插件清单。
 #
-# 字段严格对应宿主 `melody-plugin-api`（rev 220a034）里的 `PluginManifest`：
+# 字段严格对应宿主 `melody-plugin-api`（rev 07c22a2）里的 `PluginManifest`：
 # 顶层字段即 `PluginManifest` 的字段名，`[sidecar_entries]` / `[navigation]` /
 # `[permissions]` 分别映射 `sidecar_entries` / `navigation` / `permissions`，
 # `[[settings]]` 映射 `settings: Vec<SettingField>`（`type` 是枚举标签）。
 #
-# 注意：`PluginManifest` **没有** `protocol` 字段。协议版本由宿主在 `start` 帧里
-# 下发（`protocol = 1`），插件清单不重复声明，避免出现第二个可漂移的版本源。
+# 注意：`PluginManifest` **没有** `protocol` 字段。旁路协议版本由宿主在 `start`
+# 帧里下发（v2），插件在 `ready` 帧里声明自己实现的版本（2），清单不重复声明，
+# 避免出现第二个可漂移的版本源。
 id = "melody.agents"
 name = "多智能体工作台"
 version = "0.1.0"

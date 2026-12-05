@@ -368,20 +368,18 @@ pub struct OpenFileVm {
     /// 不能因为升级 UI 就把正常文件全变成只读。
     #[serde(default = "editable_by_default")]
     pub editable: bool,
-    /// 只读原因（「文件过大，仅显示前 16 KiB（只读）」之类）；可编辑时为空。
+    /// 只读原因（「文件过大，仅显示前 256 KiB」之类）；可编辑时为空。
     #[serde(default)]
     pub notice: String,
-    /// 内容是否被截断（只展示前 16 KiB）。
+    /// 内容是否被截断（只展示前 256 KiB）。
     #[serde(default)]
     pub truncated: bool,
 }
 
 impl OpenFileVm {
-    /// 宿主编辑器（`Textarea` / `Input`）与 `code-view` 都只接受 16 KiB 字符。
-    ///
-    /// 超过就只能只读展示：硬塞进可编辑控件会被宿主校验直接拒绝整棵树。
-    /// daemon 显式标了 `editable=false`（大文件 / 非 UTF-8）时同样只读 ——
-    /// 那类内容截断过，保存回去会覆盖掉文件尾部。
+    /// 宿主 `CodeEditor` 接受 256 KiB 字符；超过就只能只读展示，否则宿主会
+    /// 直接拒绝整棵树。daemon 显式标了 `editable=false`（大文件 / 非 UTF-8）
+    /// 时同样只读 —— 那类内容截断过，保存回去会覆盖掉文件尾部。
     pub fn is_read_only(&self) -> bool {
         !self.editable || self.content.chars().count() > EDITABLE_CHAR_LIMIT
     }
@@ -396,8 +394,8 @@ impl OpenFileVm {
     }
 }
 
-/// 可编辑文本的字符上限（与宿主 `MAX_TEXT_LEN` 对齐）。
-pub const EDITABLE_CHAR_LIMIT: usize = 16 * 1024;
+/// 可编辑文本的字符上限（与宿主 `MAX_CODE_EDITOR_LEN` = 256 KiB 对齐）。
+pub const EDITABLE_CHAR_LIMIT: usize = 256 * 1024;
 
 /// 差异展示模式。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1434,11 +1432,14 @@ mod tests {
         let file = OpenFileVm {
             editable: false,
             content: "short".to_string(),
-            notice: "文件过大，仅显示前 16 KiB（只读）".to_string(),
+            notice: "文件超过 256 KiB，只读展示前 256 KiB".to_string(),
             ..OpenFileVm::default()
         };
         assert!(file.is_read_only());
-        assert_eq!(file.read_only_reason(), "文件过大，仅显示前 16 KiB（只读）");
+        assert_eq!(
+            file.read_only_reason(),
+            "文件超过 256 KiB，只读展示前 256 KiB"
+        );
     }
 
     #[test]

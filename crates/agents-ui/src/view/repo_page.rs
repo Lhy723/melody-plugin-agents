@@ -466,6 +466,7 @@ pub(crate) fn repo_pull_rows(pulls: &[PullVm], prefix: &str) -> ViewNode {
     for pull in pulls.iter().take(MAX_TABLE_ROWS) {
         rows.push(hstack_wrap(vec![
             ViewNode::Text {
+                id: None,
                 content: format!("#{}", pull.number),
                 style: agents_protocol::TextStyle {
                     size: agents_protocol::TextSize::Sm,
@@ -474,6 +475,7 @@ pub(crate) fn repo_pull_rows(pulls: &[PullVm], prefix: &str) -> ViewNode {
                 },
             },
             ViewNode::Text {
+                id: None,
                 content: crate::text::truncate_chars(&pull.title, 80),
                 style: agents_protocol::TextStyle::default(),
             },

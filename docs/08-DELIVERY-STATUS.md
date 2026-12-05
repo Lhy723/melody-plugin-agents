@@ -1,6 +1,8 @@
 # 08. 交付状态与验收说明（melody.agents 0.1.0）
 
-> 基线：`79ebb8a`（2026-12-05，`main`，Browser CDP/CUA 与 MCP Registry 提交）。本版在其上提交 `feat: 补齐动态 UI 白名单、仓库详情与委托队列`（含本文的数字同步），提交后工作区干净。
+> 基线：`22ecc1f`（`feat/p0-closures-and-cleanup`，P0 闭环提交）。本版在其上完成 Stage 2：对接宿主旁路协议 v2（`melody-alpha` rev `07c22a2`）。
+>
+> 上一版基线：`79ebb8a`（2026-12-05，`main`，Browser CDP/CUA 与 MCP Registry 提交）。本版在其上提交 `feat: 补齐动态 UI 白名单、仓库详情与委托队列`（含本文的数字同步），提交后工作区干净。
 >
 > 判定口径（三档）：
 > - **可用（关键行为 PASS）**：docs/07 该域核心用户路径可达，且有真实断言测试；
@@ -163,9 +165,35 @@
 5. **Skills 真正生效 + MCP 诚实处理**：每个新拉起的 ACP 会话注入一次「已启用技能（名称 + 路径 + 版本）」；同会话不重复注入，重连/新会话重新注入。MCP 规格支持 `transport`/`url` 并落库，非 stdio 条目在 UI 标注「暂不注入」，添加时也给出明确警告。
 6. **动态可关闭 Tab + 重置布局**：中间区在 10 个固定页之外增加会话/文件动态 Tab（`closable = true`），关闭后焦点落到同类标签，没有同类则回对话页；侧栏「重置布局」清空分栏比例与持久化打开标签。`plugin.toml` 移除未使用的 `kv` 权限。
 
-**验证（本地，`TMPDIR` 指向规范化的 `/private/var/...` 临时目录）**：`cargo fmt --all --check` 通过；`cargo clippy --workspace --all-targets -- -D warnings` 0 warning；`cargo test --workspace` **1080 passed / 0 failed / 4 ignored**。默认 `TMPDIR`（`/var` 符号链接）下 6 个既有文件路径断言会因 `canonicalize()` 返回 `/private/var/...` 而失败 —— 该问题在 `main` 上同样存在，与本次改动无关。
+**验证（本地，`TMPDIR` 指向规范化的 `/private/var/...` 临时目录）**：`cargo fmt --all --check` 通过；`cargo clippy --workspace --all-targets -- -D warnings` 0 warning；`cargo test --workspace` **1083 passed / 0 failed / 4 ignored**（Stage 2 新增 3 条 v2 端到端用例）。默认 `TMPDIR`（`/var` 符号链接）下 6 个既有文件路径断言会因 `canonicalize()` 返回 `/private/var/...` 而失败 —— 该问题在 `main` 上同样存在，与本次改动无关。
 
 **留给 Stage 2 与 melody-alpha 新协议对接**：目录选择器、热授权、可编辑代码槽、Image 节点、剪贴板、快捷键、右键菜单、通知点击；接入后 ACP 远程 MCP 若协议支持 http/sse，再去掉「暂不注入」标注并补注入单测。
+
+## 五点六、Stage 2：宿主 v2 协议对接
+
+宿主 `melody-alpha` 的 `feat/plugin-sidecar-freedom`（rev `07c22a2`）把旁路协议提到 v2。本插件把依赖 rev 升到该提交，并逐项对接：
+
+| # | 协议能力 | 落地位置 | 验证 |
+| :-: | :--- | :--- | :--- |
+| 1 | `ready` 握手（声明协议 2 + 插件版本） | `app.rs` 处理 `start` 时立即发 `PluginFrame::ready` | e2e `v2_ready_handshake_and_dynamic_authorized_dirs`；真实宿主联调读回 `protocol=2` |
+| 2 | `authorized_dirs_changed` 热授权 | `app.rs::apply_authorized_dirs`（整份替换 + 保留进程环境目录 + 刷新工作区/文件树） | e2e 同上；真实宿主联调 `set_authorized_dirs` 后收到 3 条推流 |
+| 3 | `invoke` / `host_action_result` | `app.rs` 分支：未声明 `exports` 时立刻回「未导出能力」；宿主动作结果按用途续跑 | e2e `v2_notification_carries_action_id_and_invoke_is_refused` |
+| 4 | `pick_path` / `authorize_dir` 原生目录选择 | 侧栏「选目录」、新建工作区模态「选择目录…」、预览页「选择文件」→ `Effect::PickPath`；结果回填输入框 | e2e `v2_host_actions_pick_path_authorize_dir_and_clipboard`；真实宿主联调收到 `PickPath{mode:Directory}` |
+| 5 | `clipboard_write` | `Effect::CopyToClipboard` → 宿主帧；v1 宿主才退回本地 `pbcopy`/`clip`/`xclip` | 同 e2e（右键「复制路径」） |
+| 6 | `CodeEditor`（256 KiB） | 文件编辑区从 `Textarea` 换成 `CodeEditor`；`code_editor_changed` / `code_editor_save` 接 `Effect::SaveFile`；`files.rs` 上限 16 KiB→256 KiB（拒绝打开 5 MiB→8 MiB） | `files::tests`、`p1_tests` 覆盖只读/超限/保存校验 |
+| 7 | `Image` 节点 | Office 图片预览与浏览器截图选中项内嵌 `file:` 预览；系统打开保留为补充入口 | UI 契约测试 + 真实宿主渲染通过（零 fault） |
+| 8 | `Page.shortcuts` / `Shortcut` | 声明 `cmd+k`（清屏）/`cmd+n`（新建会话）/`cmd+shift+r`（重置布局） | e2e 与真实宿主联调读回 3 条 shortcuts |
+| 9 | `Box.context_menu` / `ContextMenuAction` | 文件面板容器挂「复制路径」 | e2e 同上 |
+| 10 | `Notification.action_id` / `NotificationClicked` | 自动化通知带 `session:<id>`；点击切回该会话 | e2e `v2_notification_carries_action_id_and_invoke_is_refused` |
+| 11 | `Text.id` | 流式助手气泡的「生成中…」文本带 `msg-stream-<stem>`，可被补丁定点替换 | UI 契约测试 |
+| 12 | 单帧上限 1 MiB→4 MiB | `agents-protocol::MAX_LINE_BYTES` 与宿主一致 | 协议测试 |
+
+**打包与真实联调**：
+
+- `./scripts/package.sh` → `dist/melody.agents-0.1.0-aarch64-apple-darwin.zip`，4,727,725 字节，sha256 `04f9280dd8d90eaa2850084d6fee47b642a2a435389edaf27e1c6ebde8d40eee`（release 构建 59.95s）。
+- 用宿主自己的 `SidecarPluginBackend`（`melody-plugin-host`，rev `07c22a2`）加载解包后的真实包跑完整链路：`load → start（v2 ready 协商）→ render → dispatch → 热授权 → pick_path → stop`。结果：首帧 `page`（10,983 字节）、3 条 shortcuts、切标签产生 `view_patched`、热授权后插件收到 `authorized_dirs_changed` 并推流、`pick_path{mode:Directory}` 到达宿主、stop 后 pid 确认消失 —— **零 fault、零孤儿进程**。
+
+**仍未对齐（留待后续）**：本插件没有声明 `[[exports]]`，因此 `invoke` 只做「明确拒绝」而不是真实能力桥接；`CodeEditor` 的脏标记仍由 UI 本地维护（宿主不提供独立的 dirty 事件）。
 
 ## 六、已知阻断 / 边界
 

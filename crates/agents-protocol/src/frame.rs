@@ -29,7 +29,15 @@ use crate::{
 };
 
 /// 单行帧的字节上限（与宿主 `MAX_SIDECAR_FRAME_BYTES` 一致）。
-pub const MAX_LINE_BYTES: usize = 1024 * 1024;
+///
+/// v2 从 1 MiB 提到 4 MiB：可编辑代码视图（256 KiB 字符）与整树补丁都需要
+/// 更大的单帧预算。
+pub const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
+
+/// 本插件声明的旁路协议版本（宿主按 `ready` 帧协商）。
+pub const SIDECAR_PROTOCOL_VERSION: u32 = 2;
+/// 仍接受的最低旁路协议版本（v1 宿主没有 `ready` / 热授权 / 宿主动作）。
+pub const SIDECAR_PROTOCOL_MIN: u32 = 1;
 
 /// 单块终端输出的字节上限（与宿主 `MAX_TERMINAL_CHUNK_BYTES` 一致）。
 pub const MAX_TERMINAL_CHUNK: usize = 64 * 1024;
@@ -47,6 +55,9 @@ pub enum HostFrame {
         request_id: u64,
         /// 宿主插件协议版本（当前 [`crate::PROTOCOL_VERSION`]）。
         protocol: u32,
+        /// 宿主愿意接受的最低旁路协议版本（v2 起下发；缺省按 1）。
+        #[serde(default)]
+        min_protocol: Option<u32>,
         /// 插件 id（应为 [`crate::PLUGIN_ID`]）。
         plugin_id: String,
         /// 插件包目录绝对路径（用于定位随包分发的伴生二进制）。
@@ -107,6 +118,42 @@ pub enum HostFrame {
         /// 行数。
         rows: u16,
     },
+    /// 授权目录被动态修改（v2，单向）：插件必须热更新，不需要重启。
+    AuthorizedDirsChanged {
+        /// 新的完整授权目录列表（整份替换，不是增量）。
+        #[serde(default)]
+        authorized_dirs: Vec<String>,
+    },
+    /// 能力总线调用（v2）：插件声明了 `exports` 时宿主转发过来，必须应答。
+    Invoke {
+        /// 应答时原样回传。
+        request_id: u64,
+        /// 方法名（`plugin.method` 形式）。
+        method: String,
+        /// 调用方插件 id。
+        #[serde(default)]
+        caller: String,
+        /// 调用深度（防环）。
+        #[serde(default)]
+        depth: usize,
+        /// 参数（JSON）。
+        #[serde(default)]
+        params: Value,
+    },
+    /// 宿主动作的结果回填（`pick_path` / `authorize_dir`）。
+    HostActionResult {
+        /// 插件在请求里给出的 `request_id`，原样带回。
+        request_id: u64,
+        /// 是否成功。
+        #[serde(default)]
+        ok: bool,
+        /// 选中的路径（成功时）。
+        #[serde(default)]
+        path: Option<String>,
+        /// 失败原因（人话）。
+        #[serde(default)]
+        error: Option<String>,
+    },
     /// 关 stdin 前的最后一帧：插件应在 2 秒内退出并回收所有子进程 / PTY。
     Shutdown,
     /// 未知帧（向前兼容）：保留原始 `type` 与整帧载荷，供调用方记日志后忽略。
@@ -124,7 +171,7 @@ pub enum HostFrame {
 
 impl HostFrame {
     /// 解码侧认可的全部帧类型（顺序与宿主 `KNOWN_FRAME_KINDS` 对齐）。
-    pub const KNOWN_KINDS: [&'static str; 8] = [
+    pub const KNOWN_KINDS: [&'static str; 11] = [
         "start",
         "render",
         "dispatch",
@@ -132,6 +179,9 @@ impl HostFrame {
         "stop",
         "terminal_input",
         "terminal_resize",
+        "authorized_dirs_changed",
+        "invoke",
+        "host_action_result",
         "shutdown",
     ];
 
@@ -145,6 +195,9 @@ impl HostFrame {
             Self::Stop { .. } => "stop",
             Self::TerminalInput { .. } => "terminal_input",
             Self::TerminalResize { .. } => "terminal_resize",
+            Self::AuthorizedDirsChanged { .. } => "authorized_dirs_changed",
+            Self::Invoke { .. } => "invoke",
+            Self::HostActionResult { .. } => "host_action_result",
             Self::Shutdown => "shutdown",
             Self::Unknown { kind, .. } => kind,
         }
@@ -157,9 +210,12 @@ impl HostFrame {
             | Self::Render { request_id, .. }
             | Self::Dispatch { request_id, .. }
             | Self::SettingsChanged { request_id, .. }
-            | Self::Stop { request_id } => Some(*request_id),
+            | Self::Stop { request_id }
+            | Self::Invoke { request_id, .. }
+            | Self::HostActionResult { request_id, .. } => Some(*request_id),
             Self::TerminalInput { .. }
             | Self::TerminalResize { .. }
+            | Self::AuthorizedDirsChanged { .. }
             | Self::Shutdown
             | Self::Unknown { .. } => None,
         }
@@ -203,7 +259,21 @@ impl HostFrame {
     /// 结构校验：终端帧只接受局部 pane id，`start` 必须协议版本相容。
     pub fn validate(&self) -> Result<(), ProtocolError> {
         match self {
-            Self::Start { protocol, .. } => check_protocol(*protocol),
+            Self::Start {
+                protocol,
+                min_protocol,
+                ..
+            } => {
+                check_protocol(*protocol)?;
+                // 宿主声明的最低版本高于本插件实现时，继续跑只会用错帧。
+                if min_protocol.is_some_and(|min| min > SIDECAR_PROTOCOL_VERSION) {
+                    return Err(ProtocolError::IncompatibleProtocol {
+                        got: min_protocol.unwrap_or_default(),
+                        expected: SIDECAR_PROTOCOL_VERSION,
+                    });
+                }
+                Ok(())
+            }
             Self::TerminalInput { pane_id, bytes } => {
                 validate_local_pane_id(pane_id)?;
                 if bytes.len() > MAX_TERMINAL_CHUNK {
@@ -223,10 +293,19 @@ impl HostFrame {
                 check_range("cols", i64::from(*cols), 1, i64::from(u16::MAX))?;
                 check_range("rows", i64::from(*rows), 1, i64::from(u16::MAX))
             }
+            Self::HostActionResult { ok, error, .. } => {
+                // 失败必须带原因，否则插件只能显示一句「宿主动作失败」。
+                if !ok && error.as_deref().is_none_or(str::is_empty) {
+                    return Err(ProtocolError::EmptyField { field: "error" });
+                }
+                Ok(())
+            }
             Self::Render { .. }
             | Self::Dispatch { .. }
             | Self::SettingsChanged { .. }
             | Self::Stop { .. }
+            | Self::AuthorizedDirsChanged { .. }
+            | Self::Invoke { .. }
             | Self::Shutdown
             | Self::Unknown { .. } => Ok(()),
         }
@@ -250,6 +329,17 @@ pub enum PluginFrame {
         /// 成功时的新视图树（`render` 必填，其余请求可省略）。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         view: Option<ViewNode>,
+        /// `invoke` 的结果（能力总线调用）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        result: Option<Value>,
+    },
+    /// 握手：插件声明自己的旁路协议版本（宿主据此决定是否发 v2 帧）。
+    Ready {
+        /// 插件实现的协议版本。
+        protocol: u32,
+        /// 插件版本（清单 `version`）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        plugin_version: Option<String>,
     },
     /// 主动推送整棵视图树（不需要宿主请求触发）。
     ViewReplaced {
@@ -280,6 +370,37 @@ pub enum PluginFrame {
         /// 是否静默（不播放提示音）。
         #[serde(default)]
         silent: bool,
+        /// 点击动作 id（宿主点击通知后回传 `UiEvent::NotificationClicked`）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        action_id: Option<String>,
+    },
+    /// 写入系统剪贴板（宿主动作）。
+    ClipboardWrite {
+        /// 文本内容。
+        text: String,
+    },
+    /// 打开原生文件 / 目录选择器；结果经 `host_action_result` 回填。
+    PickPath {
+        /// 插件侧请求 id（宿主回填时原样带回）。
+        request_id: u64,
+        /// `directory` 或 `file`。
+        #[serde(default)]
+        mode: String,
+        /// 面板标题。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+    },
+    /// 把用户刚选定的目录加入授权目录（宿主动作）。
+    AuthorizeDir {
+        /// 插件侧请求 id。
+        request_id: u64,
+        /// 目录绝对路径。
+        path: String,
+    },
+    /// 插件自认故障（宿主计入熔断阈值）。
+    Fault {
+        /// 原因（中文）。
+        message: String,
     },
     /// 结构化日志（单向）。真正的诊断信息请写 `stderr`，这里只放要让宿主留痕的。
     Log {
@@ -300,12 +421,17 @@ pub enum PluginFrame {
 
 impl PluginFrame {
     /// 解码侧认可的全部帧类型（顺序与宿主 `KNOWN_FRAME_KINDS` 对齐）。
-    pub const KNOWN_KINDS: [&'static str; 6] = [
+    pub const KNOWN_KINDS: [&'static str; 11] = [
+        "ready",
         "response",
         "view_replaced",
         "view_patched",
         "terminal_output",
         "notification",
+        "clipboard_write",
+        "pick_path",
+        "authorize_dir",
+        "fault",
         "log",
     ];
 
@@ -316,6 +442,7 @@ impl PluginFrame {
             ok: true,
             error: None,
             view: None,
+            result: None,
         }
     }
 
@@ -326,6 +453,18 @@ impl PluginFrame {
             ok: true,
             error: None,
             view: Some(view),
+            result: None,
+        }
+    }
+
+    /// 能力总线调用的成功应答。
+    pub fn ok_with_result(request_id: u64, result: Value) -> Self {
+        Self::Response {
+            request_id,
+            ok: true,
+            error: None,
+            view: None,
+            result: Some(result),
         }
     }
 
@@ -336,6 +475,15 @@ impl PluginFrame {
             ok: false,
             error: Some(message.into()),
             view: None,
+            result: None,
+        }
+    }
+
+    /// v2 `ready` 握手帧。
+    pub fn ready(plugin_version: impl Into<String>) -> Self {
+        Self::Ready {
+            protocol: SIDECAR_PROTOCOL_VERSION,
+            plugin_version: Some(plugin_version.into()),
         }
     }
 
@@ -364,10 +512,15 @@ impl PluginFrame {
     pub fn request_id(&self) -> Option<u64> {
         match self {
             Self::Response { request_id, .. } => Some(*request_id),
-            Self::ViewReplaced { .. }
+            Self::Ready { .. }
+            | Self::ViewReplaced { .. }
             | Self::ViewPatched { .. }
             | Self::TerminalOutput { .. }
             | Self::Notification { .. }
+            | Self::ClipboardWrite { .. }
+            | Self::PickPath { .. }
+            | Self::AuthorizeDir { .. }
+            | Self::Fault { .. }
             | Self::Log { .. }
             | Self::Unknown { .. } => None,
         }
@@ -376,11 +529,16 @@ impl PluginFrame {
     /// 帧类型名（未知帧返回它原始的 `type`）。
     pub fn kind(&self) -> &str {
         match self {
+            Self::Ready { .. } => "ready",
             Self::Response { .. } => "response",
             Self::ViewReplaced { .. } => "view_replaced",
             Self::ViewPatched { .. } => "view_patched",
             Self::TerminalOutput { .. } => "terminal_output",
             Self::Notification { .. } => "notification",
+            Self::ClipboardWrite { .. } => "clipboard_write",
+            Self::PickPath { .. } => "pick_path",
+            Self::AuthorizeDir { .. } => "authorize_dir",
+            Self::Fault { .. } => "fault",
             Self::Log { .. } => "log",
             Self::Unknown { kind, .. } => kind,
         }
@@ -439,6 +597,7 @@ impl PluginFrame {
                 ok,
                 error,
                 view: _,
+                result: _,
             } => {
                 // 失败应答必须带原因：否则宿主只能显示一句「插件出错了」。
                 if !ok && error.as_deref().is_none_or(str::is_empty) {
@@ -446,9 +605,22 @@ impl PluginFrame {
                 }
                 Ok(())
             }
+            Self::Ready { protocol, .. } => check_protocol(*protocol),
+            Self::PickPath { mode, .. } => {
+                if mode != "directory" && mode != "file" {
+                    return Err(ProtocolError::InvalidField {
+                        field: "mode",
+                        detail: format!("只能是 directory / file，实际 `{mode}`"),
+                    });
+                }
+                Ok(())
+            }
             Self::ViewReplaced { .. }
             | Self::ViewPatched { .. }
             | Self::Notification { .. }
+            | Self::ClipboardWrite { .. }
+            | Self::AuthorizeDir { .. }
+            | Self::Fault { .. }
             | Self::Log { .. }
             | Self::Unknown { .. } => Ok(()),
         }
@@ -491,11 +663,16 @@ impl std::fmt::Display for LogLevel {
 }
 
 /// 校验宿主 `start` 帧声明的协议版本。
+/// 校验旁路协议版本。
+///
+/// `start` 帧带的是宿主的 sidecar 协议版本（v2），而 `ready` 帧带的是插件自己
+/// 声明的版本；两者都落在 [`SIDECAR_PROTOCOL_MIN`]..=[`SIDECAR_PROTOCOL_VERSION`]
+/// 内即可。旧宿主发 v1 时插件按 v1 能力降级运行。
 pub fn check_protocol(protocol: u32) -> Result<(), ProtocolError> {
-    if protocol != crate::PROTOCOL_VERSION {
+    if !(SIDECAR_PROTOCOL_MIN..=SIDECAR_PROTOCOL_VERSION).contains(&protocol) {
         return Err(ProtocolError::IncompatibleProtocol {
             got: protocol,
-            expected: crate::PROTOCOL_VERSION,
+            expected: SIDECAR_PROTOCOL_VERSION,
         });
     }
     Ok(())
@@ -731,6 +908,7 @@ mod tests {
             HostFrame::Start {
                 request_id: 1,
                 protocol: crate::PROTOCOL_VERSION,
+                min_protocol: Some(SIDECAR_PROTOCOL_MIN),
                 plugin_id: crate::PLUGIN_ID.to_string(),
                 plugin_dir: "/tmp/plugin".to_string(),
                 config_dir: "/tmp/config".to_string(),
@@ -762,12 +940,29 @@ mod tests {
                 cols: 120,
                 rows: 32,
             },
+            HostFrame::AuthorizedDirsChanged {
+                authorized_dirs: vec!["/tmp/work".to_string(), "/tmp/docs".to_string()],
+            },
+            HostFrame::Invoke {
+                request_id: 6,
+                method: "melody.agents.search".to_string(),
+                caller: "melody.other".to_string(),
+                depth: 1,
+                params: serde_json::json!({"query": "x"}),
+            },
+            HostFrame::HostActionResult {
+                request_id: 900,
+                ok: true,
+                path: Some("/tmp/picked".to_string()),
+                error: None,
+            },
             HostFrame::Shutdown,
         ])
     }
 
     fn sample_plugin_frames() -> Result<Vec<PluginFrame>, ProtocolError> {
         Ok(vec![
+            PluginFrame::ready("0.1.0"),
             PluginFrame::ok(11),
             PluginFrame::ok_with_view(12, sample_view()?),
             PluginFrame::error(13, "渲染失败：视图节点 id 重复"),
@@ -785,6 +980,22 @@ mod tests {
                 subtitle: Some("melody.agents".to_string()),
                 body: "3 个任务已完成".to_string(),
                 silent: false,
+                action_id: Some("session:s1".to_string()),
+            },
+            PluginFrame::ClipboardWrite {
+                text: "/repo/src/main.rs".to_string(),
+            },
+            PluginFrame::PickPath {
+                request_id: 900,
+                mode: "directory".to_string(),
+                title: Some("选择目录".to_string()),
+            },
+            PluginFrame::AuthorizeDir {
+                request_id: 901,
+                path: "/tmp/picked".to_string(),
+            },
+            PluginFrame::Fault {
+                message: "数据库损坏".to_string(),
             },
             PluginFrame::log(LogLevel::Info, "启动完成"),
         ])
@@ -808,7 +1019,7 @@ mod tests {
             .map(|frame| frame.kind().to_string())
             .collect();
         plugin_kinds.sort();
-        // 三类应答共用 `response`，去重后才能与清单逐项对齐。
+        // 四种应答共用 `response`，去重后才能与清单逐项对齐。
         plugin_kinds.dedup();
         let mut declared_plugin = PluginFrame::KNOWN_KINDS.to_vec();
         declared_plugin.sort_unstable();
@@ -886,20 +1097,26 @@ mod tests {
     }
 
     #[test]
-    fn start_frame_requires_matching_protocol() -> Result<(), ProtocolError> {
+    fn start_frame_requires_a_supported_protocol() -> Result<(), ProtocolError> {
         let mut value = serde_json::json!({
             "type": "start",
             "request_id": 1,
-            "protocol": crate::PROTOCOL_VERSION + 1,
+            "protocol": SIDECAR_PROTOCOL_VERSION + 1,
             "plugin_id": crate::PLUGIN_ID,
             "plugin_dir": "/tmp/plugin",
             "config_dir": "/tmp/config",
         });
+        // v2 宿主发 2、旧宿主发 1；再高就是协议不兼容。
         assert!(matches!(
             HostFrame::from_json_value(value.clone()),
             Err(ProtocolError::IncompatibleProtocol { .. })
         ));
-        value["protocol"] = serde_json::json!(crate::PROTOCOL_VERSION);
+        value["protocol"] = serde_json::json!(1);
+        assert!(matches!(
+            HostFrame::from_json_value(value.clone())?,
+            HostFrame::Start { .. }
+        ));
+        value["protocol"] = serde_json::json!(SIDECAR_PROTOCOL_VERSION);
         assert!(matches!(
             HostFrame::from_json_value(value)?,
             HostFrame::Start { .. }
@@ -1008,6 +1225,7 @@ mod tests {
                 ok,
                 view,
                 error,
+                result: _,
             } => {
                 assert_eq!(echoed, u64::MAX);
                 assert!(ok);
@@ -1026,6 +1244,7 @@ mod tests {
             ok: false,
             error: None,
             view: None,
+            result: None,
         };
         assert!(matches!(
             bad.validate(),

@@ -157,6 +157,13 @@ pub async fn execute(services: &Services, context: &EffectContext, effect: Effec
         }
         Effect::SearchFiles { query } => search_files(services, context, &query).await,
         Effect::ResetLayout => reset_layout(services, context).await,
+        Effect::CopyToClipboard { text } => copy_to_clipboard(services, &text).await,
+        Effect::PickPath {
+            mode,
+            title,
+            purpose,
+        } => pick_path(services, &mode, &title, &purpose).await,
+        Effect::AuthorizeDir { path, purpose } => authorize_dir(services, &path, &purpose).await,
         Effect::SaveFile { path, content } => save_file(services, context, &path, &content).await,
         Effect::OpenQuickLook { path } => open_quicklook(services, context, &path).await,
         Effect::OpenInBrowser { url } => open_in_browser(services, &url).await,
@@ -555,6 +562,115 @@ async fn reset_layout(services: &Services, context: &EffectContext) {
                 .await;
         }
         Err(error) => services.error(format!("重置布局失败：{error}")).await,
+    }
+}
+
+/// 写入系统剪贴板：优先走宿主 `clipboard_write`（v2），旧宿主才退回本地工具。
+async fn copy_to_clipboard(services: &Services, text: &str) {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        services.error("没有可复制的内容").await;
+        return;
+    }
+    if services.supports_host_actions() {
+        match services
+            .publisher
+            .publish(&agents_protocol::PluginFrame::ClipboardWrite {
+                text: trimmed.to_string(),
+            }) {
+            Ok(()) => {
+                services.notice("success", "已复制", trimmed).await;
+                return;
+            }
+            Err(error) => {
+                services
+                    .publisher
+                    .log_error(format!("剪贴板帧发送失败：{}", error.describe()));
+            }
+        }
+    }
+    // v1 宿主没有 clipboard_write：退回本地工具，并在提示里说明走的是降级路径。
+    let (program, args) = clipboard_command(services.browser.platform());
+    let runner = services.browser.runner();
+    let payload = trimmed.as_bytes().to_vec();
+    let program_for_log = program.clone();
+    let result = crate::blocking(move || {
+        runner
+            .run_with_input(&program, &args, &payload)
+            .map_err(|error| error.to_string())
+    })
+    .await;
+    match result {
+        Ok(output) if output.success() => {
+            services
+                .notice("success", "已复制（本地工具）", trimmed)
+                .await
+        }
+        Ok(output) => {
+            services
+                .error(format!(
+                    "复制失败：`{program_for_log}` 退出码 {}",
+                    output.status
+                ))
+                .await
+        }
+        Err(error) => {
+            services
+                .error(format!("复制失败：系统剪贴板工具不可用：{error}"))
+                .await
+        }
+    }
+}
+
+/// 请宿主打开原生选择器；结果经 `host_action_result` 回填后继续。
+async fn pick_path(services: &Services, mode: &str, title: &str, purpose: &str) {
+    if !services.supports_host_actions() {
+        services
+            .error("当前宿主协议版本低于 v2，不支持原生路径选择；请手动输入路径")
+            .await;
+        return;
+    }
+    let mode = if mode.trim() == "directory" {
+        "directory"
+    } else {
+        "file"
+    };
+    let request_id = services.next_host_request("pick_path", purpose);
+    let frame = agents_protocol::PluginFrame::PickPath {
+        request_id,
+        mode: mode.to_string(),
+        title: Some(title.to_string()).filter(|value| !value.trim().is_empty()),
+    };
+    if let Err(error) = services.publisher.publish(&frame) {
+        services
+            .publisher
+            .log_error(format!("选择器请求发送失败：{}", error.describe()));
+        services.error("无法打开系统选择器，请手动输入路径").await;
+    }
+}
+
+/// 把用户选定的目录加入授权目录。
+async fn authorize_dir(services: &Services, path: &str, purpose: &str) {
+    if !services.supports_host_actions() {
+        services
+            .error("当前宿主协议版本低于 v2，无法动态授权目录")
+            .await;
+        return;
+    }
+    if path.trim().is_empty() {
+        services.error("授权目录不能为空").await;
+        return;
+    }
+    let request_id = services.next_host_request("authorize_dir", purpose);
+    let frame = agents_protocol::PluginFrame::AuthorizeDir {
+        request_id,
+        path: path.to_string(),
+    };
+    if let Err(error) = services.publisher.publish(&frame) {
+        services
+            .publisher
+            .log_error(format!("授权请求发送失败：{}", error.describe()));
+        services.error("无法请求目录授权，请手动输入路径").await;
     }
 }
 
@@ -4580,6 +4696,26 @@ async fn preview_office_sheet(
         }
     };
     let kind = office_kind(&file);
+    // 图片（png/jpg/...）没有可提取的文本：直接推一个 kind=image 的预览，
+    // UI 会用宿主 `Image` 节点内嵌展示（`file:` 授权路径）。
+    if is_image_kind(&kind) {
+        services
+            .update(ViewUpdate::OfficePreview {
+                path: file.to_string_lossy().to_string(),
+                kind: kind.clone(),
+                title: file
+                    .file_stem()
+                    .map(|stem| stem.to_string_lossy().to_string())
+                    .unwrap_or_default(),
+                markdown: None,
+                rows: None,
+                note: "图片直接内嵌预览；需要放大或标注时可用系统应用打开".to_string(),
+                sheets: Vec::new(),
+                active_sheet: String::new(),
+            })
+            .await;
+        return;
+    }
     let wanted = sheet.trim();
     let extracted = extract_office(
         &file,
@@ -4694,7 +4830,15 @@ pub async fn open_with_system_with(
     }
 }
 
-/// 扩展名 → UI 的类型标签（`word` / `excel` / `ppt` / `pdf`）。
+/// 是否是「可以直接用 `Image` 内嵌」的图片类型。
+fn is_image_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg" | "image"
+    )
+}
+
+/// 扩展名 → UI 的类型标签（`word` / `excel` / `ppt` / `pdf` / 图片扩展名）。
 fn office_kind(path: &Path) -> String {
     let extension = path
         .extension()
@@ -7476,6 +7620,18 @@ pub fn effect_inventory() -> Vec<Effect> {
             query: "main".to_string(),
         },
         Effect::ResetLayout,
+        Effect::CopyToClipboard {
+            text: "x".to_string(),
+        },
+        Effect::PickPath {
+            mode: "directory".to_string(),
+            title: "t".to_string(),
+            purpose: "workspace".to_string(),
+        },
+        Effect::AuthorizeDir {
+            path: "/tmp".to_string(),
+            purpose: "workspace".to_string(),
+        },
         Effect::SaveLayout {
             split_ratio: 0.72,
             bottom_ratio: 0.28,
@@ -7679,7 +7835,7 @@ mod tests {
         // R5 再加 16 个（浏览器 CDP / 截图 / CUA 11 个 + MCP 注册表 5 个）。
         // R6 再加 2 个（PR 文件列表 / 仓库分页）。
         // 以源码为真源钉住数量：新增变体时 `execute` 的穷尽 match 会先编译失败。
-        assert_eq!(effect_inventory().len(), 117);
+        assert_eq!(effect_inventory().len(), 120);
     }
 
     #[test]
@@ -9259,20 +9415,20 @@ mod p1_tests {
     }
 
     #[tokio::test]
-    async fn a_twenty_kib_file_opens_read_only_and_save_is_refused() -> TestResult {
+    async fn a_three_hundred_kib_file_opens_read_only_and_save_is_refused() -> TestResult {
         let mut rig = TestRig::new()?;
         let ctx = context(&rig);
         let path = rig.authorized.path().join("big.txt");
-        let original = "a".repeat(20 * 1024);
+        let original = "a".repeat(300 * 1024);
         write_file(&path, &original)?;
 
         execute(&rig.services, &ctx, open_effect(&path)).await;
         let updates = rig.updates();
-        let file = file_content(&updates).ok_or("20 KiB 文件应当推 FileContent")?;
-        assert!(!file.editable, "超过 16 KiB 必须是只读");
+        let file = file_content(&updates).ok_or("300 KiB 文件应当推 FileContent")?;
+        assert!(!file.editable, "超过 256 KiB 必须是只读");
         assert!(file.truncated, "截断标记要说清楚");
         assert_eq!(file.notice, crate::files::TRUNCATED_NOTICE);
-        assert_eq!(file.content.len(), 16 * 1024, "只展示前 16 KiB");
+        assert_eq!(file.content.len(), 256 * 1024, "只展示前 256 KiB");
         assert!(
             rig.services.open_files.get(&file.path).is_some(),
             "打开成功要登记快照（哪怕只读）"
@@ -9300,12 +9456,12 @@ mod p1_tests {
     }
 
     #[tokio::test]
-    async fn a_six_mib_file_is_refused_without_content() -> TestResult {
+    async fn a_nine_mib_file_is_refused_without_content() -> TestResult {
         let mut rig = TestRig::new()?;
         let ctx = context(&rig);
         let path = rig.authorized.path().join("huge.bin");
         let file = std::fs::File::create(&path)?;
-        file.set_len(6 * 1024 * 1024)?;
+        file.set_len(9 * 1024 * 1024)?;
         drop(file);
 
         execute(&rig.services, &ctx, open_effect(&path)).await;
@@ -9313,7 +9469,7 @@ mod p1_tests {
         let message = errors(&updates);
         assert!(
             message.contains(crate::files::TOO_LARGE_NOTICE),
-            "必须原样给出 5 MiB 拒绝原因：{message}"
+            "必须原样给出 8 MiB 拒绝原因：{message}"
         );
         assert!(file_content(&updates).is_none(), "拒绝打开时不能推任何内容");
         assert!(
@@ -9598,7 +9754,7 @@ mod p1_tests {
         let ctx = context_for(&rig, &workspace);
         let path = rig.authorized.path().join("huge.bin");
         let file = std::fs::File::create(&path)?;
-        file.set_len(6 * 1024 * 1024)?;
+        file.set_len(9 * 1024 * 1024)?;
         drop(file);
 
         crate::file_tabs::open(&rig.services, &ctx, &path.to_string_lossy()).await;
@@ -9620,20 +9776,20 @@ mod p1_tests {
     }
 
     #[tokio::test]
-    async fn opening_a_tab_with_a_twenty_kib_file_is_read_only() -> TestResult {
+    async fn opening_a_tab_with_a_three_hundred_kib_file_is_read_only() -> TestResult {
         let mut rig = TestRig::new()?;
         let workspace = rig.add_workspace_blocking("项目", rig.authorized.path())?;
         let ctx = context_for(&rig, &workspace);
         let path = rig.authorized.path().join("big.txt");
-        write_file(&path, &"a".repeat(20 * 1024))?;
+        write_file(&path, &"a".repeat(300 * 1024))?;
 
         crate::file_tabs::open(&rig.services, &ctx, &path.to_string_lossy()).await;
         let updates = rig.updates();
-        let file = file_content(&updates).ok_or("20 KiB 文件应当只读展示")?;
+        let file = file_content(&updates).ok_or("300 KiB 文件应当只读展示")?;
         assert!(!file.editable);
         assert!(file.truncated);
         assert_eq!(file.notice, crate::files::TRUNCATED_NOTICE);
-        assert_eq!(file.content.len(), 16 * 1024);
+        assert_eq!(file.content.len(), 256 * 1024);
         let (tabs, _) = file_tabs(&updates).ok_or("只读文件仍然是一个标签")?;
         assert_eq!(tabs, vec![path.to_string_lossy().to_string()]);
         Ok(())
@@ -9647,7 +9803,7 @@ mod p1_tests {
         let big = rig.authorized.path().join("big.bin");
         write_file(&keep, "还在")?;
         let file = std::fs::File::create(&big)?;
-        file.set_len(6 * 1024 * 1024)?;
+        file.set_len(9 * 1024 * 1024)?;
         drop(file);
 
         // 模拟上一次会话留下的标签（直接写数据库，绕开「打开」拒绝）。
@@ -9668,7 +9824,7 @@ mod p1_tests {
         assert_eq!(restored, vec![keep.to_string_lossy().to_string()]);
         assert_eq!(active.as_deref(), Some(keep.to_string_lossy().as_ref()));
         let message = errors(&updates);
-        assert!(message.contains("超过 5 MiB"), "超限说明缺失：{message}");
+        assert!(message.contains("超过 8 MiB"), "超限说明缺失：{message}");
         assert!(message.contains("big.bin"), "超限清单要点名：{message}");
         let row = rig
             .services

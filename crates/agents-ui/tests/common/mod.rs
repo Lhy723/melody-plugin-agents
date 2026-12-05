@@ -548,7 +548,9 @@ pub fn node_ids(node: &ViewNode, out: &mut Vec<String>) {
         }
         ViewNode::Scroll { child } | ViewNode::Card { child, .. } => node_ids(child, out),
         ViewNode::Transition { child, .. } => node_ids(child, out),
-        ViewNode::Page { sidebar, content } => {
+        ViewNode::Page {
+            sidebar, content, ..
+        } => {
             if let Some(sidebar) = sidebar {
                 node_ids(sidebar, out);
             }
@@ -582,10 +584,12 @@ pub fn node_ids(node: &ViewNode, out: &mut Vec<String>) {
         | ViewNode::Breadcrumb { id, .. }
         | ViewNode::Pagination { id, .. }
         | ViewNode::Widget { id, .. }
+        | ViewNode::CodeEditor { id, .. }
         | ViewNode::Canvas { id, .. } => out.push(id.clone()),
         ViewNode::Spacer
         | ViewNode::Divider
         | ViewNode::Text { .. }
+        | ViewNode::Image { .. }
         | ViewNode::Badge { .. }
         | ViewNode::Icon { .. }
         | ViewNode::Progress { .. }
@@ -618,7 +622,9 @@ pub fn walk_all<F: FnMut(&ViewNode)>(node: &ViewNode, visit: &mut F) {
             walk_all(first, visit);
             walk_all(second, visit);
         }
-        ViewNode::Page { sidebar, content } => {
+        ViewNode::Page {
+            sidebar, content, ..
+        } => {
             if let Some(sidebar) = sidebar {
                 walk_all(sidebar, visit);
             }
@@ -656,7 +662,9 @@ pub fn find<'a>(node: &'a ViewNode, id: &str) -> Option<&'a ViewNode> {
         }
         ViewNode::Scroll { child } | ViewNode::Card { child, .. } => return find(child, id),
         ViewNode::Transition { child, .. } => return find(child, id),
-        ViewNode::Page { sidebar, content } => {
+        ViewNode::Page {
+            sidebar, content, ..
+        } => {
             let left = sidebar.as_ref().and_then(|node| find(node, id));
             return left.or_else(|| find(content, id));
         }
@@ -691,6 +699,7 @@ pub fn node_id_of(node: &ViewNode) -> Option<&str> {
         | ViewNode::Breadcrumb { id, .. }
         | ViewNode::Pagination { id, .. }
         | ViewNode::Widget { id, .. }
+        | ViewNode::CodeEditor { id, .. }
         | ViewNode::Canvas { id, .. }
         | ViewNode::VirtualList { id, .. }
         | ViewNode::Accordion { id, .. }
@@ -726,7 +735,9 @@ pub fn ui_copy(node: &ViewNode, out: &mut Vec<String>) {
             ui_copy(first, out);
             ui_copy(second, out);
         }
-        ViewNode::Page { sidebar, content } => {
+        ViewNode::Page {
+            sidebar, content, ..
+        } => {
             if let Some(sidebar) = sidebar {
                 ui_copy(sidebar, out);
             }
@@ -743,6 +754,12 @@ pub fn ui_copy(node: &ViewNode, out: &mut Vec<String>) {
             }
         }
         ViewNode::Text { content, .. } => out.push(content.clone()),
+        ViewNode::Image { alt, .. } => {
+            if let Some(alt) = alt {
+                out.push(alt.clone());
+            }
+        }
+        ViewNode::CodeEditor { value, .. } => out.push(value.clone()),
         ViewNode::Badge { label, .. } => out.push(label.clone()),
         ViewNode::Progress { label, .. } => {
             if let Some(label) = label {

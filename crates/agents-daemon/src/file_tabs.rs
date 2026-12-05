@@ -185,7 +185,7 @@ pub async fn open(services: &Services, context: &EffectContext, path: &str) {
         }
     };
     let display = resolved.to_string_lossy().to_string();
-    // 规则 1：先按「打开规则」读一遍。超过 5 MiB / 不可读时直接拒绝，
+    // 规则 1：先按「打开规则」读一遍。超过 8 MiB / 不可读时直接拒绝，
     // 不登记标签 —— 否则标签条里会出现一个永远打不开的条目。
     let Some(opened) = crate::open_files::read(services, &resolved).await else {
         return;
@@ -309,7 +309,7 @@ pub async fn close(services: &Services, context: &EffectContext, path: &str) {
 
 /// 按数据库里的 `open_tabs` 重建标签（启动、切工作区时调用）。
 ///
-/// 缺失 / 超过 5 MiB 的文件跳过并分别点名；列表因此发生变化时回写数据库，
+/// 缺失 / 超过 8 MiB 的文件跳过并分别点名；列表因此发生变化时回写数据库，
 /// 避免每次启动都重复报告同一批已经不存在的文件。
 pub async fn restore(services: &Services, workspace_id: &str) {
     let state = match load_state(services, workspace_id).await {
@@ -390,7 +390,7 @@ pub async fn restore(services: &Services, workspace_id: &str) {
         };
         services
             .error(format!(
-                "以下标签超过 5 MiB，已跳过：{}{more}",
+                "以下标签超过 8 MiB，已跳过：{}{more}",
                 names.join("、")
             ))
             .await;

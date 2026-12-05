@@ -15,6 +15,7 @@ impl AgentsView {
     /// 独立设置页。
     pub(crate) fn build_settings_page(&self) -> ViewNode {
         ViewNode::Page {
+            shortcuts: Vec::new(),
             sidebar: None,
             content: Box::new(vstack(vec![
                 hstack(vec![
@@ -553,6 +554,7 @@ impl AgentsView {
             for row in &presets {
                 let mut actions = vec![
                     ViewNode::Text {
+                        id: None,
                         content: crate::text::truncate_chars(&row.name, 32),
                         style: agents_protocol::TextStyle {
                             size: agents_protocol::TextSize::Sm,
@@ -601,6 +603,7 @@ impl AgentsView {
             {
                 let mut actions = vec![
                     ViewNode::Text {
+                        id: None,
                         content: crate::text::truncate_chars(&agent.name, 32),
                         style: agents_protocol::TextStyle {
                             size: agents_protocol::TextSize::Sm,

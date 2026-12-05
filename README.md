@@ -4,7 +4,7 @@
 
 ## 项目定位与当前状态
 
-- **宿主前置已就绪**：`melody-alpha` 已完成 `PL-19`（提交 `11080be..220a034`），正式具备 Tier 2 Sidecar 托管（`SidecarPluginBackend` + `CompositePluginBackend`）、事件驱动增量推流（`ViewPatchOp` + `PushSignal`）、UI V3 工作台节点（可拖拽 `Split`、可关闭/脏点 `Tabs`、`VirtualList`、`MentionInput`）以及 `code-view` / `diff-view` / `terminal`（`alacritty_terminal`）三大原生高阶槽。
+- **宿主前置已就绪**：`melody-alpha` 已完成旁路协议 v2（提交 `07c22a2`：`ready` 握手、动态授权目录、宿主动作、`CodeEditor` / `Image` / `Page.shortcuts` / `Box.context_menu` / `NotificationClicked`）；上一轮基线为 `PL-19`（提交 `11080be..220a034`），正式具备 Tier 2 Sidecar 托管（`SidecarPluginBackend` + `CompositePluginBackend`）、事件驱动增量推流（`ViewPatchOp` + `PushSignal`）、UI V3 工作台节点（可拖拽 `Split`、可关闭/脏点 `Tabs`、`VirtualList`、`MentionInput`）以及 `code-view` / `diff-view` / `terminal`（`alacritty_terminal`）三大原生高阶槽。
 - **视觉与交互原则**：完全使用 `melody-alpha` 原生 `gpui-kit` 组件与 `TokenPalette` 语义色（零 WebView、零硬编码色值、全中文界面），在**三栏工作台页面结构与操作逻辑**上与 Codeg 保持一致。
 - **研发策略（零 MVP）**：不做临时骨架或假数据原型，直接按最终 Cargo Workspace、最终 SQLite + FTS5 Schema 与真实领域模块一步到位落地完整实现。
 

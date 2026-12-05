@@ -33,7 +33,7 @@ toml = "0.8"
 # 用 git 依赖而不是 path 依赖：插件仓库要在 CI 的干净环境里独立构建，不能假设
 # 宿主的本地检出存在。锁定 `rev` 而不是 `branch = "main"`，是为了让协议类型的
 # 每个字段都可复现 —— 宿主一旦改动协议，必须是一次显式的 rev 升级提交。
-melody-plugin-api = { git = "https://github.com/Lhy723/melody-alpha", rev = "220a034b73b7040e75fdb58eee1d990d6c5fa176" }
+melody-plugin-api = { git = "https://github.com/Lhy723/melody-alpha", rev = "07c22a298b48fa0a12d5786e9fd3af45a39e048b" }
 
 [workspace.lints.rust]
 # 全工作区红线：插件侧不出现任何 `unsafe`。

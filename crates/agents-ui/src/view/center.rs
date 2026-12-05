@@ -142,12 +142,17 @@ impl AgentsView {
                     },
                 ],
             ),
-            Some(file) => ViewNode::Textarea {
+            // 可编辑代码视图：宿主 `CodeEditor` 上限 256 KiB 字符（Textarea 只有
+            // 16 KiB），失焦 / 保存时回传 `code_editor_changed` / `code_editor_save`。
+            // 超过 256 KiB 的文件在打开阶段就被标成只读（见 files::open_text），
+            // 不会走到这条分支。
+            Some(file) => ViewNode::CodeEditor {
                 id: format!("{scope}-file-editor"),
                 value: file.content.clone(),
-                label: None,
-                placeholder: None,
+                language: Some(file.language.clone()).filter(|value| !value.is_empty()),
+                read_only: false,
                 rows: 18,
+                line_numbers: true,
             },
         };
         // 右抽屉是「多文件工作区」：顶上一排标签，点一个切一个。中间区不再
@@ -232,9 +237,11 @@ fn code_props(file: &OpenFileVm, limit: usize) -> serde_json::Value {
     })
 }
 
-/// 只读展示时的字符上限（与宿主 `MAX_TEXT_LEN` 一致；显式命名避免和
-/// 「可编辑上限」在调用点读起来像同一件事）。
-const READ_ONLY_CHARS: usize = EDITABLE_CHAR_LIMIT;
+/// 只读展示时的字符上限。
+///
+/// `code-view` 的 props 有 64 KiB 上限（整帧 4 MiB，但单个 Widget props 更紧），
+/// 所以只读预览按 12 KiB 字符截断 —— 与可编辑上限（256 KiB）是两件事，显式分开。
+const READ_ONLY_CHARS: usize = 12 * 1024;
 
 /// 保存按钮：没有打开文件 / 文件只读时禁用，tooltip 说明原因。
 fn save_button(scope: &str, enabled: bool, tooltip: &str) -> ViewNode {

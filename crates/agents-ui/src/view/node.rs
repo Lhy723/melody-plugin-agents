@@ -56,6 +56,7 @@ pub(crate) fn hstack_wrap(children: Vec<ViewNode>) -> ViewNode {
 /// 普通正文。
 pub(crate) fn text(content: impl Into<String>) -> ViewNode {
     ViewNode::Text {
+        id: None,
         content: content.into(),
         style: TextStyle::default(),
     }
@@ -64,6 +65,7 @@ pub(crate) fn text(content: impl Into<String>) -> ViewNode {
 /// 小号次要文字。
 pub(crate) fn muted_text(content: impl Into<String>) -> ViewNode {
     ViewNode::Text {
+        id: None,
         content: content.into(),
         style: TextStyle {
             size: TextSize::Sm,
@@ -112,6 +114,7 @@ pub(crate) fn icon_button(id: &str, icon: &str, tooltip: &str) -> ViewNode {
 /// 带 id 的容器（用于整块替换）。
 pub(crate) fn boxed(id: &str, padding: Spacing, child: ViewNode) -> ViewNode {
     ViewNode::Box {
+        context_menu: Vec::new(),
         id: Some(id.to_string()),
         padding,
         radius: RadiusToken::None,
@@ -126,6 +129,7 @@ pub(crate) fn boxed(id: &str, padding: Spacing, child: ViewNode) -> ViewNode {
 /// 可点击的卡片容器（id 必填，宿主靠它路由 `BoxClick`）。
 pub(crate) fn clickable_box(id: &str, padding: Spacing, child: ViewNode) -> ViewNode {
     ViewNode::Box {
+        context_menu: Vec::new(),
         id: Some(id.to_string()),
         padding,
         radius: RadiusToken::Sm,
@@ -140,6 +144,7 @@ pub(crate) fn clickable_box(id: &str, padding: Spacing, child: ViewNode) -> View
 /// 无 id 的普通容器。
 pub(crate) fn plain_box(padding: Spacing, child: ViewNode) -> ViewNode {
     ViewNode::Box {
+        context_menu: Vec::new(),
         id: None,
         padding,
         radius: RadiusToken::None,

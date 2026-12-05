@@ -14,8 +14,9 @@
 //!
 //! 1. **授权目录是安全边界**：解析失败就按空集合处理（fail closed），绝不
 //!    「猜一个默认放行」；
-//! 2. **协议版本必须逐字匹配**：宿主与插件在同一个二进制里编译，版本不符时
-//!    继续跑只会用错字段，宁可拒绝启动并打印中文原因。
+//! 2. **协议版本必须落在支持区间内**（[`agents_protocol::SIDECAR_PROTOCOL_MIN`]
+//!    ..=[`agents_protocol::SIDECAR_PROTOCOL_VERSION`]）：v1 宿主按 v1 能力降级，
+//!    超出区间的版本继续跑只会用错帧，宁可拒绝启动并打印中文原因。
 
 use std::path::{Path, PathBuf};
 
@@ -220,7 +221,10 @@ impl DaemonEnv {
                 got: plugin_id.to_string(),
             });
         }
-        if protocol != self.protocol_version {
+        // v2 宿主声明 2、旧宿主声明 1：都接受（能力按协商结果降级）。
+        if !(agents_protocol::SIDECAR_PROTOCOL_MIN..=agents_protocol::SIDECAR_PROTOCOL_VERSION)
+            .contains(&protocol)
+        {
             return Err(EnvError::ProtocolMismatch {
                 expected: self.protocol_version,
                 got: protocol.to_string(),
@@ -238,11 +242,13 @@ fn parse_protocol(raw: &str) -> Result<u32, EnvError> {
             got: raw.to_string(),
         })
         .and_then(|value| {
-            if value == agents_protocol::PROTOCOL_VERSION {
+            if (agents_protocol::SIDECAR_PROTOCOL_MIN..=agents_protocol::SIDECAR_PROTOCOL_VERSION)
+                .contains(&value)
+            {
                 Ok(value)
             } else {
                 Err(EnvError::ProtocolMismatch {
-                    expected: agents_protocol::PROTOCOL_VERSION,
+                    expected: agents_protocol::SIDECAR_PROTOCOL_VERSION,
                     got: raw.to_string(),
                 })
             }

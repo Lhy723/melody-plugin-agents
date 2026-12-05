@@ -487,6 +487,21 @@ impl AgentsView {
                 items,
                 selected,
             });
+            // 选中截图后直接内嵌预览（宿主 `Image` 的 `file:` 授权路径），
+            // 「用系统预览打开」保留为需要放大 / 标注时的补充入口。
+            if let Some(path) = self.browser_shot_selected.as_deref() {
+                if !path.trim().is_empty() {
+                    children.push(ViewNode::Image {
+                        id: Some(BROWSER_SHOT_IMAGE.to_string()),
+                        src: format!("file:{}", path.trim()),
+                        alt: Some("浏览器截图".to_string()),
+                        width: None,
+                        height: None,
+                        fit: agents_protocol::host_api::ImageFit::Contain,
+                        radius: agents_protocol::RadiusToken::Sm,
+                    });
+                }
+            }
             children.push(hstack(vec![
                 ViewNode::Spacer,
                 ViewNode::Button {

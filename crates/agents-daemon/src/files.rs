@@ -4,12 +4,13 @@
 //!
 //! - **跳过重目录**：`.git` / `node_modules` / `target` 一律不进树（一个 iOS
 //!   工程扫进 `node_modules` 就够把 1 MiB 帧撑爆）；
-//! - **单目录 ≤ 500 项、读取 ≤ 16 KiB**：超限不是错误，而是「截断 + 中文提示」，
-//!   让用户看到「这里还有东西」而不是一片空白。
+//! - **单目录 ≤ 500 项、可编辑读取 ≤ 256 KiB**：超限不是错误，而是「截断 + 中文
+//!   提示」，让用户看到「这里还有东西」而不是一片空白。
 //!
-//! 打开（而不是「扫描」）还有三条硬规则，见 [`open_text`]：超过 5 MiB 直接
-//! 拒绝；16 KiB 以上的文件只读展示；非 UTF-8 只读展示。**只读文件不允许
-//! 保存** —— 否则把截断后的前 16 KiB 写回去，等于亲手删掉文件尾部。
+//! 打开（而不是「扫描」）还有三条硬规则，见 [`open_text`]：超过 8 MiB 直接
+//! 拒绝；256 KiB 以上的文件只读展示（宿主的 `CodeEditor` 上限是 256 KiB 字符）；
+//! 非 UTF-8 只读展示。**只读文件不允许保存** —— 否则把截断后的前 256 KiB
+//! 写回去，等于亲手删掉文件尾部。
 //!
 //! 懒加载：根目录只扫一层，用户展开某个目录时 UI 发 `LoadTreeChildren`，
 //! daemon 只读那一层（[`scan_children`]）。任意深度的项目都能按需展开，内存
@@ -25,19 +26,21 @@ use agents_ui::FileNodeVm;
 
 /// 单目录最多列出的条目数。
 pub const MAX_ENTRIES_PER_DIR: usize = 500;
-/// 单个文件最多读取的字节数（与 `code-view` 的上限一致）。
-pub const MAX_FILE_BYTES: usize = 16 * 1024;
+/// 单个文件最多读取的字节数（与宿主 `CodeEditor` 的 256 KiB 字符上限对齐）。
+pub const MAX_FILE_BYTES: usize = 256 * 1024;
 /// 拒绝打开的大小上限：超过它的文件不读、不进编辑区。
-pub const MAX_OPEN_BYTES: u64 = 5 * 1024 * 1024;
+pub const MAX_OPEN_BYTES: u64 = 8 * 1024 * 1024;
+/// `code-view`（只读高亮视图）单次 props 的字节上限：超过它的内容只截断展示。
+pub const MAX_VIEW_BYTES: usize = 16 * 1024;
 /// 文件名搜索的最大命中数（超出截断并提示）。
 pub const MAX_SEARCH_RESULTS: usize = 200;
 /// 文件名搜索的最大目录深度（防止软链接/超深仓库把搜索拖死）。
 pub const MAX_SEARCH_DEPTH: usize = 12;
 
-/// 超过 5 MiB 时的固定中文原因（调用方原样展示）。
-pub const TOO_LARGE_NOTICE: &str = "文件超过 5 MiB，已拒绝打开";
+/// 超过 [`MAX_OPEN_BYTES`] 时的固定中文原因（调用方原样展示）。
+pub const TOO_LARGE_NOTICE: &str = "文件超过 8 MiB，已拒绝打开";
 /// 大文件截断预览时的固定中文提示。
-pub const TRUNCATED_NOTICE: &str = "文件过大，仅显示前 16 KiB（只读）";
+pub const TRUNCATED_NOTICE: &str = "文件超过 256 KiB，只读展示前 256 KiB";
 /// 非 UTF-8 文本的固定中文提示。
 pub const NON_UTF8_NOTICE: &str = "非 UTF-8 文本，只读展示";
 
@@ -66,11 +69,11 @@ impl FileMeta {
 /// 一次成功的「打开」结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenedFile {
-    /// 展示内容（最多前 16 KiB）。
+    /// 展示内容（最多前 256 KiB）。
     pub content: String,
     /// 是否允许写回（大文件 / 非 UTF-8 为 false）。
     pub editable: bool,
-    /// 内容是否被截断（`size > 16 KiB`）。
+    /// 内容是否被截断（`size > 256 KiB`）。
     pub truncated: bool,
     /// 只读原因；可编辑时为空。
     pub notice: String,
@@ -291,8 +294,8 @@ pub fn inspect(path: &Path) -> Result<FileMeta, String> {
 
 /// 打开一个文本文件，按三条规则决定「可不可编辑」。
 ///
-/// - `size > 5 MiB` → `Err(`[`TOO_LARGE_NOTICE`]`)`，**不读内容**；
-/// - `size > 16 KiB` → 只读，内容取前 16 KiB，提示 [`TRUNCATED_NOTICE`]；
+/// - `size > 8 MiB` → `Err(`[`TOO_LARGE_NOTICE`]`)`，**不读内容**；
+/// - `size > 256 KiB` → 只读，内容取前 256 KiB，提示 [`TRUNCATED_NOTICE`]；
 /// - 非 UTF-8 → 只读，内容做有损解码，提示 [`NON_UTF8_NOTICE`]。
 ///
 /// 返回的 [`OpenedFile::meta`] 是**读之前**的 stat 快照：保存时以它为准做
@@ -361,7 +364,7 @@ fn decode_prefix(bytes: &[u8]) -> String {
 
 /// 保存前复核 + 原子写回。
 ///
-/// 依次检查：文件还在 → `size`/`mtime` 与打开时一致 → 当前文件不超过 16 KiB
+/// 依次检查：文件还在 → `size`/`mtime` 与打开时一致 → 当前文件不超过 256 KiB
 /// → 当前文件是合法 UTF-8。任何一条不过都**不碰磁盘**；全过才走
 /// [`write_atomic`]，成功后返回新的 [`FileMeta`]（覆盖下一轮的比对基准）。
 pub fn verify_and_write(
@@ -384,7 +387,7 @@ pub fn verify_and_write(
     // 双保险：打开之后即便元信息对得上，也不允许把大文件 / 二进制文件
     // 当成普通文本覆盖。
     if current.size > MAX_FILE_BYTES as u64 {
-        return Err("当前文件已超过 16 KiB，已拒绝保存，请重新打开后只读查看".to_string());
+        return Err("当前文件已超过 256 KiB，已拒绝保存，请重新打开后只读查看".to_string());
     }
     let existing = std::fs::read(path).map_err(|error| format!("读取文件失败：{error}"))?;
     if std::str::from_utf8(&existing).is_err() {
@@ -542,16 +545,16 @@ mod tests {
     fn oversized_preview_truncates_on_char_boundary() -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("big.txt");
-        // 16 KiB / 3 字节一个汉字：截断点正好落在第三个字节中间。
+        // 256 KiB / 3 字节一个汉字：截断点正好落在第三个字节中间。
         let content = "汉".repeat(MAX_FILE_BYTES);
         std::fs::write(&path, content.as_bytes())?;
         let opened = open_text(&path)?;
-        assert!(!opened.editable, "超过 16 KiB 必须只读");
+        assert!(!opened.editable, "超过 256 KiB 必须只读");
         assert!(opened.truncated);
         assert_eq!(opened.notice, TRUNCATED_NOTICE);
         assert!(
             opened.content.len() <= MAX_FILE_BYTES,
-            "预览不能超过 16 KiB"
+            "预览不能超过 256 KiB"
         );
         assert!(
             !opened.content.contains('\u{FFFD}'),
@@ -581,12 +584,12 @@ mod tests {
     {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("huge.bin");
-        // 稀疏文件：只占元数据，不真的写 6 MiB 到测试盘。
+        // 稀疏文件：只占元数据，不真的写 9 MiB 到测试盘。
         let file = std::fs::File::create(&path)?;
         file.set_len(MAX_OPEN_BYTES + 1)?;
         drop(file);
         let error = match open_text(&path) {
-            Ok(_) => return Err("超过 5 MiB 必须拒绝打开".into()),
+            Ok(_) => return Err("超过 8 MiB 必须拒绝打开".into()),
             Err(error) => error,
         };
         assert_eq!(error, TOO_LARGE_NOTICE);
@@ -695,7 +698,7 @@ mod tests {
             Ok(_) => return Err("超过 16 KiB 必须拒绝".into()),
             Err(error) => error,
         };
-        assert!(error.contains("已超过 16 KiB"), "{error}");
+        assert!(error.contains("已超过 256 KiB"), "{error}");
         Ok(())
     }
 

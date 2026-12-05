@@ -410,7 +410,7 @@ impl AgentsView {
         }
     }
 
-    fn build_new_workspace_modal(&self) -> ViewNode {
+    pub(crate) fn build_new_workspace_modal(&self) -> ViewNode {
         let can_create = !self.new_workspace.name.trim().is_empty()
             && !self.new_workspace.root.trim().is_empty();
         ViewNode::Modal {
@@ -435,6 +435,7 @@ impl AgentsView {
                         secret: false,
                     },
                     hstack(vec![
+                        small_button(WORKSPACE_PICK, "选择目录…", Some("folder-open")),
                         ViewNode::Spacer,
                         small_button(WORKSPACE_CANCEL, "取消", None),
                         ViewNode::Button {
@@ -541,6 +542,7 @@ impl AgentsView {
                 vec![
                     hstack(vec![
                         ViewNode::Text {
+                            id: None,
                             content: "插件设置".to_string(),
                             style: agents_protocol::TextStyle {
                                 size: agents_protocol::TextSize::Sm,

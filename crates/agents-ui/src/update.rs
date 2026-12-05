@@ -178,6 +178,13 @@ pub enum ViewUpdate {
         /// 这一层的子节点。
         nodes: Vec<FileNodeVm>,
     },
+    /// 宿主原生选择器选定的路径（回填到对应的输入框）。
+    PickedPath {
+        /// 用途：`workspace_form` / `office` / `workspace`。
+        purpose: String,
+        /// 绝对路径。
+        path: String,
+    },
     /// 文件名搜索结果（只含命中链路的树）。
     FileSearchResults {
         /// 触发这次搜索的查询串（UI 用它丢弃过期结果）。

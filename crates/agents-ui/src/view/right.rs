@@ -57,7 +57,23 @@ impl AgentsView {
                 selected: self.file_selected.clone(),
             }
         };
-        boxed(RIGHT_FILES_BODY, Spacing::None, body)
+        // 右键菜单挂在容器上：文件树节点本身不支持 `context_menu`，但容器可以。
+        // 菜单项的动作按「当前选中的文件」解析（见 `on_context_menu`）。
+        ViewNode::Box {
+            id: Some(RIGHT_FILES_BODY.to_string()),
+            padding: Spacing::None,
+            radius: agents_protocol::RadiusToken::None,
+            background: None,
+            border: None,
+            max_width: None,
+            clickable: false,
+            context_menu: vec![agents_protocol::host_api::ContextMenuItem {
+                id: CONTEXT_COPY_PATH.to_string(),
+                label: "复制路径".to_string(),
+                disabled: self.file_selected.is_none(),
+            }],
+            child: Box::new(body),
+        }
     }
 
     /// 仓库页：议题 / 拉取请求 / 检查。
@@ -65,6 +81,7 @@ impl AgentsView {
         vstack(vec![
             hstack(vec![
                 ViewNode::Text {
+                    id: None,
                     content: "仓库".to_string(),
                     style: agents_protocol::TextStyle::default(),
                 },

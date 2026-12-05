@@ -199,6 +199,7 @@ fn render_card(block: &serde_json::Value, notes: &mut Notes) -> Option<ViewNode>
         children.push(muted(&footer));
     }
     Some(ViewNode::Box {
+        context_menu: Vec::new(),
         id: None,
         padding: Spacing::Sm,
         radius: RadiusToken::Sm,
@@ -527,6 +528,7 @@ fn stack(gap: Spacing, children: Vec<ViewNode>) -> ViewNode {
 
 fn text_node(content: &str, size: TextSize, weight: TextWeight, tone: ColorToken) -> ViewNode {
     ViewNode::Text {
+        id: None,
         content: content.to_string(),
         style: TextStyle {
             color: tone,

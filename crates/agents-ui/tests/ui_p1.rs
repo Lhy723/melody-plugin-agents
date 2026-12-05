@@ -369,10 +369,10 @@ fn read_only_file_disables_save_and_explains_why() {
         file: agents_ui::OpenFileVm {
             path: "/repo/big.txt".to_string(),
             language: "text".to_string(),
-            content: "a".repeat(16 * 1024),
+            content: "a".repeat(256 * 1024),
             dirty: false,
             editable: false,
-            notice: "文件过大，仅显示前 16 KiB（只读）".to_string(),
+            notice: "文件超过 256 KiB，只读展示前 256 KiB".to_string(),
             truncated: true,
         },
     });
@@ -383,7 +383,7 @@ fn read_only_file_disables_save_and_explains_why() {
     );
     assert_eq!(
         button_tooltip(&tree, "right-save-file"),
-        "文件过大，仅显示前 16 KiB（只读）",
+        "文件超过 256 KiB，只读展示前 256 KiB",
         "tooltip 要说明为什么不能保存"
     );
     assert!(
@@ -396,7 +396,7 @@ fn read_only_file_disables_save_and_explains_why() {
     );
     let text = flat_text(&tree);
     assert!(
-        text.contains("文件过大，仅显示前 16 KiB（只读）"),
+        text.contains("文件超过 256 KiB，只读展示前 256 KiB"),
         "只读原因要在页面上可见：{text}"
     );
 

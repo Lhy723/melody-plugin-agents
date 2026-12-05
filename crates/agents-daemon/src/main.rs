@@ -114,6 +114,10 @@ async fn run() -> i32 {
         agent_status: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
         automation_running: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
         pending_seeds: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
+        publisher: publisher.clone(),
+        host_protocol: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+        host_request_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        pending_host_actions: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
     };
 
     // 恢复 daemon 私有状态（会话 → worktree 映射）。
@@ -155,6 +159,9 @@ async fn run() -> i32 {
 
     // 9. 优雅停机，然后等 stdout 写线程 flush 完。
     let code = shutdown::run(&mut app, bridge, cron).await;
+    // 显式关闭出站通道：`Services` 也持有 `Publisher` 克隆，只靠 drop 不会让
+    // 写线程看到 EOF，`writer.join()` 会一直等下去。
+    app.publisher().close();
     drop(app);
     let _ = std::io::stdout().flush();
     if writer.join().is_err() {

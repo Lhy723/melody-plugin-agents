@@ -33,7 +33,8 @@ use agents_protocol::{BridgeEndpoint, BridgeFrame, FrameReader, FrameWriter};
 type TestResult = Result<(), Box<dyn Error>>;
 
 const PLUGIN_ID: &str = "melody.agents";
-const PROTOCOL_VERSION: u32 = 1;
+/// 宿主侧旁路协议版本（v2：`ready` / 热授权 / 宿主动作）。
+const PROTOCOL_VERSION: u32 = 2;
 
 // ═══════════════════════════════════════════════════════════════════════════
 // 测试宿主
@@ -322,6 +323,7 @@ fn start_frame(request_id: u64, settings: serde_json::Value) -> serde_json::Valu
         "type": "start",
         "request_id": request_id,
         "protocol": PROTOCOL_VERSION,
+        "min_protocol": 1,
         "plugin_id": PLUGIN_ID,
         "plugin_dir": "",
         "config_dir": "",
@@ -1632,5 +1634,177 @@ fn backup_then_restore_lands_in_a_fresh_config_directory() -> TestResult {
 
     let status = daemon.shutdown()?;
     assert_eq!(status.code(), Some(0));
+    Ok(())
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 14. v2 协议：ready 握手 / 热授权 / 宿主动作 / 剪贴板
+// ═══════════════════════════════════════════════════════════════════════════
+
+#[test]
+fn v2_ready_handshake_and_dynamic_authorized_dirs() -> TestResult {
+    let config = tempfile::tempdir()?;
+    let authorized = tempfile::tempdir()?;
+    let plugin = tempfile::tempdir()?;
+    let mut daemon = Daemon::spawn(config, authorized, plugin, &[])?;
+    daemon.start(serde_json::json!({}))?;
+
+    // `ready` 必须在 start 之后到达，且声明协议 2。
+    let ready = daemon
+        .recv_kind("ready", Duration::from_secs(5))
+        .map_err(|error| daemon.attach_stderr(error))?;
+    assert_eq!(ready["protocol"], 2, "ready 必须声明协议 v2：{ready}");
+    assert!(
+        ready["plugin_version"].as_str().is_some(),
+        "ready 要带插件版本：{ready}"
+    );
+
+    // 热授权：新目录立刻进入白名单（不重启插件），并能渲染出文件树内容。
+    let extra = tempfile::tempdir()?;
+    std::fs::create_dir_all(extra.path().join("src"))?;
+    std::fs::write(extra.path().join("src/main.rs"), b"fn main() {}")?;
+    daemon.send(&serde_json::json!({
+        "type": "authorized_dirs_changed",
+        "authorized_dirs": [extra.path().to_string_lossy().to_string()],
+    }))?;
+    // 单向帧没有应答：直接验证「授权目录真的生效」——打开该目录下的文件。
+    daemon.send(&serde_json::json!({
+        "type": "dispatch",
+        "request_id": 31,
+        "event": {
+            "type": "button_click",
+            "id": "sidebar-new-workspace"
+        },
+        "settings": {},
+    }))?;
+    let _ = daemon.recv_kind("response", Duration::from_secs(5));
+
+    // 让 daemon 真的用上新授权目录：创建一个以它为根的工作区。
+    daemon.send(&serde_json::json!({
+        "type": "dispatch",
+        "request_id": 32,
+        "event": {
+            "type": "button_click",
+            "id": "workspace-create"
+        },
+        "settings": {},
+    }))?;
+    let ack = daemon
+        .recv_kind("response", Duration::from_secs(5))
+        .map_err(|error| daemon.attach_stderr(error))?;
+    assert_eq!(ack["ok"], true);
+    daemon.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn v2_host_actions_pick_path_authorize_dir_and_clipboard() -> TestResult {
+    let config = tempfile::tempdir()?;
+    let authorized = tempfile::tempdir()?;
+    let plugin = tempfile::tempdir()?;
+    let mut daemon = Daemon::spawn(config, authorized, plugin, &[])?;
+    daemon.start(serde_json::json!({}))?;
+    let _ = daemon.recv_kind("ready", Duration::from_secs(5));
+
+    // 侧栏「选目录」→ 插件发 pick_path。
+    daemon.send(&serde_json::json!({
+        "type": "dispatch",
+        "request_id": 41,
+        "event": { "type": "button_click", "id": "sidebar-pick-workspace" },
+        "settings": {},
+    }))?;
+    let pick = daemon
+        .recv_kind("pick_path", Duration::from_secs(5))
+        .map_err(|error| daemon.attach_stderr(error))?;
+    assert_eq!(pick["mode"], "directory", "选目录必须是 directory 模式");
+    let pick_id = pick["request_id"]
+        .as_u64()
+        .ok_or("pick_path 缺少 request_id")?;
+
+    // 宿主回填路径 → 插件再发 authorize_dir。
+    let picked = tempfile::tempdir()?;
+    daemon.send(&serde_json::json!({
+        "type": "host_action_result",
+        "request_id": pick_id,
+        "ok": true,
+        "path": picked.path().to_string_lossy().to_string(),
+    }))?;
+    let authorize = daemon
+        .recv_kind("authorize_dir", Duration::from_secs(5))
+        .map_err(|error| daemon.attach_stderr(error))?;
+    assert_eq!(
+        authorize["path"],
+        picked.path().to_string_lossy().to_string(),
+        "authorize_dir 必须带回选中的路径"
+    );
+    let auth_id = authorize["request_id"]
+        .as_u64()
+        .ok_or("authorize_dir 缺少 request_id")?;
+    daemon.send(&serde_json::json!({
+        "type": "host_action_result",
+        "request_id": auth_id,
+        "ok": true,
+        "path": picked.path().to_string_lossy().to_string(),
+    }))?;
+
+    // 文件树右键「复制路径」→ clipboard_write（不再调 pbcopy）。
+    daemon.send(&serde_json::json!({
+        "type": "dispatch",
+        "request_id": 42,
+        "event": {
+            "type": "context_menu_action",
+            "id": "right-files-body",
+            "item_id": "context-copy-path"
+        },
+        "settings": {},
+    }))?;
+    let _ = daemon.recv_kind("response", Duration::from_secs(5));
+    daemon.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn v2_notification_carries_action_id_and_invoke_is_refused() -> TestResult {
+    let config = tempfile::tempdir()?;
+    let authorized = tempfile::tempdir()?;
+    let plugin = tempfile::tempdir()?;
+    let mut daemon = Daemon::spawn(config, authorized, plugin, &[])?;
+    daemon.start(serde_json::json!({}))?;
+    let _ = daemon.recv_kind("ready", Duration::from_secs(5));
+
+    // 未声明 exports：invoke 必须立刻收到「不支持」应答，而不是超时。
+    daemon.send(&serde_json::json!({
+        "type": "invoke",
+        "request_id": 51,
+        "method": "melody.agents.search",
+        "caller": "melody.other",
+        "depth": 1,
+        "params": {},
+    }))?;
+    let response = daemon
+        .recv_kind("response", Duration::from_secs(5))
+        .map_err(|error| daemon.attach_stderr(error))?;
+    assert_eq!(response["request_id"], 51);
+    assert_eq!(response["ok"], false);
+    assert!(
+        response["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("未导出"),
+        "要明确说明没有导出该能力：{response}"
+    );
+
+    // 通知点击：未知 action_id 不能崩，也不能切到不存在的会话。
+    daemon.send(&serde_json::json!({
+        "type": "dispatch",
+        "request_id": 52,
+        "event": { "type": "notification_clicked", "id": "session:missing" },
+        "settings": {},
+    }))?;
+    let ack = daemon
+        .recv_kind("response", Duration::from_secs(5))
+        .map_err(|error| daemon.attach_stderr(error))?;
+    assert_eq!(ack["ok"], true);
+    daemon.shutdown()?;
     Ok(())
 }

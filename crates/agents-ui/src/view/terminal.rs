@@ -96,6 +96,7 @@ impl AgentsView {
 
         // 标题颜色用主题 token，避免「终端区看起来像一块死掉的灰板」。
         let title = ViewNode::Text {
+            id: None,
             content: "终端".to_string(),
             style: agents_protocol::TextStyle {
                 size: agents_protocol::TextSize::Sm,

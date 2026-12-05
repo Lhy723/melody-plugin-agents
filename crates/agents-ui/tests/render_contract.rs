@@ -29,7 +29,10 @@ fn root_is_page_and_content_is_the_three_column_split() {
     let view = fixture();
     let tree = view.render();
 
-    let ViewNode::Page { sidebar, content } = &tree else {
+    let ViewNode::Page {
+        sidebar, content, ..
+    } = &tree
+    else {
         panic!("根节点必须是 Page");
     };
     assert!(sidebar.is_some(), "侧栏不能是 None（三栏骨架的第一栏）");

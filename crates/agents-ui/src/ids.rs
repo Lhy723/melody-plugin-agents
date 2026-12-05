@@ -695,6 +695,27 @@ pub(crate) fn unique_id(
     }
 }
 
+// ── 宿主 v2 协议：快捷键 / 右键菜单 / 剪贴板 ──────────────────────────────
+
+/// 快捷键：清空当前终端（`cmd+k`）。
+pub(crate) const SHORTCUT_TERMINAL_CLEAR: &str = "shortcut-terminal-clear";
+/// 快捷键：新建会话（`cmd+n`）。
+pub(crate) const SHORTCUT_NEW_SESSION: &str = "shortcut-new-session";
+/// 快捷键：重置布局（`cmd+shift+r`）。
+pub(crate) const SHORTCUT_RESET_LAYOUT: &str = "shortcut-reset-layout";
+/// 右键菜单项：复制路径。
+pub(crate) const CONTEXT_COPY_PATH: &str = "context-copy-path";
+/// Office 预览：内嵌图片节点。
+pub(crate) const OFFICE_IMAGE: &str = "office-image";
+/// 浏览器截图：内嵌预览节点。
+pub(crate) const BROWSER_SHOT_IMAGE: &str = "browser-shot-image";
+/// 侧栏：用宿主原生选择器挑选工作区目录。
+pub(crate) const SIDEBAR_PICK_WORKSPACE: &str = "sidebar-pick-workspace";
+/// 预览页：用宿主原生选择器挑文件。
+pub(crate) const OFFICE_PICK: &str = "office-pick";
+/// 新建工作区模态：用宿主原生选择器挑根目录。
+pub(crate) const WORKSPACE_PICK: &str = "workspace-pick";
+
 /// 按序号生成 id（`prefix` 自带结尾连字符）。
 pub(crate) fn indexed(prefix: &str, index: usize) -> String {
     format!("{prefix}{index}")

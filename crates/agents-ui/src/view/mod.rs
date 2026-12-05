@@ -629,7 +629,11 @@ impl RenderedSnapshot {
             }
             ViewNode::Scroll { child } | ViewNode::Card { child, .. } => self.walk(child),
             ViewNode::Transition { child, .. } => self.walk(child),
-            ViewNode::Text { .. }
+            ViewNode::Text { id: Some(id), .. } => {
+                self.ids.insert(id.clone());
+            }
+            ViewNode::Text { id: None, .. }
+            | ViewNode::Image { .. }
             | ViewNode::Badge { .. }
             | ViewNode::Icon { .. }
             | ViewNode::Progress { .. }
@@ -652,6 +656,7 @@ impl RenderedSnapshot {
             | ViewNode::Breadcrumb { id, .. }
             | ViewNode::Pagination { id, .. }
             | ViewNode::Widget { id, .. }
+            | ViewNode::CodeEditor { id, .. }
             | ViewNode::Canvas { id, .. } => {
                 self.ids.insert(id.clone());
             }
@@ -674,7 +679,9 @@ impl RenderedSnapshot {
                 self.ids.insert(id.clone());
                 self.walk(child);
             }
-            ViewNode::Page { sidebar, content } => {
+            ViewNode::Page {
+                sidebar, content, ..
+            } => {
                 if let Some(sidebar) = sidebar {
                     self.walk(sidebar);
                 }
@@ -1201,6 +1208,7 @@ impl AgentsView {
     pub fn render(&self) -> ViewNode {
         let tree = ViewNode::Page {
             sidebar: Some(Box::new(self.build_sidebar())),
+            shortcuts: page_shortcuts(),
             content: Box::new(self.build_content()),
         };
         self.record(&tree);
@@ -1233,6 +1241,7 @@ impl AgentsView {
         children.extend(self.build_modals());
         ViewNode::Page {
             sidebar: Some(Box::new(self.build_sidebar())),
+            shortcuts: page_shortcuts(),
             content: Box::new(vstack(children)),
         }
     }
@@ -1633,11 +1642,105 @@ impl AgentsView {
             UiEvent::PageChanged { id, page } => self.on_page_changed(&id, page, &mut effects),
             // 以下事件当前没有对应控件（面包屑 / 复选 / 画布点击），显式忽略
             // 而不是 `_ => {}`：宿主以后加事件时编译器会提醒这里要补。
+            UiEvent::CodeEditorChanged { id, value } => {
+                self.on_editor(&id, value, false, &mut effects)
+            }
+            UiEvent::CodeEditorSave { id, value } => self.on_editor(&id, value, true, &mut effects),
+            UiEvent::Shortcut { id, .. } => self.on_shortcut(&id, &mut effects),
+            UiEvent::ContextMenuAction { id, item_id } => {
+                self.on_context_menu(&id, &item_id, &mut effects)
+            }
+            UiEvent::NotificationClicked { id } => self.on_notification_click(&id, &mut effects),
             UiEvent::CheckboxChanged { .. }
             | UiEvent::BreadcrumbClick { .. }
             | UiEvent::CanvasClick { .. } => {}
         }
         effects
+    }
+
+    /// 可编辑代码视图的内容变化 / 保存请求。
+    fn on_editor(&mut self, id: &str, value: String, save: bool, effects: &mut Vec<Effect>) {
+        if id != CENTER_FILE_EDITOR && id != RIGHT_FILE_EDITOR {
+            return;
+        }
+        let Some(file) = self.open_file.as_mut() else {
+            return;
+        };
+        if file.is_read_only() {
+            return;
+        }
+        file.content = value;
+        file.dirty = true;
+        if save {
+            let path = file.path.clone();
+            let content = file.content.clone();
+            effects.push(Effect::SaveFile { path, content });
+        }
+    }
+
+    /// 页面级快捷键。
+    fn on_shortcut(&mut self, id: &str, effects: &mut Vec<Effect>) {
+        match id {
+            SHORTCUT_TERMINAL_CLEAR => {
+                if let Some(pane) = self.active_terminal.clone() {
+                    effects.push(Effect::ClearTerminal { pane_id: pane });
+                }
+            }
+            SHORTCUT_NEW_SESSION => {
+                if let (Some(workspace_id), agent) =
+                    (self.active_workspace.clone(), self.composer.agent.clone())
+                {
+                    effects.push(Effect::CreateSession {
+                        workspace_id,
+                        agent_id: agent,
+                    });
+                }
+            }
+            SHORTCUT_RESET_LAYOUT => {
+                self.reset_layout();
+                effects.push(Effect::ResetLayout);
+            }
+            _ => {}
+        }
+    }
+
+    /// 右键菜单项。
+    fn on_context_menu(&mut self, id: &str, item_id: &str, effects: &mut Vec<Effect>) {
+        if item_id != CONTEXT_COPY_PATH {
+            return;
+        }
+        // 文件树节点的「复制路径」。
+        if let Some(path) = self.file_paths.get(id).cloned() {
+            effects.push(Effect::CopyToClipboard { text: path });
+            return;
+        }
+        // 会话树节点的「复制标题」。
+        if let Some(session) = self
+            .session_nodes
+            .iter()
+            .find(|(_, node)| node.as_str() == id)
+            .and_then(|(session_id, _)| self.sessions.iter().find(|item| &item.id == session_id))
+        {
+            effects.push(Effect::CopyToClipboard {
+                text: session.title.clone(),
+            });
+        }
+    }
+
+    /// 系统通知被点击：切回对应会话（`action_id` 形如 `session:<id>`）。
+    fn on_notification_click(&mut self, action_id: &str, effects: &mut Vec<Effect>) {
+        let Some(session_id) = action_id.strip_prefix("session:") else {
+            return;
+        };
+        if !self.sessions.iter().any(|session| session.id == session_id) {
+            return;
+        }
+        self.active_session = Some(session_id.to_string());
+        self.messages_loading = true;
+        self.open_center_session(session_id);
+        effects.push(Effect::SelectSession {
+            id: session_id.to_string(),
+        });
     }
 
     /// 列表行被选中（浏览器标签页列表 / 截图列表）。
@@ -1685,6 +1788,13 @@ impl AgentsView {
             SIDEBAR_NEW_WORKSPACE => {
                 self.new_workspace.open = true;
             }
+            SIDEBAR_PICK_WORKSPACE => {
+                effects.push(Effect::PickPath {
+                    mode: "directory".to_string(),
+                    title: "选择工作区目录".to_string(),
+                    purpose: "workspace".to_string(),
+                });
+            }
             SIDEBAR_SETTINGS => {
                 self.settings_open = true;
                 effects.push(Effect::OpenSettings);
@@ -1710,6 +1820,14 @@ impl AgentsView {
                 if let Some(id) = self.active_workspace.clone() {
                     effects.push(Effect::RemoveWorkspace { id });
                 }
+            }
+            WORKSPACE_PICK => {
+                // 手输路径仍然是备选；原生选择器只是更方便的入口。
+                effects.push(Effect::PickPath {
+                    mode: "directory".to_string(),
+                    title: "选择工作区根目录".to_string(),
+                    purpose: "workspace_form".to_string(),
+                });
             }
             WORKSPACE_CREATE => {
                 let name = self.new_workspace.name.trim().to_string();
@@ -1949,6 +2067,13 @@ impl AgentsView {
                     self.custom_agent_args.clear();
                     self.custom_agent_env.clear();
                 }
+            }
+            OFFICE_PICK => {
+                effects.push(Effect::PickPath {
+                    mode: "file".to_string(),
+                    title: "选择 Office / PDF / 图片".to_string(),
+                    purpose: "office".to_string(),
+                });
             }
             OFFICE_OPEN_SYSTEM => {
                 let path = self
@@ -3671,6 +3796,30 @@ impl AgentsView {
                     });
                 }
             }
+            ViewUpdate::PickedPath { purpose, path } => {
+                match purpose.as_str() {
+                    "workspace_form" => {
+                        self.new_workspace.root = path;
+                        self.new_workspace.open = true;
+                        if self.new_workspace.name.trim().is_empty() {
+                            // 目录名是最合理的默认名称，用户仍可改。
+                            self.new_workspace.name = file_name(&self.new_workspace.root);
+                        }
+                    }
+                    "office" => {
+                        self.office_path = path;
+                        self.full_render_required.set(true);
+                    }
+                    _ => {}
+                }
+                if self.was_rendered(MODAL_NEW_WORKSPACE) {
+                    let modal = self.build_new_workspace_modal();
+                    ops.push(ViewPatchOp::ReplaceNode {
+                        id: MODAL_NEW_WORKSPACE.to_string(),
+                        node: modal,
+                    });
+                }
+            }
             ViewUpdate::FileSearchResults { query, nodes } => {
                 // 慢一拍的旧结果直接丢掉：用户已经改了查询串。
                 if query == self.file_filter.trim() {
@@ -5354,6 +5503,22 @@ fn set_tree_expanded(nodes: &mut [agents_protocol::TreeNode], id: &str, expanded
         }
         set_tree_expanded(&mut node.children, id, expanded);
     }
+}
+
+/// 页面级快捷键：只在插件页面获得焦点时生效，触发后回传 `UiEvent::Shortcut`。
+fn page_shortcuts() -> Vec<agents_protocol::host_api::ShortcutSpec> {
+    [
+        (SHORTCUT_TERMINAL_CLEAR, "cmd+k", "清空当前终端"),
+        (SHORTCUT_NEW_SESSION, "cmd+n", "新建会话"),
+        (SHORTCUT_RESET_LAYOUT, "cmd+shift+r", "重置布局"),
+    ]
+    .into_iter()
+    .map(|(id, key, label)| agents_protocol::host_api::ShortcutSpec {
+        id: id.to_string(),
+        key: key.to_string(),
+        label: Some(label.to_string()),
+    })
+    .collect()
 }
 
 /// 在原始树里按路径找到节点（懒加载结果回填用）。

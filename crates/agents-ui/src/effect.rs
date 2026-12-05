@@ -697,6 +697,27 @@ pub enum Effect {
     },
     /// 重置布局：分栏比例、动态标签与持久化的打开标签一起回到默认值。
     ResetLayout,
+    /// 写入系统剪贴板（宿主 `clipboard_write`，不再依赖 `pbcopy`）。
+    CopyToClipboard {
+        /// 要复制的文本。
+        text: String,
+    },
+    /// 请求宿主打开原生文件 / 目录选择器（结果经 `host_action_result` 回填）。
+    PickPath {
+        /// `directory` 或 `file`。
+        mode: String,
+        /// 面板标题。
+        title: String,
+        /// 选完之后要执行的动作（`workspace` / `office` / `file`）。
+        purpose: String,
+    },
+    /// 把用户刚选定的目录加入授权目录（宿主 `authorize_dir`）。
+    AuthorizeDir {
+        /// 目录绝对路径。
+        path: String,
+        /// 授权成功后的后续动作（`workspace` / `reload`）。
+        purpose: String,
+    },
     /// 拖拽分栏结束：把新比例落库。
     ///
     /// UI 只负责把「用户拖到哪」算成两个比例；真正写 `workspaces.split_ratio`

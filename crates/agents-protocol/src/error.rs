@@ -101,6 +101,15 @@ pub enum ProtocolError {
         limit: usize,
     },
 
+    /// 字段取值非法（枚举外 / 形状不符）。
+    #[error("字段 `{field}` 非法：{detail}")]
+    InvalidField {
+        /// 字段名。
+        field: &'static str,
+        /// 人话原因。
+        detail: String,
+    },
+
     /// 数值越界。
     #[error("字段 `{field}` 的值 {value} 超出合法区间 {min}..={max}")]
     OutOfRange {

@@ -77,6 +77,7 @@ impl AgentsView {
         let mut head = vec![
             badge(status_text, delegation_tone(&delegation.status)),
             ViewNode::Text {
+                id: None,
                 content: crate::text::truncate_chars(&delegation.agent, 40),
                 style: agents_protocol::TextStyle {
                     size: agents_protocol::TextSize::Sm,

@@ -75,6 +75,7 @@ impl AgentsView {
                     },
                 ),
                 ViewNode::Text {
+                    id: None,
                     content: crate::text::truncate_chars(&automation.name, 40),
                     style: agents_protocol::TextStyle {
                         size: agents_protocol::TextSize::Sm,

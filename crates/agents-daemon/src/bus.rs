@@ -11,7 +11,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use agents_acp::{PromptOutcome, SessionEvent};
@@ -24,7 +24,17 @@ use crate::acp_manager::AcpManager;
 use crate::env::DaemonEnv;
 use crate::pty::PtyRuntime;
 use crate::settings::Settings;
+use crate::sink::Publisher;
 use crate::store::Repos;
+
+/// 一个等待宿主回填的宿主动作（`pick_path` / `authorize_dir`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingHostAction {
+    /// 动作类型：`pick_path` / `authorize_dir`。
+    pub kind: String,
+    /// 插件侧的业务用途：`workspace` / `office` / `file` / `reload`。
+    pub purpose: String,
+}
 
 /// 需要主循环重新加载的数据域。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -243,6 +253,14 @@ pub struct Services {
     pub automation_running: Arc<Mutex<BTreeMap<String, Option<String>>>>,
     /// 分叉会话的「首条提示词种子」（会话 id → 前置上下文，只消费一次）。
     pub pending_seeds: Arc<Mutex<BTreeMap<String, String>>>,
+    /// 协议帧出口（后台任务要发宿主动作 / 通知时直接用）。
+    pub publisher: Publisher,
+    /// 与宿主协商到的旁路协议版本（0 = 尚未握手，按 v1 降级）。
+    pub host_protocol: Arc<AtomicU32>,
+    /// 插件侧宿主动作请求 id 计数（宿主回填时原样带回）。
+    pub host_request_seq: Arc<AtomicU64>,
+    /// 等待回填的宿主动作（request_id → 动作）。
+    pub pending_host_actions: Arc<Mutex<BTreeMap<u64, PendingHostAction>>>,
 }
 
 impl Services {
@@ -292,6 +310,44 @@ impl Services {
     /// 请求重新加载某个数据域。
     pub async fn reload(&self, what: ReloadWhat) {
         self.send(Msg::Reload(what)).await;
+    }
+
+    /// 协商到的旁路协议版本（0 表示尚未握手）。
+    pub fn host_protocol(&self) -> u32 {
+        self.host_protocol.load(Ordering::SeqCst)
+    }
+
+    /// 记录协商结果。
+    pub fn set_host_protocol(&self, protocol: u32) {
+        self.host_protocol.store(protocol, Ordering::SeqCst);
+    }
+
+    /// 是否支持 v2 宿主动作（`pick_path` / `authorize_dir` / `clipboard_write`）。
+    pub fn supports_host_actions(&self) -> bool {
+        self.host_protocol() >= 2
+    }
+
+    /// 登记一个宿主动作并返回它的 request_id。
+    pub fn next_host_request(&self, kind: &str, purpose: &str) -> u64 {
+        let id = self.host_request_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        if let Ok(mut map) = self.pending_host_actions.lock() {
+            map.insert(
+                id,
+                PendingHostAction {
+                    kind: kind.to_string(),
+                    purpose: purpose.to_string(),
+                },
+            );
+        }
+        id
+    }
+
+    /// 取走一个等待中的宿主动作。
+    pub fn take_host_action(&self, request_id: u64) -> Option<PendingHostAction> {
+        self.pending_host_actions
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(&request_id))
     }
 
     /// 当前授权目录快照。

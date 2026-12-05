@@ -207,6 +207,11 @@ impl App {
 
     // ── 输出 ───────────────────────────────────────────────────────────
 
+    /// 出站帧发送器（停机时要显式关闭通道）。
+    pub fn publisher(&self) -> &Publisher {
+        &self.publisher
+    }
+
     fn publish(&self, frame: &PluginFrame) {
         if let Err(error) = self.publisher.publish(frame) {
             self.publisher.log_error(error.describe());
@@ -1322,9 +1327,17 @@ impl App {
                 if self.settings.enable_notifications() {
                     self.publish(&PluginFrame::Notification {
                         title,
-                        subtitle: Some(automation_id),
+                        subtitle: Some(automation_id.clone()),
                         body: summary,
                         silent: false,
+                        // 点通知回到该自动化的当前会话（没有会话时不带动作）。
+                        action_id: self
+                            .services
+                            .automation_running
+                            .lock()
+                            .ok()
+                            .and_then(|map| map.get(&automation_id).cloned().flatten())
+                            .map(|session_id| format!("session:{session_id}")),
                     });
                 }
             }
@@ -1349,6 +1362,7 @@ impl App {
                         subtitle: Some(task_id.clone()),
                         body: message,
                         silent: false,
+                        action_id: None,
                     });
                 }
                 self.reload_board().await;
@@ -1369,6 +1383,7 @@ impl App {
             HostFrame::Start {
                 request_id,
                 protocol,
+                min_protocol,
                 plugin_id,
                 config_dir: _,
                 plugin_dir: _,
@@ -1377,6 +1392,16 @@ impl App {
             } => {
                 self.start(request_id, protocol, &plugin_id, &authorized_dirs, settings)
                     .await;
+                // v2 握手：`ready` 必须在 `start` 应答前后尽快发出，宿主据此
+                // 决定是否推送 v2 帧（超时则按 v1 降级）。
+                self.publish(&PluginFrame::ready(env!("CARGO_PKG_VERSION")));
+                // 协商结果决定后续是否发 v2 帧（ready 里声明的是插件侧版本）。
+                let negotiated = match min_protocol {
+                    Some(min) if min > agents_protocol::SIDECAR_PROTOCOL_VERSION => 1,
+                    Some(_) => agents_protocol::SIDECAR_PROTOCOL_VERSION,
+                    None => protocol.min(agents_protocol::SIDECAR_PROTOCOL_VERSION),
+                };
+                self.services.set_host_protocol(negotiated);
             }
             HostFrame::Render { request_id, .. } => {
                 // 启动后的第一次渲染：把已有 pane 的最后 ≤256 KiB 输出补一遍，
@@ -1427,6 +1452,32 @@ impl App {
                 if let Err(error) = self.services.pty.resize(&pane_id, cols, rows) {
                     eprintln!("melody.agents：终端 {pane_id} 缩放失败：{error}");
                 }
+            }
+            HostFrame::AuthorizedDirsChanged { authorized_dirs } => {
+                self.apply_authorized_dirs(&authorized_dirs).await;
+            }
+            HostFrame::Invoke {
+                request_id,
+                method,
+                caller: _,
+                depth: _,
+                params: _,
+            } => {
+                // 本插件当前没有声明 `exports`：明确回一条「不支持」，而不是让
+                // 宿主等到超时。
+                self.publish(&PluginFrame::error(
+                    request_id,
+                    format!("本插件未导出能力 `{method}`"),
+                ));
+            }
+            HostFrame::HostActionResult {
+                request_id,
+                ok,
+                path,
+                error,
+            } => {
+                self.handle_host_action_result(request_id, ok, path, error)
+                    .await;
             }
             HostFrame::Shutdown => self.exit_requested = true,
             HostFrame::Unknown { kind, .. } => {
@@ -1871,6 +1922,128 @@ impl App {
             Ok(())
         })
         .await;
+    }
+
+    /// 授权目录被宿主热更新：整份替换，并刷新依赖它的视图。
+    ///
+    /// 必须真正换掉内存里的白名单（`Guard` 每次都从这里取），否则新授权目录
+    /// 下的文件仍然会被拒；刷新工作区/文件树让用户马上看到结果，无需重启。
+    async fn apply_authorized_dirs(&mut self, raw_dirs: &[String]) {
+        let mut dirs: Vec<PathBuf> = Vec::with_capacity(raw_dirs.len());
+        for raw in raw_dirs {
+            let path = PathBuf::from(raw);
+            if !path.is_absolute() || path.as_os_str().is_empty() {
+                eprintln!("melody.agents：忽略非绝对授权目录 `{raw}`");
+                continue;
+            }
+            if !dirs.contains(&path) {
+                dirs.push(path);
+            }
+        }
+        // 进程环境里的授权目录永远保留：宿主热更新只应「加」，不该悄悄减掉
+        // 启动时已经授予的范围。
+        for existing in self.services.env.authorized_dirs() {
+            if !dirs.contains(existing) {
+                dirs.push(existing.clone());
+            }
+        }
+        self.authorized_dirs = dirs.clone();
+        self.services.set_authorized_dirs(dirs).await;
+        self.reload(ReloadWhat::Workspaces).await;
+        self.reload(ReloadWhat::FileTree).await;
+        self.notify("info", "授权目录已更新", "新的目录已生效，无需重启插件");
+    }
+
+    /// 宿主动作（`pick_path` / `authorize_dir`）的结果回填。
+    async fn handle_host_action_result(
+        &mut self,
+        request_id: u64,
+        ok: bool,
+        path: Option<String>,
+        error: Option<String>,
+    ) {
+        let Some(action) = self.services.take_host_action(request_id) else {
+            eprintln!("melody.agents：收到没有对应请求的宿主动作结果 {request_id}");
+            return;
+        };
+        if !ok {
+            self.notify(
+                "warning",
+                "未选择路径",
+                error.unwrap_or_else(|| "宿主没有返回路径".to_string()),
+            );
+            return;
+        }
+        let Some(path) = path.filter(|value| !value.trim().is_empty()) else {
+            self.notify("warning", "未选择路径", "宿主返回了空路径");
+            return;
+        };
+        match action.kind.as_str() {
+            "pick_path" => {
+                if action.purpose == "office" {
+                    // 预览一个文件不需要目录授权：文件所在目录由宿主在
+                    // `pick_path` 阶段已经授权过（或落在既有授权根内）。
+                    // 直接把路径回填给 UI，省掉一次多余的授权往返。
+                    self.apply_update(ViewUpdate::PickedPath {
+                        purpose: "office".to_string(),
+                        path,
+                    });
+                    return;
+                }
+                // 目录：选完立刻请宿主授权，再按用途继续（授权结果会再回来
+                // 一次，走 `authorize_dir` 分支）。
+                let purpose = action.purpose.clone();
+                let request = self.services.next_host_request("authorize_dir", &purpose);
+                if self.publish_host_action(&PluginFrame::AuthorizeDir {
+                    request_id: request,
+                    path: path.clone(),
+                }) {
+                    self.notify("info", "已选择路径", path);
+                }
+            }
+            "authorize_dir" => self.after_dir_authorized(&action.purpose, &path).await,
+            other => eprintln!("melody.agents：未知宿主动作 `{other}`"),
+        }
+    }
+
+    /// 目录授权完成后的后续动作。
+    ///
+    /// 授权成功后把路径回填给 UI（新建工作区表单 / 预览路径），用户确认后
+    /// 才真正建工作区或预览 —— 选个目录不该顺手创建任何东西。
+    async fn after_dir_authorized(&mut self, purpose: &str, path: &str) {
+        // 宿主的授权结果只回「成功」，白名单仍以 `authorized_dirs_changed`
+        // 为准；这里先把路径并入内存白名单，保证紧接着的打开/预览不被拒。
+        let mut dirs = self.authorized_dirs.clone();
+        let added = PathBuf::from(path);
+        if added.is_absolute() && !dirs.contains(&added) {
+            dirs.push(added);
+            self.authorized_dirs = dirs.clone();
+            self.services.set_authorized_dirs(dirs).await;
+        }
+        self.notify("success", "目录已授权", path);
+        self.apply_update(ViewUpdate::PickedPath {
+            purpose: purpose.to_string(),
+            path: path.to_string(),
+        });
+        self.reload(ReloadWhat::Workspaces).await;
+        self.reload(ReloadWhat::FileTree).await;
+    }
+
+    /// 发一条宿主动作帧；v1 宿主（未握手到 v2）返回 false 并提示。
+    fn publish_host_action(&self, frame: &PluginFrame) -> bool {
+        if !self.services.supports_host_actions() {
+            self.services
+                .publisher
+                .log_error("宿主协议版本低于 v2，宿主动作不可用");
+            return false;
+        }
+        if let Err(error) = self.services.publisher.publish(frame) {
+            self.services
+                .publisher
+                .log_error(format!("发送宿主动作失败：{}", error.describe()));
+            return false;
+        }
+        true
     }
 
     async fn handle_acp_closed(&mut self, session_id: &str) {

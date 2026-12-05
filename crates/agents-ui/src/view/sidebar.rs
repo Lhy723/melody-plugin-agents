@@ -51,6 +51,8 @@ impl AgentsView {
                 hstack(vec![
                     small_button(SIDEBAR_NEW_SESSION, "会话", Some("plus")),
                     small_button(SIDEBAR_NEW_WORKSPACE, "工作区", Some("folder-plus")),
+                    // 原生目录选择：宿主 `pick_path` → `authorize_dir`，免手输路径。
+                    small_button(SIDEBAR_PICK_WORKSPACE, "选目录", Some("folder-open")),
                     icon_button(SIDEBAR_SETTINGS, "settings", "设置"),
                 ]),
                 // 这两个入口都会在磁盘上留痕（生成目录 / 写入历史），所以都弹模态。
@@ -139,6 +141,7 @@ impl AgentsView {
                 ColorToken::Muted
             };
             chips.push(ViewNode::Box {
+                context_menu: Vec::new(),
                 id: Some(indexed(SIDEBAR_TAG_PREFIX, index)),
                 padding: Spacing::None,
                 radius: agents_protocol::RadiusToken::Full,
@@ -287,6 +290,7 @@ impl AgentsView {
                 Spacing::Xs,
                 vec![
                     ViewNode::Text {
+                        id: None,
                         content: "今日用量".to_string(),
                         style: TextStyle {
                             size: agents_protocol::TextSize::Sm,

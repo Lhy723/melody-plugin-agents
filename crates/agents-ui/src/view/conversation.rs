@@ -84,6 +84,7 @@ impl AgentsView {
         let mut head = vec![
             badge(status_text, ColorToken::Primary),
             ViewNode::Text {
+                id: None,
                 content: format!(
                     "委托给 {}",
                     crate::text::truncate_chars(&delegation.agent, 40)
@@ -118,6 +119,7 @@ impl AgentsView {
         );
         // 只给一个淡淡的底，暗示它是「浮在上面的一层」而不是对话流的一部分。
         ViewNode::Box {
+            context_menu: Vec::new(),
             id: Some(CONV_DELEGATION_BAR.to_string()),
             padding: Spacing::Sm,
             radius: RadiusToken::Sm,
@@ -331,6 +333,27 @@ impl AgentsView {
         Some(self.render_message(message, ids))
     }
 
+    /// 这条消息是否是「当前正在生成的那一条」。
+    ///
+    /// 判定 = 会话在跑回合 + 它是该会话最后一条助手消息。两个条件都要，避免把
+    /// 历史里的旧回复也画成「生成中」。
+    fn is_streaming_message(&self, message: &MessageVm) -> bool {
+        if message.role != MessageRole::Assistant {
+            return false;
+        }
+        let Some(session_id) = self.active_session.as_deref() else {
+            return false;
+        };
+        if !self.busy.contains(session_id) {
+            return false;
+        }
+        self.messages
+            .get(session_id)
+            .and_then(|messages| messages.last())
+            .map(|last| last.id == message.id)
+            .unwrap_or(false)
+    }
+
     fn render_message(&self, message: &MessageVm, ids: &MessageNodeIds) -> ViewNode {
         let author = if message.author.trim().is_empty() {
             message.role.label().to_string()
@@ -344,6 +367,7 @@ impl AgentsView {
                 size: 26.0,
             },
             ViewNode::Text {
+                id: None,
                 content: author,
                 style: TextStyle {
                     size: TextSize::Sm,
@@ -354,6 +378,19 @@ impl AgentsView {
             ViewNode::Spacer,
             muted_text(message.time_label.clone()),
         ];
+        // 流式气泡的状态行带 `Text.id`：daemon 推增量时可以直接 `ReplaceNode`
+        // 这一个文本节点，不必重发整条消息。
+        if self.is_streaming_message(message) {
+            head.push(ViewNode::Text {
+                id: Some(format!("msg-stream-{}", ids.stem())),
+                content: "生成中…".to_string(),
+                style: TextStyle {
+                    size: TextSize::Sm,
+                    weight: TextWeight::Regular,
+                    ..TextStyle::default()
+                },
+            });
+        }
         // 「从这里分叉」只对用户与 Agent 的消息有意义：系统提示与工具结果不是
         // 一段可续写的上下文，拿它们当分叉点只会得到一个空会话。
         if matches!(message.role, MessageRole::User | MessageRole::Assistant) {
@@ -438,6 +475,7 @@ impl AgentsView {
                         hstack(vec![
                             badge(call.status.label(), tool_tone(call.status)),
                             ViewNode::Text {
+                                id: None,
                                 content: crate::text::truncate_chars(&call.name, 64),
                                 style: TextStyle {
                                     size: TextSize::Sm,

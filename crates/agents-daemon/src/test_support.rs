@@ -96,6 +96,10 @@ impl TestRig {
             agent_status: Arc::new(Mutex::new(BTreeMap::new())),
             automation_running: Arc::new(Mutex::new(BTreeMap::new())),
             pending_seeds: Arc::new(Mutex::new(BTreeMap::new())),
+            publisher: crate::sink::Publisher::discarding(),
+            host_protocol: Arc::new(std::sync::atomic::AtomicU32::new(2)),
+            host_request_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            pending_host_actions: Arc::new(Mutex::new(BTreeMap::new())),
         };
         Ok(Self {
             services,
