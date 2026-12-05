@@ -210,11 +210,23 @@ mod tests {
         assert_eq!(unquote_path(r#""a\\b\"c""#), r#"a\b"c"#);
     }
 
+    /// 把路径拆成「分量字符串」，用于平台无关的相等断言。
+    ///
+    /// Windows 上 `RootDir` 分量的 `OsStr` 是 `\`、Unix 上是 `/`，`Path`/`PathBuf` 的
+    /// 底层表示也跟着平台走；直接 `assert_eq!` 两个 `PathBuf` 或者比较 `to_string_lossy()`
+    /// 会把平台差异带进断言里（`/a/c` 在 Windows 上其实是 `\a\c`）。
+    /// 比较分量序列等价于比较路径语义：两侧都用**当前平台**的字面量构造，断言就与平台无关。
+    fn components_of(path: &Path) -> Vec<String> {
+        path.components()
+            .map(|component| component.as_os_str().to_string_lossy().into_owned())
+            .collect()
+    }
+
     #[test]
     fn normalize_collapses_dot_and_parent() {
         assert_eq!(
-            normalize_lexically(Path::new("/a/./b/../c")),
-            PathBuf::from("/a/c")
+            components_of(&normalize_lexically(Path::new("/a/./b/../c"))),
+            components_of(Path::new("/a/c"))
         );
         assert_eq!(
             normalize_lexically(Path::new("a/b/../../c")),
@@ -224,7 +236,10 @@ mod tests {
 
     #[test]
     fn normalize_stops_at_root() {
-        assert_eq!(normalize_lexically(Path::new("/../..")), PathBuf::from("/"));
+        let normalized = normalize_lexically(Path::new("/../.."));
+        assert_eq!(components_of(&normalized), components_of(Path::new("/")));
+        // 根之上没有父目录：这条断言本身就是平台无关的「停在根上」判定。
+        assert_eq!(normalized.parent(), None);
     }
 
     #[test]

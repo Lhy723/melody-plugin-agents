@@ -1,0 +1,53 @@
+[package]
+name = "agents-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+description = "melody.agents 的 sidecar 主进程：NDJSON 调度、进程组回收与全部 crate 的集成层"
+publish = false
+
+[lib]
+name = "agents_daemon"
+path = "src/lib.rs"
+
+[[bin]]
+name = "melody-agents"
+path = "src/main.rs"
+
+[dependencies]
+# 集成层要认识所有兄弟 crate：protocol 定帧、db 存取、acp 驱动 Agent、git 管仓库、
+# runtime 提供 PTY/待办/Cron/服务等能力、ui 产出视图与 Effect。依赖方向见 docs/06：
+# daemon 是叶子，没有别的 crate 依赖它。
+agents-protocol = { path = "../agents-protocol" }
+agents-db = { path = "../agents-db" }
+agents-acp = { path = "../agents-acp" }
+agents-git = { path = "../agents-git" }
+agents-runtime = { path = "../agents-runtime" }
+agents-ui = { path = "../agents-ui" }
+async-trait = "0.1"
+# 时间展示（会话「最后活动」、用量日期）需要本地时区；chrono 已在依赖图里
+# （agents-runtime 使用），这里只是显式声明。
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { version = "1", features = [
+    "rt-multi-thread",
+    "macros",
+    "process",
+    "io-util",
+    "sync",
+    "time",
+    "net",
+    "fs",
+] }
+
+[dev-dependencies]
+# 单测要读 plugin.toml 校验设置 Schema 与清单逐条一致。
+toml = { workspace = true }
+tempfile = "3"
+
+[lints]
+workspace = true

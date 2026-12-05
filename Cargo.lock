@@ -41,6 +41,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "agents-daemon"
+version = "0.1.0"
+dependencies = [
+ "agents-acp",
+ "agents-db",
+ "agents-git",
+ "agents-protocol",
+ "agents-runtime",
+ "agents-ui",
+ "async-trait",
+ "chrono",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "toml",
+]
+
+[[package]]
 name = "agents-db"
 version = "0.1.0"
 dependencies = [

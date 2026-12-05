@@ -103,6 +103,9 @@ fn write_into_new_subdirectory_inside_is_allowed() -> TestResult {
     Ok(())
 }
 
+// 只在 unix 跑：`std::os::unix::fs::symlink` 在 Windows 没有等价 API（建符号链接要么
+// 要开发者模式、要么要管理员权限），而目录 junction 的逃逸由生产代码里的
+// `canonicalize` 兜底，没有可移植的等价用例。
 #[cfg(unix)]
 #[test]
 fn rejects_symlink_that_escapes_the_whitelist() -> TestResult {

@@ -339,6 +339,16 @@ pub enum Effect {
         /// 数据域名。
         what: String,
     },
+    /// 拖拽分栏结束：把新比例落库。
+    ///
+    /// UI 只负责把「用户拖到哪」算成两个比例；真正写 `workspaces.split_ratio`
+    /// / `bottom_ratio` 是 daemon 的事（它才知道当前工作区 id）。
+    SaveLayout {
+        /// 上方水平分栏的首侧（中间区）占比。
+        split_ratio: f32,
+        /// 下方终端占比。
+        bottom_ratio: f32,
+    },
 }
 
 #[cfg(test)]

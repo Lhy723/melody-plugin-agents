@@ -296,6 +296,9 @@ fn command_failure_carries_the_command_and_output() -> TestResult {
     Ok(())
 }
 
+// 只在 unix 跑：靠 `/bin/sh -c "sleep 5"` 制造可控的超时。Windows 上要换成
+// `cmd /C timeout /T 5`，但 `Runner` 把 stdin 接成 `Stdio::null()`，`timeout` 在输入
+// 被重定向时会直接报错退出，测不出「超时」这条路径，所以不补 Windows 版本。
 #[cfg(unix)]
 #[test]
 fn real_runner_enforces_the_timeout() -> TestResult {

@@ -73,8 +73,16 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          TOOLCHAIN="$(sed -n 's/^channel[[:space:]]*=[[:space:]]*"\(.*\)"/\1/p' rust-toolchain.toml | head -n 1)"
-          rustup toolchain install "${TOOLCHAIN:-stable}" --profile minimal \
+          # `tr -d '\r'` 是给 Windows 的双保险：仓库用 .gitattributes 锁了 eol=lf，
+          # 但万一检出成 CRLF，`"…"$` 这个行尾锚点就匹配不到，TOOLCHAIN 变空后
+          # 下面会静默退回 stable —— 那等于绕过「工具链单一真源」，所以这里既去掉
+          # CR 又显式要求解析结果非空。
+          TOOLCHAIN="$(sed -n 's/^channel[[:space:]]*=[[:space:]]*"\(.*\)"/\1/p' rust-toolchain.toml | tr -d '\r' | head -n 1)"
+          if [ -z "${TOOLCHAIN}" ]; then
+            echo "ERROR: 读不到 rust-toolchain.toml 里的 channel 字段" >&2
+            exit 1
+          fi
+          rustup toolchain install "${TOOLCHAIN}" --profile minimal \
             --component rustfmt --component clippy
           rustc --version
           cargo --version

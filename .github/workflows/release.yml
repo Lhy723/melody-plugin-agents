@@ -34,8 +34,14 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          TOOLCHAIN="$(sed -n 's/^channel[[:space:]]*=[[:space:]]*"\(.*\)"/\1/p' rust-toolchain.toml | head -n 1)"
-          rustup toolchain install "${TOOLCHAIN:-stable}" --profile minimal \
+          # 与 ci.yml 同一份解析逻辑：去 CR 防止 CRLF 检出时锚点失配，再显式要求
+          # 非空，避免静默退回 stable 而绕过工具链单一真源。
+          TOOLCHAIN="$(sed -n 's/^channel[[:space:]]*=[[:space:]]*"\(.*\)"/\1/p' rust-toolchain.toml | tr -d '\r' | head -n 1)"
+          if [ -z "${TOOLCHAIN}" ]; then
+            echo "ERROR: 读不到 rust-toolchain.toml 里的 channel 字段" >&2
+            exit 1
+          fi
+          rustup toolchain install "${TOOLCHAIN}" --profile minimal \
             --component rustfmt --component clippy
           rustc --version
           cargo --version

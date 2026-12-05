@@ -422,6 +422,11 @@ pub struct CheckVm {
 }
 
 /// 待办状态。
+///
+/// 与 `agents-db::TodoStatus` / `agents-runtime::todos::TodoStatus` **逐态对齐**
+/// （queued / running / review / merged / failed / cancelled）：daemon 直接把
+/// 数据库的 `status` 放进 [`TodoVm`]，两套词表一旦不同，`review` / `failed`
+/// 会在反序列化时被拒。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TodoStatus {
@@ -430,10 +435,12 @@ pub enum TodoStatus {
     Queued,
     /// 执行中。
     Running,
-    /// 已完成。
-    Done,
+    /// 已产出改动，等待审查。
+    Review,
     /// 已合并。
     Merged,
+    /// 执行失败。
+    Failed,
     /// 已取消。
     Cancelled,
 }
@@ -444,10 +451,16 @@ impl TodoStatus {
         match self {
             Self::Queued => "排队",
             Self::Running => "执行中",
-            Self::Done => "已完成",
+            Self::Review => "待审查",
             Self::Merged => "已合并",
+            Self::Failed => "失败",
             Self::Cancelled => "已取消",
         }
+    }
+
+    /// 是否终态。
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Merged | Self::Failed | Self::Cancelled)
     }
 }
 
@@ -607,8 +620,8 @@ pub struct AutomationVm {
     /// 名称。
     #[serde(default)]
     pub name: String,
-    /// Cron 表达式。
-    #[serde(default)]
+    /// Cron 表达式（数据库/运行时字段名是 `cron_expr`，两种写法都接受）。
+    #[serde(default, alias = "cron_expr")]
     pub cron: String,
     /// 是否启用。
     #[serde(default)]
@@ -663,8 +676,8 @@ pub struct NoticeVm {
 pub struct SearchHitVm {
     /// 会话 id。
     pub session_id: String,
-    /// 会话标题。
-    #[serde(default)]
+    /// 会话标题（数据库 `SearchHit.title` 直接映射过来，两种字段名都接受）。
+    #[serde(default, alias = "title")]
     pub session_title: String,
     /// 片段。
     #[serde(default)]
@@ -848,5 +861,45 @@ mod tests {
         assert!(!composer.has_text());
         composer.draft = "  你好  ".to_string();
         assert!(composer.has_text());
+    }
+
+    /// 待办状态必须覆盖 db/runtime 的六态（audit C2）：少一个状态就会让
+    /// `ViewUpdate` 里的 `review` / `failed` 反序列化失败。
+    #[test]
+    fn todo_status_covers_all_six_states() {
+        for (status, label) in [
+            (TodoStatus::Queued, "排队"),
+            (TodoStatus::Running, "执行中"),
+            (TodoStatus::Review, "待审查"),
+            (TodoStatus::Merged, "已合并"),
+            (TodoStatus::Failed, "失败"),
+            (TodoStatus::Cancelled, "已取消"),
+        ] {
+            assert_eq!(status.label(), label);
+        }
+        assert!(TodoStatus::Merged.is_terminal());
+        assert!(TodoStatus::Failed.is_terminal());
+        assert!(!TodoStatus::Review.is_terminal());
+    }
+
+    /// 数据库/运行时字段名（`cron_expr`、`title`）可以直接反序列化进 UI 模型
+    /// （audit C4 / C6）。
+    #[test]
+    fn view_models_accept_database_field_names() -> Result<(), serde_json::Error> {
+        let automation: AutomationVm = serde_json::from_str(
+            r#"{"id":"a1","name":"每日构建","cron_expr":"*/5 * * * *","enabled":true}"#,
+        )?;
+        assert_eq!(automation.cron, "*/5 * * * *");
+        assert_eq!(
+            serde_json::to_value(&automation)?
+                .get("cron")
+                .and_then(|v| v.as_str()),
+            Some("*/5 * * * *")
+        );
+
+        let hit: SearchHitVm =
+            serde_json::from_str(r#"{"session_id":"s1","title":"会话标题","snippet":"片段"}"#)?;
+        assert_eq!(hit.session_title, "会话标题");
+        Ok(())
     }
 }

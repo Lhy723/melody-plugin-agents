@@ -1,0 +1,1207 @@
+//! 端到端测试：真的启动 `melody-agents` 二进制，走 NDJSON 协议。
+//!
+//! 覆盖任务书 §9 的六类场景，外加三条关键集成链路：
+//!
+//! 1. `start → render → dispatch → view_patched → terminal_output → stop → shutdown`；
+//! 2. 未知事件 / 未知 pane / 非法 JSON 不拖垮进程；
+//! 3. 超长行不会让进程 allocate 爆炸；
+//! 4. `settings_changed` → `view_replaced` 且新设置生效；
+//! 5. 本地桥接 `submit_task` / `cancel_task` 的 Progress→Completed 闭环；
+//! 6. 优雅停机后 ACP 假 Agent 与 shell 都不再存活；
+//! 7. `SendPrompt` 流式增量 → 助手消息 / Token 用量落库；
+//! 8. `CreateWorktree` 在真实 Git 仓库上建到 daemon 管理目录；
+//! 9. `RunTodo` 串起 WorktreeProvisioner + AgentExecutor + TodoStore，停在 review。
+//!
+//! 文件整体只在 unix 编译：fixture 是 bash + python3，进程存活断言用
+//! `pgrep` / `kill -0`。
+
+#![cfg(unix)]
+
+use std::error::Error;
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use agents_db::{CustomAgent, CustomAgentRepo, Db};
+use agents_protocol::{BridgeEndpoint, BridgeFrame, FrameReader, FrameWriter};
+
+type TestResult = Result<(), Box<dyn Error>>;
+
+const PLUGIN_ID: &str = "melody.agents";
+const PROTOCOL_VERSION: u32 = 1;
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 测试宿主
+// ═══════════════════════════════════════════════════════════════════════════
+
+struct Daemon {
+    child: Child,
+    stdin: ChildStdin,
+    frames: Receiver<serde_json::Value>,
+    stderr: Arc<Mutex<Vec<String>>>,
+    config_dir: PathBuf,
+    // 三个临时目录必须活到进程退出：drop 会删目录，daemon 的 SQLite/桥接文件都在里面。
+    _config: tempfile::TempDir,
+    _authorized: tempfile::TempDir,
+    _plugin: tempfile::TempDir,
+    _reader: JoinHandle<()>,
+    _stderr_reader: JoinHandle<()>,
+}
+
+impl Daemon {
+    fn spawn(
+        config: tempfile::TempDir,
+        authorized: tempfile::TempDir,
+        plugin: tempfile::TempDir,
+        extra_env: &[(&str, String)],
+    ) -> Result<Self, Box<dyn Error>> {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_melody-agents"));
+        command
+            .env("MELODY_PLUGIN_ID", PLUGIN_ID)
+            .env("MELODY_CONFIG_DIR", config.path())
+            .env(
+                "MELODY_AUTHORIZED_DIRS",
+                authorized_json(authorized.path())?,
+            )
+            .env("MELODY_PLUGIN_DIR", plugin.path())
+            .env("MELODY_PROTOCOL_VERSION", PROTOCOL_VERSION.to_string())
+            .env("MELODY_AGENTS_TEST_MODE", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for (key, value) in extra_env {
+            command.env(key, value);
+        }
+        let mut child = command.spawn()?;
+        let stdin = child.stdin.take().ok_or("daemon 缺少 stdin")?;
+        let stdout = child.stdout.take().ok_or("daemon 缺少 stdout")?;
+        let stderr_pipe = child.stderr.take().ok_or("daemon 缺少 stderr")?;
+
+        let (tx, frames) = mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                let Ok(line) = line else { break };
+                if line.trim().is_empty() {
+                    continue;
+                }
+                match serde_json::from_str::<serde_json::Value>(&line) {
+                    Ok(value) => {
+                        if tx.send(value).is_err() {
+                            break;
+                        }
+                    }
+                    Err(error) => {
+                        eprintln!("daemon stdout 出现非 JSON 行（测试直接失败）：{error}：{line}");
+                        break;
+                    }
+                }
+            }
+        });
+        let stderr = Arc::new(Mutex::new(Vec::new()));
+        let collected = Arc::clone(&stderr);
+        let stderr_reader = std::thread::spawn(move || {
+            for line in BufReader::new(stderr_pipe).lines() {
+                let Ok(line) = line else { break };
+                if let Ok(mut buffer) = collected.lock() {
+                    buffer.push(line);
+                }
+            }
+        });
+
+        let config_dir = config.path().to_path_buf();
+        Ok(Self {
+            child,
+            stdin,
+            frames,
+            stderr,
+            config_dir,
+            _config: config,
+            _authorized: authorized,
+            _plugin: plugin,
+            _reader: reader,
+            _stderr_reader: stderr_reader,
+        })
+    }
+
+    fn send(&mut self, frame: &serde_json::Value) -> Result<(), Box<dyn Error>> {
+        let line = serde_json::to_string(frame)?;
+        self.send_raw(&line)
+    }
+
+    fn send_raw(&mut self, line: &str) -> Result<(), Box<dyn Error>> {
+        self.stdin.write_all(line.as_bytes())?;
+        self.stdin.write_all(b"\n")?;
+        self.stdin.flush()?;
+        Ok(())
+    }
+
+    /// 读到指定 `type` 的帧，跳过其间的其他帧。
+    fn recv_kind(&self, kind: &str, timeout: Duration) -> Result<serde_json::Value, String> {
+        let deadline = Instant::now() + timeout;
+        let mut seen = Vec::new();
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(format!("等待 `{kind}` 超时；期间收到：{seen:?}"));
+            }
+            match self.frames.recv_timeout(deadline - now) {
+                Ok(value) => {
+                    if value.get("type").and_then(|value| value.as_str()) == Some(kind) {
+                        return Ok(value);
+                    }
+                    seen.push(value);
+                }
+                Err(_) => {
+                    return Err(format!("等待 `{kind}` 超时；期间收到：{seen:?}"));
+                }
+            }
+        }
+    }
+
+    /// 读到 `kinds` 里任意一种帧（整树重发与增量补丁都接受）。
+    fn recv_any(&self, kinds: &[&str], timeout: Duration) -> Result<serde_json::Value, String> {
+        let deadline = Instant::now() + timeout;
+        let mut seen = Vec::new();
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(format!("等待 {kinds:?} 超时；期间收到：{seen:?}"));
+            }
+            match self.frames.recv_timeout(deadline - now) {
+                Ok(value) => {
+                    let kind = value.get("type").and_then(|value| value.as_str());
+                    if kind.map(|kind| kinds.contains(&kind)).unwrap_or(false) {
+                        return Ok(value);
+                    }
+                    seen.push(value);
+                }
+                Err(error) => {
+                    return Err(format!(
+                        "等待 {kinds:?} 失败（{error:?}）；期间收到：{seen:?}"
+                    ))
+                }
+            }
+        }
+    }
+
+    fn stderr_text(&self) -> String {
+        self.stderr
+            .lock()
+            .map(|lines| lines.join("\n"))
+            .unwrap_or_default()
+    }
+
+    fn start(&mut self, settings: serde_json::Value) -> TestResult {
+        self.send(&start_frame(1, settings))?;
+        let response = self
+            .recv_kind("response", Duration::from_secs(10))
+            .map_err(failure)?;
+        assert_eq!(response["request_id"], 1);
+        assert_eq!(response["ok"], true, "start 失败：{response}");
+        Ok(())
+    }
+
+    fn attach_stderr(&self, error: String) -> String {
+        format!("{error}\n--- daemon stderr ---\n{}", self.stderr_text())
+    }
+
+    fn wait_exit(&mut self, timeout: Duration) -> Result<ExitStatus, String> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(status)) => return Ok(status),
+                Ok(None) => {}
+                Err(error) => return Err(format!("等待进程退出失败：{error}")),
+            }
+            if Instant::now() >= deadline {
+                let _ = self.child.kill();
+                return Err(format!("进程未在 {timeout:?} 内退出"));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn shutdown(mut self) -> Result<ExitStatus, String> {
+        if let Err(error) = self.send(&serde_json::json!({ "type": "shutdown" })) {
+            return Err(format!("发送 shutdown 失败：{error}"));
+        }
+        // `shutdown` 帧本身就会让 daemon 退出；stdin 保持打开也没关系。
+        match self.wait_exit(Duration::from_secs(5)) {
+            Ok(status) => Ok(status),
+            Err(error) => Err(format!(
+                "{error}\n--- daemon stderr（停机后）---\n{}",
+                self.stderr_text()
+            )),
+        }
+    }
+
+    fn pid(&self) -> u32 {
+        self.child.id()
+    }
+}
+
+fn failure(message: String) -> Box<dyn Error> {
+    Box::new(std::io::Error::other(message))
+}
+
+fn authorized_json(path: &Path) -> Result<String, Box<dyn Error>> {
+    Ok(serde_json::to_string(&vec![path
+        .to_string_lossy()
+        .to_string()])?)
+}
+
+fn start_frame(request_id: u64, settings: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "type": "start",
+        "request_id": request_id,
+        "protocol": PROTOCOL_VERSION,
+        "plugin_id": PLUGIN_ID,
+        "plugin_dir": "",
+        "config_dir": "",
+        "authorized_dirs": [],
+        "settings": settings,
+    })
+}
+
+/// 深度优先找 `type == "button" && id == <id>` 的节点。
+fn find_button(value: &serde_json::Value, id: &str) -> bool {
+    match value {
+        serde_json::Value::Object(map) => {
+            if map.get("type").and_then(|value| value.as_str()) == Some("button")
+                && map.get("id").and_then(|value| value.as_str()) == Some(id)
+            {
+                return true;
+            }
+            map.values().any(|child| find_button(child, id))
+        }
+        serde_json::Value::Array(items) => items.iter().any(|child| find_button(child, id)),
+        _ => false,
+    }
+}
+
+fn child_pids(pid: u32) -> Vec<u32> {
+    let output = match Command::new("pgrep")
+        .arg("-P")
+        .arg(pid.to_string())
+        .output()
+    {
+        Ok(output) => output,
+        Err(_) => return Vec::new(),
+    };
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| line.trim().parse::<u32>().ok())
+        .collect()
+}
+
+fn pid_alive(pid: u32) -> bool {
+    Command::new("kill")
+        .arg("-0")
+        .arg(pid.to_string())
+        .stderr(Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
+fn wait_pids_gone(pids: &[u32], timeout: Duration) -> Vec<u32> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let alive: Vec<u32> = pids.iter().copied().filter(|pid| pid_alive(*pid)).collect();
+        if alive.is_empty() || Instant::now() >= deadline {
+            return alive;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+}
+
+fn fixture(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join(name)
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 1. 全闭环：start → render → dispatch → view_patched → terminal_output → stop
+// ═══════════════════════════════════════════════════════════════════════════
+
+#[test]
+fn full_protocol_loop_with_terminal_and_graceful_stop() -> TestResult {
+    let config = tempfile::tempdir()?;
+    let authorized = tempfile::tempdir()?;
+    let plugin = tempfile::tempdir()?;
+    let mut daemon = Daemon::spawn(
+        config,
+        authorized,
+        plugin,
+        &[("MELODY_AGENTS_TEST_SHELL", "/bin/cat".to_string())],
+    )?;
+    daemon.start(serde_json::json!({}))?;
+
+    // render：根必须是 Page。
+    daemon.send(&serde_json::json!({
+        "type": "render",
+        "request_id": 2,
+        "settings": {},
+    }))?;
+    let response = daemon
+        .recv_kind("response", Duration::from_secs(10))
+        .map_err(|error| daemon.attach_stderr(error))?;
+    assert_eq!(response["request_id"], 2);
+    let view = response.get("view").ok_or("render 响应缺少 view")?;
+    assert_eq!(view["type"], "page", "首帧根节点必须是 Page：{view}");
+    assert!(
+        find_button(view, "terminal-new"),
+        "render 树里找不到「新建终端」按钮"
+    );
+
+    // dispatch：点「新建终端」。
+    daemon.send(&serde_json::json!({
+        "type": "dispatch",
+        "request_id": 3,
+        "event": { "type": "button_click", "id": "terminal-new" },
+        "settings": {},
+    }))?;
+    let ack = daemon
+        .recv_kind("response", Duration::from_secs(10))
+        .map_err(|error| daemon.attach_stderr(error))?;
+    assert_eq!(ack["request_id"], 3);
+    assert_eq!(ack["ok"], true);
+    let patch = daemon
+        .recv_kind("view_patched", Duration::from_secs(10))
+        .map_err(|error| daemon.attach_stderr(error))?;
+    assert!(
+        patch.to_string().contains("terminal-region"),
+        "终端打开后应推送 terminal-region 的补丁：{patch}"
+    );
+
+    // 记录当前子进程（/bin/cat），停机后断言全部消失。
+    let children = child_pids(daemon.pid());
+    assert!(!children.is_empty(), "PTY 子进程应该已经拉起");
+
+    // terminal_input → terminal_output。
+    daemon.send(&serde_json::json!({
+        "type": "terminal_input",
+        "pane_id": "term-1",
+        "bytes": b"hello\n".to_vec(),
+    }))?;
+    let output = daemon
+        .recv_kind("terminal_output", Duration::from_secs(10))
+        .map_err(|error| daemon.attach_stderr(error))?;
+    assert_eq!(output["pane_id"], "term-1");
+    let bytes: Vec<u8> = output["bytes"]
+        .as_array()
+        .ok_or("terminal_output.bytes 不是数组")?
+        .iter()
+        .filter_map(|value| value.as_u64().and_then(|value| u8::try_from(value).ok()))
+        .collect();
+    assert!(
+        String::from_utf8_lossy(&bytes).contains("hello"),
+        "终端回显里没有 hello：{:?}",
+        String::from_utf8_lossy(&bytes)
+    );
+
+    // stop：回 ok 后 2 秒内退出。
+    daemon.send(&serde_json::json!({
+        "type": "stop",
+        "request_id": 4,
+    }))?;
+    let ack = daemon
+        .recv_kind("response", Duration::from_secs(10))
+        .map_err(|error| daemon.attach_stderr(error))?;
+    assert_eq!(ack["request_id"], 4);
+    assert_eq!(ack["ok"], true);
+    let status = daemon
+        .wait_exit(Duration::from_secs(2))
+        .map_err(|error| daemon.attach_stderr(error))?;
+    assert_eq!(status.code(), Some(0), "优雅停机退出码必须是 0");
+
+    // 子进程全部不存活。
+    let alive = wait_pids_gone(&children, Duration::from_secs(2));
+    assert!(alive.is_empty(), "停机后仍有子进程存活：{alive:?}");
+    Ok(())
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 2. 坏输入不拖垮进程
+// ═══════════════════════════════════════════════════════════════════════════
+
+#[test]
+fn malformed_lines_and_unknown_ids_do_not_kill_the_daemon() -> TestResult {
+    let config = tempfile::tempdir()?;
+    let authorized = tempfile::tempdir()?;
+    let plugin = tempfile::tempdir()?;
+    let mut daemon = Daemon::spawn(config, authorized, plugin, &[])?;
+    daemon.start(serde_json::json!({}))?;
+
+    daemon.send_raw("{这不是 JSON")?;
+    daemon.send(&serde_json::json!({
+        "type": "dispatch",
+        "request_id": 10,
+        "event": { "type": "button_click", "id": "no-such-widget" },
+        "settings": {},
+    }))?;
+    let ack = daemon
+        .recv_kind("response", Duration::from_secs(10))
+        .map_err(|error| daemon.attach_stderr(error))?;
+    assert_eq!(ack["request_id"], 10);
+    assert_eq!(ack["ok"], true, "未知控件的事件也必须回 ok：{ack}");
+
+    daemon.send(&serde_json::json!({
+        "type": "terminal_input",
+        "pane_id": "term-does-not-exist",
+        "bytes": b"x".to_vec(),
+    }))?;
+    daemon.send(&serde_json::json!({
+        "type": "terminal_resize",
+        "pane_id": "term-does-not-exist",
+        "cols": 80,
+        "rows": 24,
+    }))?;
+
+    daemon.send(&serde_json::json!({
+        "type": "render",
+        "request_id": 11,
+        "settings": {},
+    }))?;
+    let response = daemon
+        .recv_kind("response", Duration::from_secs(10))
+        .map_err(|error| daemon.attach_stderr(error))?;
+    assert_eq!(response["request_id"], 11);
+    assert_eq!(response["view"]["type"], "page");
+
+    let stderr_text = daemon.stderr_text();
+    let status = daemon
+        .shutdown()
+        .map_err(|error| format!("{error}\n--- daemon stderr ---\n{stderr_text}"))?;
+    assert_eq!(status.code(), Some(0));
+    Ok(())
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 3. 超长行
+// ═══════════════════════════════════════════════════════════════════════════
+
+#[test]
+fn oversized_line_is_rejected_without_killing_the_process() -> TestResult {
+    let config = tempfile::tempdir()?;
+    let authorized = tempfile::tempdir()?;
+    let plugin = tempfile::tempdir()?;
+    let mut daemon = Daemon::spawn(config, authorized, plugin, &[])?;
+    daemon.start(serde_json::json!({}))?;
+
+    // 1.2 MiB 的单行：协议层应报 LineTooLong 并丢到行尾，后续帧仍然可用。
+    let oversized = "x".repeat(1024 * 1024 + 200_000);
+    daemon.send_raw(&oversized)?;
+    daemon.send(&serde_json::json!({
+        "type": "render",
+        "request_id": 20,
+        "settings": {},
+    }))?;
+    let response = daemon
+        .recv_kind("response", Duration::from_secs(15))
+        .map_err(|error| daemon.attach_stderr(error))?;
+    assert_eq!(response["request_id"], 20);
+    assert_eq!(response["view"]["type"], "page");
+
+    let stderr_text = daemon.stderr_text();
+    let status = daemon
+        .shutdown()
+        .map_err(|error| format!("{error}\n--- daemon stderr ---\n{stderr_text}"))?;
+    assert_eq!(status.code(), Some(0));
+    Ok(())
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 4. 设置变更
+// ═══════════════════════════════════════════════════════════════════════════
+
+#[test]
+fn settings_changed_pushes_a_full_view() -> TestResult {
+    let config = tempfile::tempdir()?;
+    let authorized = tempfile::tempdir()?;
+    let plugin = tempfile::tempdir()?;
+    let mut daemon = Daemon::spawn(config, authorized, plugin, &[])?;
+    daemon.start(serde_json::json!({ "max_parallel": 4.0 }))?;
+
+    daemon.send(&serde_json::json!({
+        "type": "settings_changed",
+        "request_id": 30,
+        "settings": { "max_parallel": 8.0, "terminal_shell": "/bin/echo" },
+    }))?;
+    let ack = daemon
+        .recv_kind("response", Duration::from_secs(10))
+        .map_err(|error| daemon.attach_stderr(error))?;
+    assert_eq!(ack["request_id"], 30);
+    assert_eq!(ack["ok"], true);
+
+    let replaced = daemon
+        .recv_kind("view_replaced", Duration::from_secs(10))
+        .map_err(|error| daemon.attach_stderr(error))?;
+    assert_eq!(replaced["view"]["type"], "page");
+
+    // 打开设置页再 render：新设置值必须出现在滑块上。
+    daemon.send(&serde_json::json!({
+        "type": "dispatch",
+        "request_id": 31,
+        "event": { "type": "button_click", "id": "sidebar-settings" },
+        "settings": { "max_parallel": 8.0, "terminal_shell": "/bin/echo" },
+    }))?;
+    let ack = daemon
+        .recv_kind("response", Duration::from_secs(10))
+        .map_err(|error| daemon.attach_stderr(error))?;
+    assert_eq!(ack["request_id"], 31);
+    assert_eq!(ack["ok"], true);
+
+    daemon.send(&serde_json::json!({
+        "type": "render",
+        "request_id": 32,
+        "settings": { "max_parallel": 8.0, "terminal_shell": "/bin/echo" },
+    }))?;
+    let response = daemon
+        .recv_kind("response", Duration::from_secs(10))
+        .map_err(|error| daemon.attach_stderr(error))?;
+    assert_eq!(response["request_id"], 32);
+    let text = response.to_string();
+    assert!(
+        text.contains("settings-field-max_parallel"),
+        "设置页没有渲染 max_parallel：{text}"
+    );
+    // 设置页的滑块值应变成 8（数值可能被序列化成 8.0）。
+    assert!(
+        text.contains("\"value\":8") || text.contains("\"value\":8.0"),
+        "新设置值没有生效（找不到 value=8）：{text}"
+    );
+
+    let stderr_text = daemon.stderr_text();
+    let status = daemon
+        .shutdown()
+        .map_err(|error| format!("{error}\n--- daemon stderr ---\n{stderr_text}"))?;
+    assert_eq!(status.code(), Some(0));
+    Ok(())
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 4.5 对话：SendPrompt 流式 → 落库
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// 反复 render 直到视图里出现某个字符串（会话创建、回合落库都是异步的）。
+fn wait_render_contains(
+    daemon: &mut Daemon,
+    needle: &str,
+    timeout: Duration,
+) -> Result<serde_json::Value, String> {
+    let deadline = Instant::now() + timeout;
+    let mut request_id = 1000_u64;
+    loop {
+        if Instant::now() >= deadline {
+            return Err(format!("等待视图出现 `{needle}` 超时"));
+        }
+        daemon
+            .send(&serde_json::json!({
+                "type": "render",
+                "request_id": request_id,
+                "settings": {},
+            }))
+            .map_err(|error| error.to_string())?;
+        request_id += 1;
+        let response = daemon.recv_kind("response", Duration::from_secs(10))?;
+        if response.to_string().contains(needle) {
+            return Ok(response);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn prompt_turn_streams_and_persists_the_turn() -> TestResult {
+    let config = tempfile::tempdir()?;
+    let authorized = tempfile::tempdir()?;
+    let plugin = tempfile::tempdir()?;
+    let db_path = config.path().join("agents.db");
+    seed_fake_agent(&db_path)?;
+    let pid_file = config.path().join("fake-pids.txt");
+    let mut daemon = Daemon::spawn(
+        config,
+        authorized,
+        plugin,
+        &[("FAKE_ACP_PID_FILE", pid_file.to_string_lossy().to_string())],
+    )?;
+    daemon.start(serde_json::json!({ "default_agent": "fake" }))?;
+
+    // 选 fake Agent。
+    daemon.send(&serde_json::json!({
+        "type": "dispatch",
+        "request_id": 40,
+        "event": { "type": "select_changed", "id": "composer-agent", "value": "fake" },
+        "settings": { "default_agent": "fake" },
+    }))?;
+    let ack = daemon
+        .recv_kind("response", Duration::from_secs(10))
+        .map_err(|error| daemon.attach_stderr(error))?;
+    assert_eq!(ack["ok"], true);
+
+    // 新建会话（异步落库 + 推 Sessions）。
+    daemon.send(&serde_json::json!({
+        "type": "dispatch",
+        "request_id": 41,
+        "event": { "type": "button_click", "id": "sidebar-new-session" },
+        "settings": { "default_agent": "fake" },
+    }))?;
+    let ack = daemon
+        .recv_kind("response", Duration::from_secs(10))
+        .map_err(|error| daemon.attach_stderr(error))?;
+    assert_eq!(ack["request_id"], 41);
+    wait_render_contains(&mut daemon, "sidebar-session-", Duration::from_secs(10))
+        .map_err(|error| daemon.attach_stderr(error))?;
+
+    // 提交一条消息。
+    daemon.send(&serde_json::json!({
+        "type": "dispatch",
+        "request_id": 42,
+        "event": { "type": "composer_submitted", "id": "composer", "value": "你好，Agent" },
+        "settings": { "default_agent": "fake" },
+    }))?;
+    let ack = daemon
+        .recv_kind("response", Duration::from_secs(10))
+        .map_err(|error| daemon.attach_stderr(error))?;
+    assert_eq!(ack["request_id"], 42);
+
+    // 等流式内容出现在补丁里（ContentDelta → set_widget_props）。
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut streamed = false;
+    while !streamed {
+        if Instant::now() >= deadline {
+            return Err(daemon.attach_stderr("等待流式内容超时".to_string()).into());
+        }
+        let frame = daemon
+            .recv_any(&["view_patched", "view_replaced"], Duration::from_secs(10))
+            .map_err(|error| daemon.attach_stderr(error))?;
+        if frame.to_string().contains("收到：你好，Agent") {
+            streamed = true;
+        }
+    }
+
+    // 回合结束后整树里能看到落库的助手消息。
+    let view = wait_render_contains(&mut daemon, "收到：你好，Agent", Duration::from_secs(20))
+        .map_err(|error| daemon.attach_stderr(error))?;
+    assert_eq!(view["view"]["type"], "page");
+
+    // 直接查库：助手消息正文、token 用量都应写入。
+    let db = Db::open(&db_path)?;
+    let sessions = agents_db::SessionRepo::new(db.clone()).list(0, 10)?;
+    assert!(!sessions.is_empty(), "会话没有落库");
+    let messages = agents_db::MessageRepo::new(db.clone()).list_page(&sessions[0].id, 0, 50)?;
+    assert!(
+        messages
+            .iter()
+            .any(|message| message.content_md.contains("收到：你好，Agent")),
+        "助手消息没有落库：{messages:?}"
+    );
+    let usage = agents_db::TokenUsageRepo::new(db).summary()?;
+    assert!(usage.input_tokens > 0, "token 用量没有写入");
+
+    let pids = read_pids(&pid_file);
+    let stderr_text = daemon.stderr_text();
+    let status = daemon
+        .shutdown()
+        .map_err(|error| format!("{error}\n--- daemon stderr ---\n{stderr_text}"))?;
+    assert_eq!(status.code(), Some(0));
+    let alive = wait_pids_gone(&pids, Duration::from_secs(3));
+    assert!(alive.is_empty(), "停机后假 Agent 仍然存活：{alive:?}");
+    Ok(())
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 4.6 Worktree：真实 Git 仓库上的创建路径
+// ═══════════════════════════════════════════════════════════════════════════
+
+fn run_git(root: &Path, args: &[&str]) -> Result<(), Box<dyn Error>> {
+    let status = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()?;
+    if !status.success() {
+        return Err(format!("git {args:?} 失败").into());
+    }
+    Ok(())
+}
+
+#[test]
+fn create_worktree_uses_the_daemon_managed_directory() -> TestResult {
+    let config = tempfile::tempdir()?;
+    let authorized = tempfile::tempdir()?;
+    let plugin = tempfile::tempdir()?;
+    let repo_root = authorized.path().join("repo");
+    std::fs::create_dir_all(&repo_root)?;
+    run_git(&repo_root, &["init", "-b", "main"])?;
+    run_git(&repo_root, &["config", "user.email", "test@example.com"])?;
+    run_git(&repo_root, &["config", "user.name", "Test"])?;
+    std::fs::write(repo_root.join("README.md"), b"# demo\n")?;
+    run_git(&repo_root, &["add", "README.md"])?;
+    run_git(&repo_root, &["commit", "-m", "init"])?;
+
+    // 预先建好工作区与会话：daemon 启动后会直接选中它。
+    let db_path = config.path().join("agents.db");
+    let db = Db::open(&db_path)?;
+    db.migrate()?;
+    let workspace = agents_db::Workspace::new("repo", repo_root.display().to_string());
+    agents_db::WorkspaceRepo::new(db.clone()).insert(&workspace)?;
+    let session = agents_db::Session::new(&workspace.id, "claude-code", "测试会话");
+    agents_db::SessionRepo::new(db.clone()).insert(&session)?;
+    drop(db);
+
+    let mut daemon = Daemon::spawn(config, authorized, plugin, &[])?;
+    daemon.start(serde_json::json!({}))?;
+    // 等会话树渲染出来（活动会话 = 预置会话）。
+    wait_render_contains(&mut daemon, "sidebar-session-", Duration::from_secs(10))
+        .map_err(|error| daemon.attach_stderr(error))?;
+
+    daemon.send(&serde_json::json!({
+        "type": "dispatch",
+        "request_id": 50,
+        "event": { "type": "button_click", "id": "conv-worktree" },
+        "settings": {},
+    }))?;
+    let ack = daemon
+        .recv_kind("response", Duration::from_secs(10))
+        .map_err(|error| daemon.attach_stderr(error))?;
+    assert_eq!(ack["request_id"], 50);
+
+    // 等到「Worktree 已创建」通知（或者拿到明确错误）。
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut created = false;
+    while !created {
+        if Instant::now() >= deadline {
+            return Err(daemon
+                .attach_stderr("等待 Worktree 创建通知超时".to_string())
+                .into());
+        }
+        let frame = daemon
+            .recv_any(&["view_patched", "view_replaced"], Duration::from_secs(10))
+            .map_err(|error| daemon.attach_stderr(error))?;
+        let text = frame.to_string();
+        if text.contains("Worktree 已创建") {
+            created = true;
+        } else if text.contains("创建 Worktree 失败") || text.contains("不是一个 Git 仓库")
+        {
+            return Err(daemon.attach_stderr(text).into());
+        }
+    }
+
+    let short: String = session.id.chars().take(8).collect();
+    let worktree = daemon.config_dir.join("worktrees").join(&short);
+    assert!(
+        worktree.is_dir(),
+        "worktree 目录不存在：{}",
+        worktree.display()
+    );
+    let branch = format!("agents/session-{short}");
+    let list = Command::new("git")
+        .arg("-C")
+        .arg(&repo_root)
+        .args(["worktree", "list", "--porcelain"])
+        .output()?;
+    let list_text = String::from_utf8_lossy(&list.stdout);
+    assert!(
+        list_text.contains(&worktree.display().to_string()),
+        "git worktree 列表里没有新目录：{list_text}"
+    );
+    assert!(
+        list_text.contains(&format!("branch refs/heads/{branch}")),
+        "worktree 没有绑到预期分支 {branch}：{list_text}"
+    );
+
+    let stderr_text = daemon.stderr_text();
+    let status = daemon
+        .shutdown()
+        .map_err(|error| format!("{error}\n--- daemon stderr ---\n{stderr_text}"))?;
+    assert_eq!(status.code(), Some(0));
+    Ok(())
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 4.7 待办：RunTodo → Worktree + Agent + Review
+// ═══════════════════════════════════════════════════════════════════════════
+
+fn find_button_with_prefix(value: &serde_json::Value, prefix: &str) -> Option<String> {
+    match value {
+        serde_json::Value::Object(map) => {
+            if map.get("type").and_then(|value| value.as_str()) == Some("button") {
+                if let Some(id) = map.get("id").and_then(|value| value.as_str()) {
+                    if id.starts_with(prefix) {
+                        return Some(id.to_string());
+                    }
+                }
+            }
+            map.values()
+                .find_map(|child| find_button_with_prefix(child, prefix))
+        }
+        serde_json::Value::Array(items) => items
+            .iter()
+            .find_map(|child| find_button_with_prefix(child, prefix)),
+        _ => None,
+    }
+}
+
+#[test]
+fn run_todo_drives_worktree_agent_and_review_state() -> TestResult {
+    let config = tempfile::tempdir()?;
+    let authorized = tempfile::tempdir()?;
+    let plugin = tempfile::tempdir()?;
+    let repo_root = authorized.path().join("repo");
+    std::fs::create_dir_all(&repo_root)?;
+    run_git(&repo_root, &["init", "-b", "main"])?;
+    run_git(&repo_root, &["config", "user.email", "test@example.com"])?;
+    run_git(&repo_root, &["config", "user.name", "Test"])?;
+    std::fs::write(repo_root.join("README.md"), b"# demo\n")?;
+    run_git(&repo_root, &["add", "README.md"])?;
+    run_git(&repo_root, &["commit", "-m", "init"])?;
+
+    let db_path = config.path().join("agents.db");
+    let db = Db::open(&db_path)?;
+    db.migrate()?;
+    let mut agent = CustomAgent::new(
+        "Fake ACP",
+        fixture("fake-acp-agent.sh").display().to_string(),
+    );
+    agent.id = "fake".to_string();
+    CustomAgentRepo::new(db.clone()).insert(&agent)?;
+    let workspace = agents_db::Workspace::new("repo", repo_root.display().to_string());
+    agents_db::WorkspaceRepo::new(db.clone()).insert(&workspace)?;
+    let mut todo = agents_db::Todo::new(&workspace.id, "让 Agent 干点活");
+    todo.prompt = Some("做个小事".to_string());
+    todo.agent_id = Some("fake".to_string());
+    agents_db::TodoRepo::new(db.clone()).insert(&todo)?;
+    drop(db);
+
+    let pid_file = config.path().join("fake-pids.txt");
+    let mut daemon = Daemon::spawn(
+        config,
+        authorized,
+        plugin,
+        &[("FAKE_ACP_PID_FILE", pid_file.to_string_lossy().to_string())],
+    )?;
+    daemon.start(serde_json::json!({ "default_agent": "fake", "max_parallel": 2.0 }))?;
+
+    // 切到看板 Tab。
+    daemon.send(&serde_json::json!({
+        "type": "dispatch",
+        "request_id": 60,
+        "event": {
+            "type": "tab_selected",
+            "id": "center-tabs",
+            "tab_id": "center-tab-board"
+        },
+        "settings": { "default_agent": "fake", "max_parallel": 2.0 },
+    }))?;
+    let ack = daemon
+        .recv_kind("response", Duration::from_secs(10))
+        .map_err(|error| daemon.attach_stderr(error))?;
+    assert_eq!(ack["ok"], true);
+
+    // 找「运行」按钮（id 由树决定，不硬编码序号）。
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut run_id = None;
+    let mut request_id = 70_u64;
+    while run_id.is_none() {
+        if Instant::now() >= deadline {
+            return Err(daemon
+                .attach_stderr("看板上找不到待办运行按钮".to_string())
+                .into());
+        }
+        daemon.send(&serde_json::json!({
+            "type": "render",
+            "request_id": request_id,
+            "settings": { "default_agent": "fake", "max_parallel": 2.0 },
+        }))?;
+        request_id += 1;
+        let response = daemon
+            .recv_kind("response", Duration::from_secs(10))
+            .map_err(|error| daemon.attach_stderr(error))?;
+        run_id = find_button_with_prefix(&response["view"], "board-todo-run-");
+        if run_id.is_none() {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    let run_id = run_id.ok_or("看板上没有待办运行按钮")?;
+
+    daemon.send(&serde_json::json!({
+        "type": "dispatch",
+        "request_id": 80,
+        "event": { "type": "button_click", "id": run_id },
+        "settings": { "default_agent": "fake", "max_parallel": 2.0 },
+    }))?;
+    let ack = daemon
+        .recv_kind("response", Duration::from_secs(10))
+        .map_err(|error| daemon.attach_stderr(error))?;
+    assert_eq!(ack["request_id"], 80);
+
+    // 等队列跑完（通知或 Todos 补丁中出现 review）。
+    let deadline = Instant::now() + Duration::from_secs(40);
+    let mut finished = false;
+    while !finished {
+        if Instant::now() >= deadline {
+            return Err(daemon
+                .attach_stderr("等待待办执行结束超时".to_string())
+                .into());
+        }
+        let frame = daemon
+            .recv_any(&["view_patched", "view_replaced"], Duration::from_secs(15))
+            .map_err(|error| daemon.attach_stderr(error))?;
+        let text = frame.to_string();
+        if text.contains("待办执行结束") || text.contains("\"status\":\"review\"") {
+            finished = true;
+        }
+    }
+
+    // 数据库里的状态必须是 review，且 worktree 真的落在 daemon 管理目录下。
+    let db = Db::open(&db_path)?;
+    let stored = agents_db::TodoRepo::new(db.clone())
+        .get(&todo.id)?
+        .ok_or("待办记录消失")?;
+    assert_eq!(
+        stored.status,
+        agents_db::TodoStatus::Review,
+        "待办没有停在 review：{:?}",
+        stored.status
+    );
+    let worktree = stored.worktree_path.clone().unwrap_or_default();
+    assert!(
+        !worktree.is_empty() && Path::new(&worktree).is_dir(),
+        "待办 worktree 不存在：{worktree}"
+    );
+
+    let pids = read_pids(&pid_file);
+    let stderr_text = daemon.stderr_text();
+    let status = daemon
+        .shutdown()
+        .map_err(|error| format!("{error}\n--- daemon stderr ---\n{stderr_text}"))?;
+    assert_eq!(status.code(), Some(0));
+    let alive = wait_pids_gone(&pids, Duration::from_secs(3));
+    assert!(alive.is_empty(), "停机后假 Agent 仍然存活：{alive:?}");
+    Ok(())
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 5. 桥接：submit / progress / completed / cancel
+// ═══════════════════════════════════════════════════════════════════════════
+
+fn seed_fake_agent(db_path: &Path) -> Result<(), Box<dyn Error>> {
+    let db = Db::open(db_path)?;
+    db.migrate()?;
+    let repo = CustomAgentRepo::new(db);
+    let mut agent = CustomAgent::new(
+        "Fake ACP",
+        fixture("fake-acp-agent.sh").display().to_string(),
+    );
+    agent.id = "fake".to_string();
+    repo.insert(&agent)?;
+    Ok(())
+}
+
+struct BridgeClient {
+    writer: TcpStream,
+    frames: FrameReader<BufReader<TcpStream>>,
+}
+
+impl BridgeClient {
+    fn connect(endpoint: &BridgeEndpoint) -> Result<Self, Box<dyn Error>> {
+        let stream = TcpStream::connect(endpoint.address())?;
+        stream.set_read_timeout(Some(Duration::from_secs(15)))?;
+        let writer = stream.try_clone()?;
+        let frames = FrameReader::new(BufReader::new(stream));
+        Ok(Self { writer, frames })
+    }
+
+    fn send(&mut self, frame: &BridgeFrame) -> Result<(), Box<dyn Error>> {
+        let mut writer = FrameWriter::new(&mut self.writer);
+        writer.write_bridge(frame)?;
+        Ok(())
+    }
+
+    /// 读到一帧；`read_timeout` 到点会返回 `WouldBlock`，这里转成「继续等」。
+    fn recv(&mut self, deadline: Instant) -> Result<BridgeFrame, Box<dyn Error>> {
+        loop {
+            match self.frames.read_bridge_frame() {
+                Ok(Some(frame)) => return Ok(frame),
+                Ok(None) => return Err("桥接连接被关闭".into()),
+                Err(agents_protocol::ProtocolError::Io(error))
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    if Instant::now() >= deadline {
+                        return Err("等待桥接帧超时".into());
+                    }
+                }
+                Err(error) => return Err(Box::new(error)),
+            }
+        }
+    }
+
+    /// 读到目标任务的一条终态帧。
+    fn recv_terminal(&mut self, task_id: &str) -> Result<BridgeFrame, Box<dyn Error>> {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if Instant::now() >= deadline {
+                return Err(format!("等待任务 {task_id} 终态超时").into());
+            }
+            let frame = self.recv(deadline)?;
+            match &frame {
+                BridgeFrame::Completed { task_id: id, .. }
+                | BridgeFrame::Failed { task_id: id, .. }
+                    if id == task_id =>
+                {
+                    return Ok(frame);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+#[test]
+fn bridge_submit_reports_progress_and_completion() -> TestResult {
+    let config = tempfile::tempdir()?;
+    let authorized = tempfile::tempdir()?;
+    let plugin = tempfile::tempdir()?;
+    seed_fake_agent(&config.path().join("agents.db"))?;
+    let pid_file = config.path().join("fake-pids.txt");
+    let mut daemon = Daemon::spawn(
+        config,
+        authorized,
+        plugin,
+        &[("FAKE_ACP_PID_FILE", pid_file.to_string_lossy().to_string())],
+    )?;
+    daemon.start(serde_json::json!({ "default_agent": "fake" }))?;
+
+    // 等 bridge.json 落盘。
+    let bridge_path = daemon.config_dir.join("bridge.json");
+    let endpoint = wait_endpoint(&bridge_path, Duration::from_secs(10))?;
+    assert_eq!(endpoint.protocol, 1);
+
+    let mut client = BridgeClient::connect(&endpoint)?;
+    client.send(&BridgeFrame::SubmitTask {
+        request_id: 7,
+        task_id: Some("task-xyz".to_string()),
+        prompt: "你好，桥接".to_string(),
+        agent: Some("fake".to_string()),
+        workspace: None,
+        model: None,
+    })?;
+
+    // 立刻收到「已受理」。
+    let accepted = client.recv(Instant::now() + Duration::from_secs(15))?;
+    match accepted {
+        BridgeFrame::Progress {
+            task_id,
+            request_id,
+            percent,
+            message,
+        } => {
+            assert_eq!(task_id, "task-xyz");
+            assert_eq!(request_id, Some(7));
+            assert_eq!(percent, Some(0));
+            assert_eq!(message.as_deref(), Some("已受理"));
+        }
+        other => return Err(format!("第一条帧不是受理进度：{other:?}").into()),
+    }
+
+    // 最终 Completed，且 request_id / task_id 都匹配。
+    let terminal = client.recv_terminal("task-xyz")?;
+    match terminal {
+        BridgeFrame::Completed {
+            task_id,
+            request_id,
+            summary,
+            session_id,
+        } => {
+            assert_eq!(task_id, "task-xyz");
+            assert_eq!(request_id, Some(7));
+            assert!(
+                summary.unwrap_or_default().contains("收到：你好，桥接"),
+                "完成摘要里没有 Agent 的回复"
+            );
+            assert!(session_id.is_some(), "完成帧必须带会话 id");
+        }
+        other => return Err(format!("任务没有成功完成：{other:?}").into()),
+    }
+
+    // 第二个任务：慢回合 + 取消。
+    client.send(&BridgeFrame::SubmitTask {
+        request_id: 8,
+        task_id: Some("task-cancel".to_string()),
+        prompt: "[slow] 请取消我".to_string(),
+        agent: Some("fake".to_string()),
+        workspace: None,
+        model: None,
+    })?;
+    let accepted = client.recv(Instant::now() + Duration::from_secs(15))?;
+    assert!(
+        matches!(&accepted, BridgeFrame::Progress { task_id, .. } if task_id == "task-cancel"),
+        "第二个任务没有受理：{accepted:?}"
+    );
+    client.send(&BridgeFrame::CancelTask {
+        request_id: 9,
+        task_id: "task-cancel".to_string(),
+    })?;
+    let terminal = client.recv_terminal("task-cancel")?;
+    match terminal {
+        BridgeFrame::Completed { summary, .. } => {
+            assert_eq!(summary.as_deref(), Some("任务已取消"));
+        }
+        BridgeFrame::Failed { error, .. } => {
+            assert!(error.contains("取消"), "取消失败原因异常：{error}");
+        }
+        other => return Err(format!("取消后没有终态帧：{other:?}").into()),
+    }
+
+    // 桥接任务真的拉起过假 Agent 进程。
+    let pids = read_pids(&pid_file);
+    assert!(!pids.is_empty(), "假 Agent 从未启动");
+
+    let stderr_text = daemon.stderr_text();
+    let status = daemon
+        .shutdown()
+        .map_err(|error| format!("{error}\n--- daemon stderr ---\n{stderr_text}"))?;
+    assert_eq!(status.code(), Some(0));
+    let alive = wait_pids_gone(&pids, Duration::from_secs(3));
+    assert!(alive.is_empty(), "停机后假 Agent 仍然存活：{alive:?}");
+    Ok(())
+}
+
+fn wait_endpoint(path: &Path, timeout: Duration) -> Result<BridgeEndpoint, Box<dyn Error>> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Ok(text) = std::fs::read_to_string(path) {
+            if let Ok(endpoint) = BridgeEndpoint::from_json(text.trim()) {
+                return Ok(endpoint);
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("等待桥接端口文件超时：{}", path.display()).into());
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+}
+
+fn read_pids(path: &Path) -> Vec<u32> {
+    std::fs::read_to_string(path)
+        .map(|text| {
+            text.lines()
+                .filter_map(|line| line.trim().parse::<u32>().ok())
+                .collect()
+        })
+        .unwrap_or_default()
+}

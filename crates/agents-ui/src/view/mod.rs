@@ -844,7 +844,11 @@ impl AgentsView {
                 }
             }
             UiEvent::ModalClosed { id } => self.on_modal_closed(&id, &mut effects),
-            UiEvent::SplitResized { id, ratio } => self.on_split(&id, ratio),
+            UiEvent::SplitResized { id, ratio } => {
+                if let Some(effect) = self.on_split(&id, ratio) {
+                    effects.push(effect);
+                }
+            }
             UiEvent::WidgetEvent {
                 id,
                 kind,
@@ -1481,16 +1485,28 @@ impl AgentsView {
         }
     }
 
-    fn on_split(&mut self, id: &str, ratio: f32) {
+    fn on_split(&mut self, id: &str, ratio: f32) -> Option<Effect> {
         let clamped = if ratio.is_finite() {
             ratio.clamp(0.05, 0.95)
         } else {
-            return;
+            return None;
         };
         match id {
-            CONTENT_VSPLIT => self.bottom_ratio = 1.0 - clamped,
-            CONTENT_HSPLIT => self.right_ratio = clamped,
-            _ => {}
+            CONTENT_VSPLIT => {
+                self.bottom_ratio = 1.0 - clamped;
+                Some(Effect::SaveLayout {
+                    split_ratio: self.right_ratio,
+                    bottom_ratio: self.bottom_ratio,
+                })
+            }
+            CONTENT_HSPLIT => {
+                self.right_ratio = clamped;
+                Some(Effect::SaveLayout {
+                    split_ratio: self.right_ratio,
+                    bottom_ratio: self.bottom_ratio,
+                })
+            }
+            _ => None,
         }
     }
 

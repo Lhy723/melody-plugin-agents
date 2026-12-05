@@ -220,8 +220,10 @@ fn todo_tone(status: TodoStatus) -> ColorToken {
     match status {
         TodoStatus::Queued => ColorToken::Muted,
         TodoStatus::Running => ColorToken::Primary,
-        TodoStatus::Done => ColorToken::Success,
-        TodoStatus::Merged => ColorToken::Accent,
-        TodoStatus::Cancelled => ColorToken::Danger,
+        // 待审查不是「成功」：改动还没合入，给一个提醒色。
+        TodoStatus::Review => ColorToken::Warning,
+        TodoStatus::Merged => ColorToken::Success,
+        TodoStatus::Failed => ColorToken::Danger,
+        TodoStatus::Cancelled => ColorToken::Muted,
     }
 }

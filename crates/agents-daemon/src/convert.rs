@@ -1,0 +1,378 @@
+//! 数据库行 → `agents-ui` 视图模型。
+//!
+//! UI 只读 VM（见 `agents-ui::model` 的模块文档）：时间要格式化、状态要归一、
+//! 路径要拼好，全部在 daemon 这一侧做完。这里的所有函数都是纯函数（除了
+//! `format_time` 读一次本地时区），可以在没有数据库的情况下单测。
+
+use agents_acp::{ToolCall, ToolCallStatus as AcpToolStatus};
+use agents_db::{
+    Automation, McpServer, Message, MessageRole, SearchHit, Session, SessionStatus, Skill, Todo,
+    TodoStatus, Workspace,
+};
+use agents_ui::{
+    AutomationVm, McpServerVm, MessageRole as UiRole, MessageVm, SearchHitVm,
+    SessionStatus as UiSessionStatus, SessionVm, SkillVm, TodoStatus as UiTodoStatus, TodoVm,
+    ToolCallStatus as UiToolStatus, ToolCallVm, WorkspaceVm,
+};
+
+/// 工作区行 → VM。
+pub fn workspace_vm(row: &Workspace) -> WorkspaceVm {
+    WorkspaceVm {
+        id: row.id.clone(),
+        name: row.name.clone(),
+        root_path: row.root_path.clone(),
+        default_agent: row.default_agent.clone().unwrap_or_default(),
+    }
+}
+
+/// 会话行 → VM。
+pub fn session_vm(
+    row: &Session,
+    agent_label: &str,
+    tags: Vec<String>,
+    has_worktree: bool,
+) -> SessionVm {
+    SessionVm {
+        id: row.id.clone(),
+        workspace_id: row.workspace_id.clone(),
+        agent_id: row.agent_id.clone(),
+        agent_label: agent_label.to_string(),
+        title: row.title.clone(),
+        status: session_status(row.status),
+        model: row.model.clone().unwrap_or_default(),
+        reasoning: row.reasoning_effort.clone().unwrap_or_default(),
+        mode: row.mode.clone().unwrap_or_default(),
+        tags,
+        time_label: format_time(row.updated_at),
+        parent_id: row.parent_session_id.clone(),
+        has_worktree,
+    }
+}
+
+/// 会话状态归一（唯一真源是 [`crate::status`]）。
+pub fn session_status(status: SessionStatus) -> UiSessionStatus {
+    crate::status::session_db_to_ui(status)
+}
+
+/// 消息行 → VM。
+pub fn message_vm(row: &Message, author: &str) -> MessageVm {
+    MessageVm {
+        id: row.id.clone(),
+        role: message_role(row.role),
+        author: author.to_string(),
+        time_label: format_time(row.created_at),
+        content: row.content_md.clone(),
+        thinking: row.thinking_md.clone().unwrap_or_default(),
+        tool_calls: parse_tool_calls(row.tool_calls_json.as_deref()),
+        inline_diff: first_inline_diff(row.inline_diffs_json.as_deref()),
+        input_tokens: row.input_tokens.max(0) as u64,
+        output_tokens: row.output_tokens.max(0) as u64,
+    }
+}
+
+/// 消息角色归一。
+pub fn message_role(role: MessageRole) -> UiRole {
+    match role {
+        MessageRole::User => UiRole::User,
+        MessageRole::Assistant => UiRole::Assistant,
+        MessageRole::System => UiRole::System,
+        MessageRole::Tool => UiRole::Tool,
+    }
+}
+
+/// 待办行 → VM。
+pub fn todo_vm(row: &Todo) -> TodoVm {
+    TodoVm {
+        id: row.id.clone(),
+        title: row.title.clone(),
+        status: todo_status(row.status),
+        agent_id: row.agent_id.clone().unwrap_or_default(),
+        worktree_path: row.worktree_path.clone().unwrap_or_default(),
+    }
+}
+
+/// 待办状态映射：数据库与 UI 现在是**同一套六态**，逐态一一对应。
+///
+/// 这张表的意义是「两套枚举各自演进时，这里是唯一需要改的地方」；`todo_status`
+/// 的穷尽 match 让任何一边新增状态都变成编译错误。
+pub fn todo_status(status: TodoStatus) -> UiTodoStatus {
+    match status {
+        TodoStatus::Queued => UiTodoStatus::Queued,
+        TodoStatus::Running => UiTodoStatus::Running,
+        TodoStatus::Review => UiTodoStatus::Review,
+        TodoStatus::Merged => UiTodoStatus::Merged,
+        TodoStatus::Failed => UiTodoStatus::Failed,
+        TodoStatus::Cancelled => UiTodoStatus::Cancelled,
+    }
+}
+
+/// 自动化行 → VM。
+pub fn automation_vm(row: &Automation) -> AutomationVm {
+    AutomationVm {
+        id: row.id.clone(),
+        name: row.name.clone(),
+        cron: row.cron_expr.clone(),
+        enabled: row.enabled,
+        last_status: row.last_status.clone().unwrap_or_default(),
+    }
+}
+
+/// 技能行 → VM。
+pub fn skill_vm(row: &Skill) -> SkillVm {
+    SkillVm {
+        id: row.id.clone(),
+        name: row.name.clone(),
+        agent_id: row.agent_id.clone(),
+        enabled: row.enabled,
+    }
+}
+
+/// MCP Server 行 → VM。
+pub fn mcp_vm(row: &McpServer) -> McpServerVm {
+    McpServerVm {
+        id: row.id.clone(),
+        name: row.name.clone(),
+        transport: row.transport.clone(),
+        enabled: row.enabled,
+    }
+}
+
+/// 检索命中 → VM。
+pub fn search_hit_vm(hit: &SearchHit) -> SearchHitVm {
+    SearchHitVm {
+        session_id: hit.session_id.clone(),
+        session_title: hit.title.clone(),
+        snippet: hit.snippet.clone(),
+    }
+}
+
+/// ACP 工具调用 → VM。
+pub fn tool_call_vm(call: &ToolCall) -> ToolCallVm {
+    ToolCallVm {
+        id: call.tool_call_id.clone(),
+        name: call.title.clone(),
+        status: tool_status(&call.status),
+        summary: summarize_tool(&call.raw_input, &call.raw_output, &call.title),
+        elapsed_label: String::new(),
+    }
+}
+
+/// ACP 工具状态归一。
+pub fn tool_status(status: &AcpToolStatus) -> UiToolStatus {
+    match status {
+        AcpToolStatus::Pending | AcpToolStatus::InProgress | AcpToolStatus::Unknown(_) => {
+            UiToolStatus::Running
+        }
+        AcpToolStatus::Completed => UiToolStatus::Success,
+        AcpToolStatus::Failed => UiToolStatus::Failed,
+    }
+}
+
+/// 工具调用的一行摘要：优先展示输入参数，其次输出，最后退回标题。
+fn summarize_tool(
+    raw_input: &Option<serde_json::Value>,
+    raw_output: &Option<serde_json::Value>,
+    title: &str,
+) -> String {
+    if let Some(input) = raw_input {
+        let text = compact_json(input);
+        if !text.is_empty() {
+            return truncate_chars(&text, 160);
+        }
+    }
+    if let Some(output) = raw_output {
+        let text = compact_json(output);
+        if !text.is_empty() {
+            return truncate_chars(&text, 160);
+        }
+    }
+    truncate_chars(title, 160)
+}
+
+fn compact_json(value: &serde_json::Value) -> String {
+    serde_json::to_string(value).unwrap_or_default()
+}
+
+/// 解析 `tool_calls_json`（原样 JSON 数组）为 VM 列表；坏数据按空处理。
+pub fn parse_tool_calls(raw: Option<&str>) -> Vec<ToolCallVm> {
+    let Some(text) = raw else {
+        return Vec::new();
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
+        return Vec::new();
+    };
+    let Some(items) = value.as_array() else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| serde_json::from_value::<ToolCallVm>(item.clone()).ok())
+        .collect()
+}
+
+/// 从 `inline_diffs_json` 里取第一段 diff 文本（界面一次只内联一段）。
+fn first_inline_diff(raw: Option<&str>) -> Option<String> {
+    let text = raw?;
+    let value = serde_json::from_str::<serde_json::Value>(text).ok()?;
+    let items = value.as_array()?;
+    let first = items.first()?;
+    first.as_str().map(str::to_string).or_else(|| {
+        first
+            .get("diff")
+            .and_then(|value| value.as_str())
+            .map(str::to_string)
+    })
+}
+
+/// 把毫秒时间戳格式化成「今天 HH:MM，否则 MM-DD」。
+pub fn format_time(ms: i64) -> String {
+    use chrono::{Local, TimeZone};
+    let Some(utc) = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(ms) else {
+        return String::new();
+    };
+    let local = Local.from_utc_datetime(&utc.naive_utc());
+    let now = Local::now();
+    if local.date_naive() == now.date_naive() {
+        local.format("%H:%M").to_string()
+    } else {
+        local.format("%m-%d").to_string()
+    }
+}
+
+/// 把 `YYYY-MM-DD` 转成趋势图的 `MM-DD` 标签。
+pub fn day_label(key: &str) -> String {
+    let mut parts = key.split('-');
+    let _year = parts.next();
+    let month = parts.next().unwrap_or_default();
+    let day = parts.next().unwrap_or_default();
+    if month.is_empty() || day.is_empty() {
+        key.to_string()
+    } else {
+        format!("{month}-{day}")
+    }
+}
+
+/// 按字符（不是字节）截断，附带省略号。
+pub fn truncate_chars(text: &str, limit: usize) -> String {
+    if text.chars().count() <= limit {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(limit).collect();
+    out.push('…');
+    out
+}
+
+/// 按**字节**截断到最近的 UTF-8 字符边界。
+///
+/// 差异文本的预算（60 KiB）是字节预算：宿主 `diff-view` 的 props 上限按
+/// 序列化后的字节算，用 `truncate_chars` 会把中文差异截得过短、把 ASCII
+/// 差异截得过长。这里保证不切断多字节字符。
+pub fn truncate_bytes(text: &str, limit: usize) -> String {
+    if text.len() <= limit {
+        return text.to_string();
+    }
+    let mut end = limit;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_status_maps_one_to_one() {
+        assert_eq!(session_status(SessionStatus::Idle), UiSessionStatus::Idle);
+        assert_eq!(
+            session_status(SessionStatus::WaitingApproval),
+            UiSessionStatus::WaitingApproval
+        );
+    }
+
+    #[test]
+    fn every_todo_status_maps_one_to_one() {
+        // db / runtime / ui 三套词表在 2026-12 的审计后统一成六态；
+        // 这个断言逐项钉住映射，防止某一侧悄悄改名。
+        for (db, ui) in [
+            (TodoStatus::Queued, UiTodoStatus::Queued),
+            (TodoStatus::Running, UiTodoStatus::Running),
+            (TodoStatus::Review, UiTodoStatus::Review),
+            (TodoStatus::Merged, UiTodoStatus::Merged),
+            (TodoStatus::Failed, UiTodoStatus::Failed),
+            (TodoStatus::Cancelled, UiTodoStatus::Cancelled),
+        ] {
+            assert_eq!(todo_status(db), ui, "待办状态映射不一致：{db}");
+        }
+    }
+
+    #[test]
+    fn todo_status_json_uses_the_six_state_vocabulary() -> Result<(), serde_json::Error> {
+        for text in [
+            "queued",
+            "running",
+            "review",
+            "merged",
+            "failed",
+            "cancelled",
+        ] {
+            let encoded = format!("{text:?}");
+            let decoded: UiTodoStatus = serde_json::from_str(&encoded)?;
+            assert_eq!(serde_json::to_string(&decoded)?, encoded);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tool_status_maps_acp_to_ui() {
+        assert_eq!(tool_status(&AcpToolStatus::Pending), UiToolStatus::Running);
+        assert_eq!(
+            tool_status(&AcpToolStatus::InProgress),
+            UiToolStatus::Running
+        );
+        assert_eq!(
+            tool_status(&AcpToolStatus::Completed),
+            UiToolStatus::Success
+        );
+        assert_eq!(tool_status(&AcpToolStatus::Failed), UiToolStatus::Failed);
+        assert_eq!(
+            tool_status(&AcpToolStatus::Unknown("weird".to_string())),
+            UiToolStatus::Running
+        );
+    }
+
+    #[test]
+    fn tool_calls_parse_from_json_array() -> Result<(), Box<dyn std::error::Error>> {
+        let raw = serde_json::json!([
+            {"id": "t1", "name": "read_file", "status": "success", "summary": "a.rs"}
+        ]);
+        let calls = parse_tool_calls(Some(&raw.to_string()));
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "read_file");
+        assert_eq!(calls[0].status, UiToolStatus::Success);
+        assert!(parse_tool_calls(Some("not-json")).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn day_labels_drop_the_year() {
+        assert_eq!(day_label("2026-12-05"), "12-05");
+        assert_eq!(day_label("bad"), "bad");
+    }
+
+    #[test]
+    fn truncation_counts_chars_not_bytes() {
+        assert_eq!(truncate_chars("你好世界", 2), "你好…");
+        assert_eq!(truncate_chars("ab", 2), "ab");
+    }
+
+    #[test]
+    fn byte_truncation_stops_on_a_char_boundary() {
+        let text = "汉".repeat(100);
+        let cut = truncate_bytes(&text, 10);
+        assert!(cut.len() <= 10);
+        assert_eq!(cut, "汉汉汉");
+        assert_eq!(truncate_bytes("abc", 10), "abc");
+    }
+}

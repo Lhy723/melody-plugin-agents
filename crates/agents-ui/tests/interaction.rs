@@ -471,7 +471,15 @@ fn resizing_the_split_round_trips_through_the_ratio() {
         id: "content-vsplit".to_string(),
         ratio: 0.6,
     });
-    assert!(effects.is_empty());
+    // 拖拽结束要把新比例落库：daemon 收到 SaveLayout 后写
+    // `workspaces.split_ratio` / `bottom_ratio` 并回填工作区列表。
+    assert_eq!(
+        effects,
+        vec![Effect::SaveLayout {
+            split_ratio: 0.72,
+            bottom_ratio: 1.0 - 0.6_f32,
+        }]
+    );
 
     let tree = view.render();
     let ViewNode::Page { content, .. } = &tree else {

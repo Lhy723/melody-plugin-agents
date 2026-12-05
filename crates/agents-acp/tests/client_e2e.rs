@@ -556,6 +556,8 @@ async fn fs_write_inside_authorized_dir_succeeds() -> TestResult {
     Ok(())
 }
 
+// 只在 unix 跑：反向请求里执行的是 `sh -c "echo hi"`。Windows 上对应命令是
+// `cmd /C echo hi`，Mock 的脚本与输出断言都要另写一份，暂不补。
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn terminal_create_wait_output_release() -> TestResult {
@@ -620,6 +622,8 @@ async fn terminal_create_wait_output_release() -> TestResult {
     Ok(())
 }
 
+// 只在 unix 跑：用 `sh` 拉起一个永不握手的子进程，再用 `kill -0 -<pgid>` 验证整组被
+// 回收。Windows 的对应行为是 `taskkill /F /T`，脚本与存活判定都要另写一份，暂不补。
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn handshake_failure_kills_the_process_group() -> TestResult {

@@ -394,17 +394,34 @@ mod tests {
         assert!(!PreviewKind::Office.supports_inline());
     }
 
+    /// 拆开断言「打开命令的第二个参数就是目标路径本身」。
+    ///
+    /// `open_command` 里放的是 `path.display()` 的字符串，Windows 上的分隔符是 `\`
+    /// （`/tmp/报告.pdf` 会变成 `\tmp\报告.pdf`），所以不能拿 `vec!["open", "/tmp/…"]`
+    /// 这种字面量比：把那个字符串再交给 `Path::new` 解析回来比较，才是平台无关的语义断言。
+    fn assert_opens_target(command: &[String], program: &str, target: &Path) {
+        assert_eq!(
+            command.len(),
+            2,
+            "打开命令应当只有程序名与目标路径：{command:?}"
+        );
+        assert_eq!(command[0], program);
+        assert_eq!(Path::new(&command[1]), target);
+    }
+
     #[test]
     fn macos_plan_points_at_qlmanage_thumbnail() -> Result<(), Box<dyn std::error::Error>> {
         let runner = Arc::new(FakeRunner::default());
         let preview = OfficePreview::with_platform(runner, HostPlatform::Macos)
             .with_thumbnail_dir("/tmp/thumbs");
-        let plan = preview.plan(Path::new("/tmp/报告.pdf"));
+        let target = Path::new("/tmp/报告.pdf");
+        let plan = preview.plan(target);
         assert_eq!(plan.kind, PreviewKind::Pdf);
-        assert_eq!(plan.open_command, vec!["open", "/tmp/报告.pdf"]);
+        assert_opens_target(&plan.open_command, "open", target);
+        // 缩略图落在缩略图目录下，文件名保留原扩展名。
         assert_eq!(
             plan.thumbnail,
-            Some(PathBuf::from("/tmp/thumbs/报告.pdf.png"))
+            Some(Path::new("/tmp/thumbs").join("报告.pdf.png"))
         );
         Ok(())
     }
@@ -413,20 +430,17 @@ mod tests {
     fn windows_and_linux_open_commands_are_platform_specific() {
         let runner = Arc::new(FakeRunner::default());
         let windows = OfficePreview::with_platform(runner.clone(), HostPlatform::Windows);
+        // 反斜杠在 Unix 上只是普通文件名字符，这条字面量在两个平台都能原样往返。
+        let target = Path::new("C:\\docs\\a.docx");
         assert_eq!(
-            windows.plan(Path::new("C:\\docs\\a.docx")).open_command,
+            windows.plan(target).open_command,
             vec!["cmd", "/C", "start", "", "C:\\docs\\a.docx"]
         );
-        assert!(windows
-            .plan(Path::new("C:\\docs\\a.docx"))
-            .thumbnail
-            .is_none());
+        assert!(windows.plan(target).thumbnail.is_none());
 
         let linux = OfficePreview::with_platform(runner, HostPlatform::Linux);
-        assert_eq!(
-            linux.plan(Path::new("/home/u/a.xlsx")).open_command,
-            vec!["xdg-open", "/home/u/a.xlsx"]
-        );
+        let target = Path::new("/home/u/a.xlsx");
+        assert_opens_target(&linux.plan(target).open_command, "xdg-open", target);
     }
 
     #[test]
