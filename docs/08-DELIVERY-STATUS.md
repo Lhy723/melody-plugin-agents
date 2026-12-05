@@ -190,7 +190,7 @@
 
 **打包与真实联调**：
 
-- `./scripts/package.sh` → `dist/melody.agents-0.1.0-aarch64-apple-darwin.zip`，4,727,725 字节，sha256 `04f9280dd8d90eaa2850084d6fee47b642a2a435389edaf27e1c6ebde8d40eee`（release 构建 59.95s）。
+- `./scripts/package.sh` → `dist/melody.agents-0.1.0-aarch64-apple-darwin.zip`，4,727,725 字节，sha256 `c2faa088223505ca73576fcdca10beadf5caec4da67d8528af2ec0ae18fa643e`。
 - 用宿主自己的 `SidecarPluginBackend`（`melody-plugin-host`，rev `07c22a2`）加载解包后的真实包跑完整链路：`load → start（v2 ready 协商）→ render → dispatch → 热授权 → pick_path → stop`。结果：首帧 `page`（10,983 字节）、3 条 shortcuts、切标签产生 `view_patched`、热授权后插件收到 `authorized_dirs_changed` 并推流、`pick_path{mode:Directory}` 到达宿主、stop 后 pid 确认消失 —— **零 fault、零孤儿进程**。
 
 **仍未对齐（留待后续）**：本插件没有声明 `[[exports]]`，因此 `invoke` 只做「明确拒绝」而不是真实能力桥接；`CodeEditor` 的脏标记仍由 UI 本地维护（宿主不提供独立的 dirty 事件）。
