@@ -274,7 +274,7 @@ fn sidebar_groups_sessions_by_workspace_and_shows_status() {
 }
 
 #[test]
-fn tool_calls_fold_after_twelve_and_inline_diffs_are_truncated() {
+fn tool_calls_fold_after_six_and_inline_diffs_are_truncated() {
     let mut view = AgentsView::new(settings(), schema());
     view.apply(ViewUpdate::Workspaces {
         workspaces: workspaces(),
@@ -282,7 +282,7 @@ fn tool_calls_fold_after_twelve_and_inline_diffs_are_truncated() {
     view.apply(ViewUpdate::Sessions {
         sessions: sessions(),
     });
-    let calls: Vec<ToolCallVm> = (0..15)
+    let calls: Vec<ToolCallVm> = (0..9)
         .map(|index| ToolCallVm {
             id: format!("c{index}"),
             name: "read_file".to_string(),
@@ -307,7 +307,7 @@ fn tool_calls_fold_after_twelve_and_inline_diffs_are_truncated() {
     let text = flat_text(&tree);
     assert!(
         text.contains("另有 3 条工具调用未展开"),
-        "超过 12 条工具调用必须折叠"
+        "超过 6 条工具调用必须折叠（单条消息的卡片上限是 6）"
     );
 
     let diff_widget = some(find(&tree, "msg-diff-m-heavy"), "内联差异");

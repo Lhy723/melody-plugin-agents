@@ -13,8 +13,9 @@
 //! - 帧里不携带凭据，任何持有该文件的同用户进程都可以接入 —— 这与宿主
 //!   `local_server` 权限的信任模型一致。
 //!
-//! 请求/事件的方向是固定的：`submit_task` / `query_status` / `cancel_task` 由
-//! 客户端发给 daemon，`progress` / `completed` / `failed` 由 daemon 推给客户端。
+//! 请求/事件的方向是固定的：`submit_task` / `query_status` / `cancel_task` /
+//! `steer_task` 由客户端发给 daemon，`progress` / `completed` / `failed` 由 daemon
+//! 推给客户端。
 
 use std::io::{BufRead, Write};
 
@@ -34,6 +35,13 @@ pub const BRIDGE_PROTOCOL_VERSION: u32 = 1;
 
 /// 桥接服务的监听地址（只允许回环）。
 pub const BRIDGE_BIND_ADDR: &str = "127.0.0.1";
+
+/// `steer_task` 文本的字节上限（16 KiB）。
+///
+/// steer 是「插一句话」而不是「再提交一个任务」：超过这个量级说明调用方真正
+/// 需要的是新的 `submit_task`，而不是给运行中的回合追加指令。单帧 1 MiB 的
+/// 总上限仍然存在，这里收得更紧是为了让 daemon 不必为一条 steer 分配大缓冲。
+pub const MAX_STEER_TEXT_BYTES: usize = 16 * 1024;
 
 /// 客户端 → daemon 的请求与 daemon → 客户端的事件。
 ///
@@ -74,6 +82,18 @@ pub enum BridgeFrame {
         request_id: u64,
         /// 目标任务 id。
         task_id: String,
+    },
+    /// 给运行中的任务追加一段指令（steer），不新开回合。
+    ///
+    /// 语义与 ACP 客户端的「运行中 steer」一致：文本进入当前回合的下一步，
+    /// 而不是排队成新任务。daemon 若找不到该任务，应以 `Failed` 事件回答。
+    SteerTask {
+        /// 应答时原样回传。
+        request_id: u64,
+        /// 目标任务 id。
+        task_id: String,
+        /// 要追加的指令文本（≤ [`MAX_STEER_TEXT_BYTES`] 字节）。
+        text: String,
     },
     /// 进度推送。
     Progress {
@@ -125,10 +145,11 @@ pub enum BridgeFrame {
 
 impl BridgeFrame {
     /// 解码侧认可的全部帧类型。
-    pub const KNOWN_KINDS: [&'static str; 6] = [
+    pub const KNOWN_KINDS: [&'static str; 7] = [
         "submit_task",
         "query_status",
         "cancel_task",
+        "steer_task",
         "progress",
         "completed",
         "failed",
@@ -159,6 +180,15 @@ impl BridgeFrame {
         Self::CancelTask {
             request_id,
             task_id: task_id.into(),
+        }
+    }
+
+    /// 给运行中的任务追加指令。
+    pub fn steer(request_id: u64, task_id: impl Into<String>, text: impl Into<String>) -> Self {
+        Self::SteerTask {
+            request_id,
+            task_id: task_id.into(),
+            text: text.into(),
         }
     }
 
@@ -197,6 +227,7 @@ impl BridgeFrame {
             Self::SubmitTask { .. } => "submit_task",
             Self::QueryStatus { .. } => "query_status",
             Self::CancelTask { .. } => "cancel_task",
+            Self::SteerTask { .. } => "steer_task",
             Self::Progress { .. } => "progress",
             Self::Completed { .. } => "completed",
             Self::Failed { .. } => "failed",
@@ -209,7 +240,8 @@ impl BridgeFrame {
         match self {
             Self::SubmitTask { request_id, .. }
             | Self::QueryStatus { request_id, .. }
-            | Self::CancelTask { request_id, .. } => Some(*request_id),
+            | Self::CancelTask { request_id, .. }
+            | Self::SteerTask { request_id, .. } => Some(*request_id),
             Self::Progress { request_id, .. }
             | Self::Completed { request_id, .. }
             | Self::Failed { request_id, .. } => *request_id,
@@ -224,6 +256,7 @@ impl BridgeFrame {
                 task_id.as_deref()
             }
             Self::CancelTask { task_id, .. }
+            | Self::SteerTask { task_id, .. }
             | Self::Progress { task_id, .. }
             | Self::Completed { task_id, .. }
             | Self::Failed { task_id, .. } => Some(task_id.as_str()),
@@ -288,6 +321,18 @@ impl BridgeFrame {
                 Ok(())
             }
             Self::CancelTask { task_id, .. } => check_non_empty("task_id", task_id),
+            Self::SteerTask { task_id, text, .. } => {
+                check_non_empty("task_id", task_id)?;
+                check_non_empty("text", text)?;
+                if text.len() > MAX_STEER_TEXT_BYTES {
+                    return Err(ProtocolError::FieldTooLong {
+                        field: "text",
+                        size: text.len(),
+                        limit: MAX_STEER_TEXT_BYTES,
+                    });
+                }
+                Ok(())
+            }
             Self::Progress {
                 task_id, percent, ..
             } => {
@@ -414,6 +459,7 @@ mod tests {
                 task_id: Some("task-1".to_string()),
             },
             BridgeFrame::cancel(3, "task-1"),
+            BridgeFrame::steer(4, "task-1", "顺便补一个测试"),
             BridgeFrame::progress("task-1", 40, "已读取 12 个文件"),
             BridgeFrame::completed("task-1", "已更新 3 个文件"),
             BridgeFrame::failed("task-2", "工作区未授权"),
@@ -430,6 +476,67 @@ mod tests {
         let mut declared = BridgeFrame::KNOWN_KINDS.to_vec();
         declared.sort_unstable();
         assert_eq!(kinds, declared);
+    }
+
+    /// 用穷尽 match 把「变体 ↔ 线上类型名」钉死：新增变体时这里会编译失败，
+    /// 强制作者同时决定它的 `type` 字符串并更新 [`BridgeFrame::KNOWN_KINDS`]。
+    fn pinned_kind(frame: &BridgeFrame) -> &'static str {
+        match frame {
+            BridgeFrame::SubmitTask { .. } => "submit_task",
+            BridgeFrame::QueryStatus { .. } => "query_status",
+            BridgeFrame::CancelTask { .. } => "cancel_task",
+            BridgeFrame::SteerTask { .. } => "steer_task",
+            BridgeFrame::Progress { .. } => "progress",
+            BridgeFrame::Completed { .. } => "completed",
+            BridgeFrame::Failed { .. } => "failed",
+            BridgeFrame::Unknown { .. } => "unknown",
+        }
+    }
+
+    #[test]
+    fn variants_are_pinned_to_their_wire_kinds() {
+        for frame in sample_frames() {
+            assert_eq!(pinned_kind(&frame), frame.kind(), "变体与 kind 不一致");
+        }
+        // 七个已知变体都应出现在样本里（样本少一个，roundtrip 与互钉就会漏）。
+        let mut kinds: Vec<&str> = sample_frames().iter().map(pinned_kind).collect();
+        kinds.sort_unstable();
+        let mut declared = BridgeFrame::KNOWN_KINDS.to_vec();
+        declared.sort_unstable();
+        assert_eq!(kinds, declared);
+    }
+
+    #[test]
+    fn steer_roundtrip_and_limits() -> Result<(), ProtocolError> {
+        let frame = BridgeFrame::steer(9, "task-7", "先别改 UI，补测试");
+        assert_eq!(frame.request_id(), Some(9));
+        assert_eq!(frame.task_id(), Some("task-7"));
+        assert_eq!(frame.kind(), "steer_task");
+        let line = frame.encode()?;
+        assert_eq!(BridgeFrame::decode(&line)?, frame);
+
+        // 空 task_id / 空文本都拒绝。
+        assert!(matches!(
+            BridgeFrame::steer(1, " ", "文本").validate(),
+            Err(ProtocolError::EmptyField { field: "task_id" })
+        ));
+        assert!(matches!(
+            BridgeFrame::steer(1, "task-1", "  ").validate(),
+            Err(ProtocolError::EmptyField { field: "text" })
+        ));
+        // 恰好 16 KiB 通过，多一个字节拒绝（按字节而不是字符计）。
+        let at_limit = "a".repeat(MAX_STEER_TEXT_BYTES);
+        assert!(BridgeFrame::steer(1, "task-1", at_limit).validate().is_ok());
+        let over_limit = "a".repeat(MAX_STEER_TEXT_BYTES + 1);
+        assert!(matches!(
+            BridgeFrame::steer(1, "task-1", over_limit).validate(),
+            Err(ProtocolError::FieldTooLong {
+                field: "text",
+                limit: MAX_STEER_TEXT_BYTES,
+                ..
+            })
+        ));
+        Ok(())
     }
 
     #[test]

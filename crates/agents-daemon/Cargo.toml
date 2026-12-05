@@ -48,6 +48,8 @@ tokio = { version = "1", features = [
 # 单测要读 plugin.toml 校验设置 Schema 与清单逐条一致。
 toml = { workspace = true }
 tempfile = "3"
+# 单测要现场生成一个最小 .docx（zip + XML）验证 Office 预览链路。
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [lints]
 workspace = true

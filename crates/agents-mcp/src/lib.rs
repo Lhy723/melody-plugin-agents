@@ -19,8 +19,8 @@ use agents_protocol::{FrameReader, FrameWriter, ProtocolError};
 
 pub use bridge::{
     BridgeConfig, BridgeError, BridgeInfo, CancelReport, DelegateRequest, Outcome, ProgressLine,
-    SocketBackend, StatusReport, TaskBackend, TaskReport, DEFAULT_DELEGATE_TIMEOUT,
-    DEFAULT_QUERY_TIMEOUT, SNAPSHOT_QUIET_WINDOW,
+    SocketBackend, StatusReport, SteerReport, TaskBackend, TaskReport, DEFAULT_DELEGATE_TIMEOUT,
+    DEFAULT_QUERY_TIMEOUT, DEFAULT_STEER_TIMEOUT, SNAPSHOT_QUIET_WINDOW,
 };
 pub use server::{
     McpServer, LATEST_PROTOCOL_VERSION, SERVER_NAME, SERVER_VERSION, SUPPORTED_PROTOCOL_VERSIONS,

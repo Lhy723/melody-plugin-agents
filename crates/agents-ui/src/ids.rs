@@ -168,6 +168,137 @@ pub(crate) const REPO_MERGE_PR: &str = "repo-merge-pr";
 /// 右抽屉：在浏览器打开选中的拉取请求。
 pub(crate) const REPO_OPEN_PR: &str = "repo-open-pr";
 
+/// 自动化页：主体容器（整块可替换）。
+pub(crate) const AUTOMATIONS_BODY: &str = "automations-body";
+/// 自动化页：新建按钮。
+pub(crate) const AUTOMATIONS_NEW: &str = "automations-new";
+/// 自动化页：行内「立即运行」前缀。
+pub(crate) const AUTOMATIONS_RUN_PREFIX: &str = "automations-run-";
+/// 自动化页：行内「编辑」前缀。
+pub(crate) const AUTOMATIONS_EDIT_PREFIX: &str = "automations-edit-";
+/// 自动化页：行内「删除」前缀。
+pub(crate) const AUTOMATIONS_DELETE_PREFIX: &str = "automations-delete-";
+/// 模态：新建 / 编辑自动化。
+pub(crate) const MODAL_AUTOMATION: &str = "modal-automation";
+/// 模态：自动化名称。
+pub(crate) const AUTOMATIONS_NAME: &str = "automations-name";
+/// 模态：Cron 表达式。
+pub(crate) const AUTOMATIONS_CRON: &str = "automations-cron";
+/// 模态：提示词。
+pub(crate) const AUTOMATIONS_PROMPT: &str = "automations-prompt";
+/// 模态：所属工作区。
+pub(crate) const AUTOMATIONS_WORKSPACE: &str = "automations-workspace";
+/// 模态：启用开关。
+pub(crate) const AUTOMATIONS_ENABLED: &str = "automations-enabled";
+/// 模态：保存。
+pub(crate) const AUTOMATIONS_CONFIRM: &str = "automations-confirm";
+/// 模态：取消。
+pub(crate) const AUTOMATIONS_CANCEL: &str = "automations-cancel";
+
+/// 仓库页：主体容器（整块可替换）。
+pub(crate) const REPO_PAGE_BODY: &str = "repo-page-body";
+/// 仓库页：服务商下拉。
+pub(crate) const REPO_CONNECT_PROVIDER: &str = "repo-connect-provider";
+/// 仓库页：服务地址。
+pub(crate) const REPO_CONNECT_BASE_URL: &str = "repo-connect-base-url";
+/// 仓库页：所有者。
+pub(crate) const REPO_CONNECT_OWNER: &str = "repo-connect-owner";
+/// 仓库页：仓库名。
+pub(crate) const REPO_CONNECT_REPO: &str = "repo-connect-repo";
+/// 仓库页：令牌环境变量名。
+pub(crate) const REPO_CONNECT_TOKEN_ENV: &str = "repo-connect-token-env";
+/// 仓库页：连接前先测试。
+pub(crate) const REPO_CONNECT_TEST_FIRST: &str = "repo-connect-test-first";
+/// 仓库页：建立连接。
+pub(crate) const REPO_CONNECT_SUBMIT: &str = "repo-connect-submit";
+/// 仓库页：测试连接前缀。
+pub(crate) const REPO_TEST_PREFIX: &str = "repo-test-";
+/// 仓库页：删除连接前缀。
+pub(crate) const REPO_DELETE_PREFIX: &str = "repo-delete-";
+
+/// 预览页：主体容器（整块可替换）。
+pub(crate) const OFFICE_BODY: &str = "office-body";
+/// 预览页：路径输入框。
+pub(crate) const OFFICE_PATH: &str = "office-path";
+/// 预览页：预览按钮。
+pub(crate) const OFFICE_PREVIEW: &str = "office-preview";
+/// 预览页：Markdown 槽。
+pub(crate) const OFFICE_MARKDOWN: &str = "office-markdown";
+
+/// 浏览器页：主体容器（整块可替换）。
+pub(crate) const BROWSER_BODY: &str = "browser-body";
+/// 浏览器页：重新检测。
+pub(crate) const BROWSER_REDETECT: &str = "browser-redetect";
+/// 浏览器页：URL 输入框。
+pub(crate) const BROWSER_URL: &str = "browser-url";
+/// 浏览器页：打开 URL。
+pub(crate) const BROWSER_OPEN: &str = "browser-open";
+/// 浏览器页：刷新标签页。
+pub(crate) const BROWSER_REFRESH: &str = "browser-refresh";
+/// 浏览器页：Computer Use 开关。
+pub(crate) const BROWSER_CUA: &str = "browser-cua";
+/// 模态：浏览器操作确认。
+pub(crate) const MODAL_BROWSER_CONFIRM: &str = "modal-browser-confirm";
+/// 模态：批准浏览器操作。
+pub(crate) const BROWSER_CONFIRM_APPROVE: &str = "browser-confirm-approve";
+/// 模态：拒绝浏览器操作。
+pub(crate) const BROWSER_CONFIRM_REJECT: &str = "browser-confirm-reject";
+
+/// 委托页：主体容器（整块可替换）。
+pub(crate) const DELEGATIONS_BODY: &str = "delegations-body";
+/// 委托页：新建委托。
+pub(crate) const DELEGATIONS_NEW: &str = "delegations-new";
+/// 委托页：卡片节点前缀。
+pub(crate) const DELEGATION_ROW_PREFIX: &str = "delegation-row-";
+/// 委托页：Steer 输入框前缀。
+pub(crate) const DELEGATION_STEER_PREFIX: &str = "delegation-steer-";
+/// 委托页：Steer 发送前缀。
+pub(crate) const DELEGATION_STEER_SEND_PREFIX: &str = "delegation-steer-send-";
+/// 委托页：取消前缀。
+pub(crate) const DELEGATION_CANCEL_PREFIX: &str = "delegation-cancel-";
+/// 模态：新建委托。
+pub(crate) const MODAL_DELEGATION: &str = "modal-delegation";
+/// 模态：委托目标 Agent。
+pub(crate) const DELEGATION_AGENT: &str = "delegation-agent";
+/// 模态：委托目标工作区。
+pub(crate) const DELEGATION_WORKSPACE: &str = "delegation-workspace";
+/// 模态：委托提示词。
+pub(crate) const DELEGATION_PROMPT: &str = "delegation-prompt";
+/// 模态：提交委托。
+pub(crate) const DELEGATION_CONFIRM: &str = "delegation-confirm";
+/// 模态：取消委托。
+pub(crate) const DELEGATION_MODAL_CANCEL: &str = "delegation-modal-cancel";
+
+/// 侧栏：新建项目。
+pub(crate) const SIDEBAR_NEW_PROJECT: &str = "sidebar-new-project";
+/// 侧栏：导入历史。
+pub(crate) const SIDEBAR_IMPORT_HISTORY: &str = "sidebar-import-history";
+/// 模态：新建项目。
+pub(crate) const MODAL_SCAFFOLD: &str = "modal-scaffold";
+/// 模态：模板下拉。
+pub(crate) const SCAFFOLD_TEMPLATE: &str = "scaffold-template";
+/// 模态：项目名。
+pub(crate) const SCAFFOLD_NAME: &str = "scaffold-name";
+/// 模态：父目录。
+pub(crate) const SCAFFOLD_PARENT: &str = "scaffold-parent";
+/// 模态：完成后注册工作区。
+pub(crate) const SCAFFOLD_REGISTER: &str = "scaffold-register";
+/// 模态：创建项目。
+pub(crate) const SCAFFOLD_CONFIRM: &str = "scaffold-confirm";
+/// 模态：取消。
+pub(crate) const SCAFFOLD_CANCEL: &str = "scaffold-cancel";
+/// 模态：导入历史。
+pub(crate) const MODAL_IMPORT_HISTORY: &str = "modal-import-history";
+/// 模态：导入来源 Agent。
+pub(crate) const HISTORY_AGENT: &str = "history-agent";
+/// 模态：开始导入。
+pub(crate) const HISTORY_CONFIRM: &str = "history-confirm";
+/// 模态：取消导入。
+pub(crate) const HISTORY_CANCEL: &str = "history-cancel";
+
+/// 对话页：加载更早的消息。
+pub(crate) const CONV_LOAD_EARLIER: &str = "conv-load-earlier";
+
 /// 底部终端：区域容器（整块可替换）。
 pub(crate) const TERMINAL_REGION: &str = "terminal-region";
 /// 底部终端：标签页。

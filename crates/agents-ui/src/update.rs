@@ -14,9 +14,10 @@ use agents_protocol::SettingValue;
 use crate::model::ViewSelectOption;
 
 use crate::model::{
-    AutomationVm, BoardCardVm, CheckVm, DiffVm, FileNodeVm, IssueVm, McpServerVm, MessageVm,
-    NoticeVm, OpenFileVm, PermissionVm, PullVm, SearchHitVm, SessionVm, SkillVm, TerminalPaneVm,
-    TodoVm, TokenSummaryVm, ToolCallVm, UsageToday, WorkspaceVm,
+    AutomationVm, BoardCardVm, BrowserAuditVm, BrowserTabVm, CheckVm, DelegationVm, DiffVm,
+    FileNodeVm, IssueVm, McpServerVm, MessageVm, NoticeVm, OpenFileVm, PermissionVm, PullVm,
+    RepoConnectionVm, SearchHitVm, SessionVm, SkillVm, TerminalPaneVm, TodoVm, TokenSummaryVm,
+    ToolCallVm, UsageToday, WorkspaceVm,
 };
 
 /// 一次数据注入。
@@ -43,12 +44,26 @@ pub enum ViewUpdate {
         /// 会话 id。
         id: String,
     },
-    /// 某个会话的消息整体替换（打开会话、翻页、重试）。
+    /// 某个会话的消息整体替换（打开会话、重试）。
     Messages {
         /// 会话 id。
         session_id: String,
         /// 全量消息。
         messages: Vec<MessageVm>,
+    },
+    /// 一页历史消息（`has_more` 决定对话流顶部是否还有「加载更早」）。
+    ///
+    /// 语义是**替换**当前会话的消息列表（daemon 负责把多页拼好后整段推来），
+    /// 与 [`ViewUpdate::Messages`] 共用同一套裁剪，不在这里做时间或 I/O。
+    MessagesPage {
+        /// 会话 id。
+        session_id: String,
+        /// 这一页的页码（从 1 开始）。
+        page: u32,
+        /// 这一页的消息。
+        messages: Vec<MessageVm>,
+        /// 是否还有更早的消息。
+        has_more: bool,
     },
     /// 追加一条新消息。
     MessageAppended {
@@ -215,6 +230,73 @@ pub enum ViewUpdate {
     SyncConfigs {
         /// 可选目标。
         configs: Vec<ViewSelectOption>,
+    },
+    /// 历史会话导入完成。
+    HistoryImported {
+        /// 导入的会话数。
+        sessions: u32,
+        /// 导入的消息数。
+        messages: u32,
+        /// 跳过的条数（重复或坏数据）。
+        skipped: u32,
+        /// 给人看的一句话结论。
+        message: String,
+    },
+    /// 项目脚手架完成。
+    ScaffoldFinished {
+        /// 注册（或将要注册）成工作区时的 id。
+        workspace_id: String,
+        /// 生成的目录绝对路径。
+        path: String,
+        /// 给人看的一句话结论。
+        message: String,
+    },
+    /// Office / PDF 预览结果。
+    OfficePreview {
+        /// 文件路径。
+        path: String,
+        /// 类型（`word` / `excel` / `pdf` …）。
+        kind: String,
+        /// 展示标题。
+        title: String,
+        /// 解析出的 Markdown（文档类）。
+        markdown: Option<String>,
+        /// 解析出的表格（表格类）。
+        rows: Option<Vec<Vec<String>>>,
+        /// 解析器的补充说明。
+        note: String,
+    },
+    /// 浏览器快照（可用性、标签页、Computer Use 开关、审计日志）。
+    BrowserState {
+        /// 是否检测到可调试浏览器。
+        available: bool,
+        /// 标签页列表。
+        tabs: Vec<BrowserTabVm>,
+        /// Computer Use 是否开启。
+        cua_enabled: bool,
+        /// 审计日志（倒序或正序由 daemon 决定，UI 只截断条数）。
+        audit: Vec<BrowserAuditVm>,
+        /// 状态说明。
+        note: String,
+    },
+    /// 仓库连接列表整体替换。
+    RepoConnections {
+        /// 连接列表。
+        items: Vec<RepoConnectionVm>,
+    },
+    /// 一次仓库连接测试的结果。
+    RepoConnectionTested {
+        /// 连接 id。
+        id: String,
+        /// 是否成功。
+        ok: bool,
+        /// 结果说明。
+        message: String,
+    },
+    /// 委托任务列表整体替换。
+    Delegations {
+        /// 任务列表。
+        items: Vec<DelegationVm>,
     },
     /// 站内通知。
     Notifications {

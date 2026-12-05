@@ -13,17 +13,46 @@ use agents_protocol::{
 use super::*;
 
 /// 单条消息最多展开多少张工具卡（其余折叠成一行说明）。
-const MAX_TOOL_CARDS: usize = 12;
+const MAX_TOOL_CARDS: usize = 6;
 
 impl AgentsView {
     /// 对话页根节点。
     pub(crate) fn build_conversation(&self) -> ViewNode {
-        vstack(vec![
-            self.build_conversation_toolbar(),
-            self.build_message_area(),
-            self.build_approval_panel(),
-            self.build_composer(),
-        ])
+        let mut children = vec![self.build_conversation_toolbar()];
+        // 「加载更早」放在 `VirtualList` 外面：放进列表里会跟着消息一起滚走，
+        // 用户往上翻到顶反而看不到它。
+        if self.active_session_has_more() {
+            let mut bar = vec![small_button(
+                CONV_LOAD_EARLIER,
+                "加载更早",
+                Some("arrow-up"),
+            )];
+            if let Some(page) = self.active_messages_page() {
+                bar.push(muted_text(format!("第 {page} 页")));
+            }
+            children.push(hstack(bar));
+        }
+        children.push(self.build_message_area());
+        children.push(self.build_approval_panel());
+        children.push(self.build_composer());
+        vstack(children)
+    }
+
+    /// 当前会话是否还有更早的消息。
+    pub(crate) fn active_session_has_more(&self) -> bool {
+        self.active_session
+            .as_ref()
+            .and_then(|session_id| self.messages_has_more.get(session_id))
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// 当前会话已经加载到第几页（`MessagesPage` 决定，1 起步）。
+    fn active_messages_page(&self) -> Option<u32> {
+        self.active_session
+            .as_ref()
+            .and_then(|session_id| self.messages_page.get(session_id))
+            .copied()
     }
 
     /// 会话工具条：标题、状态、Fork / 关闭 / worktree、标签。
@@ -229,7 +258,10 @@ impl AgentsView {
                             ViewNode::Spacer,
                             muted_text(call.elapsed_label.clone()),
                         ]),
-                        muted_text(crate::text::truncate_chars(&call.summary, 400)),
+                        muted_text(crate::text::truncate_chars(
+                            &call.summary,
+                            TOOL_SUMMARY_CHARS,
+                        )),
                     ],
                 ),
             ));

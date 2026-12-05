@@ -10,8 +10,9 @@
 use std::fmt::Debug;
 
 use agents_ui::{
-    AgentsView, BoardCardVm, CheckVm, DayUsageVm, DiffVm, FileNodeVm, IssueVm, MessageVm,
-    ModelUsageVm, OpenFileVm, PermissionOptionVm, PermissionVm, PullVm, SessionStatus, SessionVm,
+    AgentsView, AutomationVm, BoardCardVm, BrowserAuditVm, BrowserTabVm, CheckVm, DayUsageVm,
+    DelegationVm, DiffVm, FileNodeVm, IssueVm, MessageVm, ModelUsageVm, OpenFileVm,
+    PermissionOptionVm, PermissionVm, PullVm, RepoConnectionVm, SessionStatus, SessionVm,
     SettingKind, SettingSpec, SettingValue, SettingsValues, TodoStatus, TodoVm, TokenSummaryVm,
     ToolCallStatus, ToolCallVm, UsageToday, ViewNode, ViewSelectOption, ViewUpdate, WorkspaceVm,
 };
@@ -321,6 +322,84 @@ pub fn tokens() -> TokenSummaryVm {
         total_cache: 7_000,
         total_cost_usd: 1.23,
     }
+}
+
+/// 两条自动化（一条成功、一条失败）。
+pub fn automations() -> Vec<AutomationVm> {
+    vec![
+        AutomationVm {
+            id: "auto-1".to_string(),
+            name: "每日回归".to_string(),
+            cron: "0 9 * * 1-5".to_string(),
+            enabled: true,
+            last_status: "success".to_string(),
+        },
+        AutomationVm {
+            id: "auto-2".to_string(),
+            name: "夜间构建".to_string(),
+            cron: "0 2 * * *".to_string(),
+            enabled: false,
+            last_status: "failure".to_string(),
+        },
+    ]
+}
+
+/// 一个已连接的仓库。
+pub fn repo_connections() -> Vec<RepoConnectionVm> {
+    vec![RepoConnectionVm {
+        id: "conn-1".to_string(),
+        provider: "github".to_string(),
+        base_url: "https://github.com".to_string(),
+        owner: "Lhy723".to_string(),
+        repo: "melody-alpha".to_string(),
+        status: "ok".to_string(),
+    }]
+}
+
+/// 一个运行中的委托。
+pub fn delegations() -> Vec<DelegationVm> {
+    vec![DelegationVm {
+        task_id: "task-1".to_string(),
+        agent: "Codex CLI".to_string(),
+        prompt: "补齐会话解析器的单元测试".to_string(),
+        percent: 40,
+        message: "正在读取 src/session.rs".to_string(),
+        status: "running".to_string(),
+    }]
+}
+
+/// 两个浏览器标签页。
+pub fn browser_tabs() -> Vec<BrowserTabVm> {
+    vec![
+        BrowserTabVm {
+            id: "tab-1".to_string(),
+            title: "Melody".to_string(),
+            url: "https://example.com/melody".to_string(),
+            active: true,
+        },
+        BrowserTabVm {
+            id: "tab-2".to_string(),
+            title: "文档".to_string(),
+            url: "https://example.com/docs".to_string(),
+            active: false,
+        },
+    ]
+}
+
+/// 两条浏览器审计日志（结果词故意用英文，验证渲染时会翻成中文）。
+pub fn browser_audit() -> Vec<BrowserAuditVm> {
+    vec![
+        BrowserAuditVm {
+            at: "12:01".to_string(),
+            action: "打开链接".to_string(),
+            result: "ok".to_string(),
+        },
+        BrowserAuditVm {
+            at: "12:02".to_string(),
+            action: "点击按钮".to_string(),
+            result: "failure".to_string(),
+        },
+    ]
 }
 
 /// 权限请求。

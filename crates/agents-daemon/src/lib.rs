@@ -24,9 +24,11 @@ pub mod acp_manager;
 pub mod adapters;
 pub mod app;
 pub mod bridge_server;
+pub mod browser_session;
 pub mod bus;
 pub mod convert;
 pub mod cron;
+pub mod delegations;
 pub mod effects;
 pub mod env;
 pub mod files;
@@ -37,6 +39,9 @@ pub mod shutdown;
 pub mod sink;
 pub mod status;
 pub mod store;
+
+#[cfg(test)]
+pub mod test_support;
 
 use agents_db::Db;
 

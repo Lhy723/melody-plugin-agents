@@ -1,0 +1,183 @@
+//! 预览页：Office / PDF 的解析结果。
+//!
+//! daemon 把文档解析成 Markdown（文字类）或二维表格（表格类）后推来，UI 只负责
+//! 摆版式：Markdown 走 `markdown-preview` Widget，表格走宿主 `Table`。两样都有
+//! 宿主的硬上限（Widget props 64 KiB、Table 12 列 200 行），超限时截断并给出
+//! 中文提示，而不是让整棵树被宿主拒绝。
+
+use agents_protocol::{ColorToken, Spacing, ViewNode};
+
+use super::*;
+
+/// 一次预览的展示状态。
+#[derive(Debug, Clone, Default)]
+pub(crate) struct OfficePreviewState {
+    /// 文件路径。
+    pub path: String,
+    /// 解析器报告的类型。
+    pub kind: String,
+    /// 展示标题。
+    pub title: String,
+    /// 文档类内容。
+    pub markdown: Option<String>,
+    /// 表格类内容。
+    pub rows: Option<Vec<Vec<String>>>,
+    /// 解析器的补充说明。
+    pub note: String,
+}
+
+impl AgentsView {
+    /// 预览页根节点。
+    pub(crate) fn build_office_page(&self) -> ViewNode {
+        let can_preview = !self.office_path.trim().is_empty();
+        vstack(vec![
+            hstack_wrap(vec![
+                ViewNode::Input {
+                    id: OFFICE_PATH.to_string(),
+                    value: self.office_path.clone(),
+                    label: None,
+                    placeholder: Some("Office / PDF 文件路径".to_string()),
+                    secret: false,
+                },
+                ViewNode::Button {
+                    id: OFFICE_PREVIEW.to_string(),
+                    label: "预览".to_string(),
+                    style: agents_protocol::ButtonStyle::Secondary,
+                    disabled: !can_preview,
+                    icon: Some("eye".to_string()),
+                    tooltip: Some("解析后在这里以 Markdown 或表格展示".to_string()),
+                    loading: false,
+                    size: agents_protocol::ControlSize::Sm,
+                },
+            ]),
+            self.build_office_body(),
+        ])
+    }
+
+    /// 预览主体（带 id 的容器，补丁整块替换它）。
+    pub(crate) fn build_office_body(&self) -> ViewNode {
+        let body = match &self.office {
+            None => empty(
+                "还没有预览内容",
+                "从文件树选择 Office/PDF 文件预览，也可以在上方直接输入路径",
+            ),
+            Some(preview) => {
+                let title = if preview.title.trim().is_empty() {
+                    preview.path.clone()
+                } else {
+                    preview.title.clone()
+                };
+                let mut children = vec![hstack_wrap(vec![
+                    text(crate::text::truncate_chars(&title, 80)),
+                    badge(office_kind_label(&preview.kind), ColorToken::Primary),
+                    ViewNode::Spacer,
+                    muted_text(crate::text::truncate_chars(&preview.path, 80)),
+                ])];
+
+                if let Some(markdown) = &preview.markdown {
+                    if !markdown.trim().is_empty() {
+                        children.push(ViewNode::Widget {
+                            kind: "markdown-preview".to_string(),
+                            id: OFFICE_MARKDOWN.to_string(),
+                            props: serde_json::json!({
+                                "markdown": crate::text::truncate_bytes(
+                                    markdown,
+                                    MARKDOWN_PROP_LIMIT,
+                                    crate::text::TRUNCATION_NOTICE,
+                                ),
+                                "wrap": true,
+                            }),
+                        });
+                    }
+                }
+
+                if let Some(rows) = &preview.rows {
+                    children.push(office_table(rows));
+                }
+
+                if markdown_missing(preview) && preview.rows.is_none() {
+                    children.push(empty(
+                        "没有可展示的内容",
+                        "解析器没有返回正文或表格，看看下面的说明",
+                    ));
+                }
+
+                if !preview.note.trim().is_empty() {
+                    children.push(alert(
+                        "解析说明",
+                        Some(preview.note.clone()),
+                        ColorToken::Primary,
+                    ));
+                }
+
+                vstack_gap(Spacing::Sm, children)
+            }
+        };
+        boxed(OFFICE_BODY, Spacing::None, body)
+    }
+}
+
+/// 文档类预览既没有正文、也没有表格时，页面不能只剩一个标题。
+fn markdown_missing(preview: &OfficePreviewState) -> bool {
+    preview
+        .markdown
+        .as_ref()
+        .map(|markdown| markdown.trim().is_empty())
+        .unwrap_or(true)
+}
+
+/// 二维表格 → 宿主 `Table`（12 列 / 200 行以内，超限截断并说明）。
+fn office_table(rows: &[Vec<String>]) -> ViewNode {
+    if rows.is_empty() {
+        return muted_text("预览里没有数据行");
+    }
+    let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
+    if columns == 0 {
+        return muted_text("预览里没有数据行");
+    }
+    let columns = columns.min(MAX_TABLE_COLUMNS);
+    // 表格数据本身没有表头，合成一列中文表头比「把第一行数据当表头」更诚实：
+    // 用户的表头行会被原样当成第一行数据展示，不会被吃掉。
+    let headers: Vec<String> = (1..=columns).map(|index| format!("列 {index}")).collect();
+    let shown: Vec<Vec<String>> = rows
+        .iter()
+        .take(MAX_TABLE_ROWS)
+        .map(|row| {
+            (0..columns)
+                .map(|index| {
+                    row.get(index)
+                        .map(|cell| crate::text::truncate_chars(cell, 200))
+                        .unwrap_or_default()
+                })
+                .collect()
+        })
+        .collect();
+
+    let mut children = Vec::new();
+    if rows.len() > MAX_TABLE_ROWS || rows.iter().map(Vec::len).max().unwrap_or(0) > columns {
+        children.push(alert(
+            "表格过大，已截断",
+            Some(format!(
+                "只展示前 {MAX_TABLE_ROWS} 行、{MAX_TABLE_COLUMNS} 列。"
+            )),
+            ColorToken::Warning,
+        ));
+    }
+    children.push(ViewNode::Table {
+        headers,
+        rows: shown,
+    });
+    vstack_gap(Spacing::Xs, children)
+}
+
+/// 预览类型的中文标签。
+fn office_kind_label(kind: &str) -> String {
+    match kind.trim().to_ascii_lowercase().as_str() {
+        "word" | "doc" | "docx" => "文档".to_string(),
+        "excel" | "xls" | "xlsx" | "csv" => "表格".to_string(),
+        "pdf" => "PDF".to_string(),
+        "powerpoint" | "ppt" | "pptx" => "演示".to_string(),
+        "" => "未知类型".to_string(),
+        other => other.to_string(),
+    }
+}

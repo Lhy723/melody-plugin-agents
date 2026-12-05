@@ -10,8 +10,8 @@
 //!    prompt 或排队）、取消宽限期后强杀进程组；
 //! 2. **Agent 注册表**（[`registry`]）：26 个内置预设 + 自定义 ACP Agent +
 //!    Distribution（npx / uvx / binary）解析；
-//! 3. **会话历史**（[`transcript`] / [`parsers`] / [`handoff`]）：26 个本地会话
-//!    解析器、统一消息模型、跨 Agent 交接包。
+//! 3. **会话历史**（[`transcript`] / [`parsers`] / [`history`] / [`handoff`]）：
+//!    26 个本地会话解析器、只读扫描/导入入口、统一消息模型、跨 Agent 交接包。
 //!
 //! # 红线
 //!
@@ -47,6 +47,7 @@
 pub mod client;
 pub mod error;
 pub mod handoff;
+pub mod history;
 pub mod parsers;
 pub mod paths;
 pub mod process;
@@ -67,6 +68,9 @@ pub use client::{
 };
 pub use error::{AcpError, AcpResult};
 pub use handoff::{handoff, HandoffAttachment, HandoffBundle, HandoffMode, HandoffOptions};
+pub use history::{
+    available_import_agents, scan_transcripts, ImportOptions, ImportScan, ImportedTranscript,
+};
 pub use parsers::{all_parsers, parser_for, Flavor, LayoutParser, ParserConfig};
 pub use paths::{AuthorizedDirs, AUTHORIZED_DIRS_ENV};
 pub use process::{kill_process_group, AgentProcess, LaunchCommand};

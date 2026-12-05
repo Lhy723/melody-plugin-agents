@@ -85,6 +85,47 @@ impl SessionRepo {
         })
     }
 
+    /// 按外部历史文件路径找会话（导入去重用）。
+    ///
+    /// 同一个文件理论上只会导入一次，但历史版本/手工操作可能留下重复行；这里
+    /// 取「最近活动」的那一行，让调用方拿到最合理的去重目标。
+    pub fn get_by_external_path(&self, path: &str) -> DbResult<Option<Session>> {
+        self.db.with_conn(|conn| {
+            query_optional(
+                conn,
+                &format!(
+                    "SELECT {COLUMNS} FROM sessions
+                     WHERE external_path = ?1
+                     ORDER BY updated_at DESC, id DESC
+                     LIMIT 1"
+                ),
+                params![path],
+                map_row,
+            )
+        })
+    }
+
+    /// 分页列出某个 Agent 的会话（按最后活动时间倒序）。
+    ///
+    /// 与 `list_by_workspace` 同一套分页约定；`agent_id` 是内置预设或自定义
+    /// Agent 的 id，不做大小写折叠（id 本身就区分大小写）。
+    pub fn list_by_agent(&self, agent_id: &str, offset: i64, limit: i64) -> DbResult<Vec<Session>> {
+        let (offset, limit) = checked_paging(offset, limit)?;
+        self.db.with_conn(|conn| {
+            query_all(
+                conn,
+                &format!(
+                    "SELECT {COLUMNS} FROM sessions
+                     WHERE agent_id = ?1
+                     ORDER BY updated_at DESC, id DESC
+                     LIMIT ?2 OFFSET ?3"
+                ),
+                params![agent_id, limit, offset],
+                map_row,
+            )
+        })
+    }
+
     /// 分页列出全部会话（按最后活动时间倒序）。
     pub fn list(&self, offset: i64, limit: i64) -> DbResult<Vec<Session>> {
         let (offset, limit) = checked_paging(offset, limit)?;

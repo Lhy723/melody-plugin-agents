@@ -240,10 +240,10 @@ impl AgentsView {
                 },
                 ViewNode::Spacer,
                 badge(
-                    if automation.last_status.is_empty() {
+                    if automation.last_status.trim().is_empty() {
                         "未运行".to_string()
                     } else {
-                        crate::text::truncate_chars(&automation.last_status, 16)
+                        status_label(&automation.last_status)
                     },
                     ColorToken::Muted,
                 ),

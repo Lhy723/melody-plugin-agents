@@ -55,6 +55,10 @@ pub enum ReloadWhat {
     UsageToday,
     /// 多 Agent 看板。
     Board,
+    /// 仓库连接列表。
+    RepoConnections,
+    /// 委托任务列表。
+    Delegations,
 }
 
 /// 主循环消息。
@@ -144,6 +148,8 @@ pub enum Msg {
     },
     /// 请求优雅停机（宿主 stop/shutdown/EOF）。
     Shutdown,
+    /// 后台任务要求切换当前工作区（脚手架创建并注册后）。
+    SelectWorkspace(String),
 }
 
 /// daemon 私有状态（不放在 SQLite 里：它不是业务实体，只是「会话 → worktree」
@@ -186,6 +192,12 @@ pub struct Services {
     pub cancelled: Arc<AtomicBool>,
     /// 桥接任务表（延迟注入，见 `bridge_server::install`）。
     pub tasks: Arc<RwLock<Option<Arc<crate::bridge_server::TaskService>>>>,
+    /// 浏览器专项视图状态（审计 / Computer Use / 待确认动作）。
+    pub browser: crate::browser_session::BrowserSession,
+    /// 委托任务表（与桥接任务表联动）。
+    pub delegations: crate::delegations::Delegations,
+    /// 每个会话当前已发送到第几页（累积窗口，最多 `MESSAGE_PAGE_LIMIT` 页）。
+    pub message_pages: Arc<Mutex<BTreeMap<String, u32>>>,
 }
 
 impl Services {
@@ -369,5 +381,28 @@ impl Services {
     /// `Msg` 请求主循环动作（例如重启本地服务），不直接读设置。
     pub fn settings_hint(&self) -> Settings {
         Settings::default()
+    }
+
+    /// 某个会话当前已发送到第几页（默认 1）。
+    pub fn message_page(&self, session_id: &str) -> u32 {
+        self.message_pages
+            .lock()
+            .ok()
+            .and_then(|pages| pages.get(session_id).copied())
+            .unwrap_or(1)
+    }
+
+    /// 记下某个会话已发送到第几页。
+    pub fn set_message_page(&self, session_id: &str, page: u32) {
+        if let Ok(mut pages) = self.message_pages.lock() {
+            pages.insert(session_id.to_string(), page);
+        }
+    }
+
+    /// 忘记某个会话的分页状态（会话关闭/删除时）。
+    pub fn forget_message_page(&self, session_id: &str) {
+        if let Ok(mut pages) = self.message_pages.lock() {
+            pages.remove(session_id);
+        }
     }
 }

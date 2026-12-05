@@ -631,6 +631,110 @@ pub struct AutomationVm {
     pub last_status: String,
 }
 
+/// 一个可调试的浏览器标签页。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowserTabVm {
+    /// 标签页 id（浏览器侧唯一）。
+    pub id: String,
+    /// 标题。
+    #[serde(default)]
+    pub title: String,
+    /// 地址。
+    #[serde(default)]
+    pub url: String,
+    /// 是否是当前激活标签。
+    #[serde(default)]
+    pub active: bool,
+}
+
+/// 浏览器审计日志的一条。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowserAuditVm {
+    /// 发生时间（daemon 已格式化）。
+    #[serde(default)]
+    pub at: String,
+    /// 动作说明。
+    #[serde(default)]
+    pub action: String,
+    /// 结果（`ok` / `failure` …，展示前过 [`status_label`]）。
+    #[serde(default)]
+    pub result: String,
+}
+
+/// 一个仓库连接。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoConnectionVm {
+    /// 连接 id。
+    pub id: String,
+    /// 服务商（`github` / `gitlab` / `gitea` / `forgejo`）。
+    #[serde(default)]
+    pub provider: String,
+    /// 服务地址。
+    #[serde(default)]
+    pub base_url: String,
+    /// 仓库所有者。
+    #[serde(default)]
+    pub owner: String,
+    /// 仓库名。
+    #[serde(default)]
+    pub repo: String,
+    /// 连接状态（`ok` / `failure` / `unknown` …，展示前过 [`status_label`]）。
+    #[serde(default)]
+    pub status: String,
+}
+
+/// 一个委托任务（把一段提示词交给另一个 Agent 在指定工作区执行）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DelegationVm {
+    /// 任务 id。
+    pub task_id: String,
+    /// 目标 Agent 展示名。
+    #[serde(default)]
+    pub agent: String,
+    /// 交给对方的提示词。
+    #[serde(default)]
+    pub prompt: String,
+    /// 进度（0..=100）。
+    #[serde(default)]
+    pub percent: u8,
+    /// 最新一条回执。
+    #[serde(default)]
+    pub message: String,
+    /// 状态（`queued` / `running` / `done` / `failed` …，展示前过 [`status_label`]）。
+    #[serde(default)]
+    pub status: String,
+}
+
+/// 把 daemon 送来的英文状态词翻成中文。
+///
+/// 仓库议题/PR、CI 检查、自动化、委托的状态都是**自由字符串**（不同 provider
+/// 用词不同），直接渲染会在中文界面里露出 `open` / `merged` / `queued`。这里
+/// 是唯一一张映射表：认识的词翻成中文，不认识的按原样保留 —— 宁可露出原始值，
+/// 也不要把「已拒绝」显示成「未知」。
+pub fn status_label(raw: &str) -> String {
+    let key = raw.trim();
+    let label = match key.to_ascii_lowercase().as_str() {
+        "open" => "待处理",
+        "closed" => "已关闭",
+        "merged" => "已合并",
+        "draft" => "草稿",
+        "ok" => "正常",
+        "success" => "成功",
+        "failure" | "failed" => "失败",
+        "error" => "出错",
+        "pending" => "等待中",
+        "skipped" => "已跳过",
+        "queued" => "排队",
+        "running" => "运行中",
+        "review" => "待审查",
+        "done" => "已完成",
+        "cancelled" | "canceled" => "已取消",
+        "unknown" | "" => "未知",
+        _ => return key.to_string(),
+    };
+    label.to_string()
+}
+
 /// 通知级别。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -880,6 +984,47 @@ mod tests {
         assert!(TodoStatus::Merged.is_terminal());
         assert!(TodoStatus::Failed.is_terminal());
         assert!(!TodoStatus::Review.is_terminal());
+    }
+
+    #[test]
+    fn status_words_are_translated_to_chinese() {
+        for (raw, expected) in [
+            ("open", "待处理"),
+            ("closed", "已关闭"),
+            ("merged", "已合并"),
+            ("draft", "草稿"),
+            ("ok", "正常"),
+            ("success", "成功"),
+            ("failure", "失败"),
+            ("pending", "等待中"),
+            ("skipped", "已跳过"),
+            ("queued", "排队"),
+            ("running", "运行中"),
+            ("review", "待审查"),
+            ("done", "已完成"),
+            ("failed", "失败"),
+            ("cancelled", "已取消"),
+            ("unknown", "未知"),
+        ] {
+            assert_eq!(status_label(raw), expected, "状态 {raw} 的文案");
+        }
+        // 不认识的词原样保留，不把信息抹成「未知」。
+        assert_eq!(status_label("waiting-review"), "waiting-review");
+        assert_eq!(status_label(""), "未知");
+    }
+
+    /// 新 VM 的字段可以缺省（daemon 只推它知道的那几列）。
+    #[test]
+    fn new_view_models_tolerate_partial_payloads() -> Result<(), serde_json::Error> {
+        let tab: BrowserTabVm = serde_json::from_str(r#"{"id":"t1"}"#)?;
+        assert!(tab.title.is_empty());
+        let delegation: DelegationVm = serde_json::from_str(r#"{"task_id":"k1","percent":40}"#)?;
+        assert_eq!(delegation.percent, 40);
+        let connection: RepoConnectionVm = serde_json::from_str(
+            r#"{"id":"c1","provider":"github","owner":"Lhy723","repo":"melody-alpha"}"#,
+        )?;
+        assert_eq!(connection.repo, "melody-alpha");
+        Ok(())
     }
 
     /// 数据库/运行时字段名（`cron_expr`、`title`）可以直接反序列化进 UI 模型

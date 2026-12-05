@@ -6,16 +6,21 @@
 //! 输出约定：
 //! - 正常情况下 stdout 只有「结果」（进度行或 NDJSON 事件流），诊断信息一律 stderr；
 //! - `run --json` 的 stdout 严格是 `progress` / `completed` / `failed` 三种事件，
-//!   传输层错误（daemon 未运行、超时）只写 stderr，并用退出码表达。
+//!   传输层错误（daemon 未运行、超时）只写 stderr，并用退出码表达；
+//! - `steer --json` 复用同三种事件；窗口内任务还没结束时补一条 `steer_accepted`，
+//!   用 `waited_seconds` 说明实际等了几秒。
 
 pub mod bridge;
 pub mod cli;
 
 use std::io::{self, BufRead, ErrorKind, Read, Write};
 
+use agents_protocol::MAX_STEER_TEXT_BYTES;
+
 use bridge::{
-    BridgeError, DelegateRequest, Outcome, ProgressLine, SocketBackend, StatusReport, TaskBackend,
-    TaskReport, DEFAULT_DELEGATE_TIMEOUT, DEFAULT_QUERY_TIMEOUT,
+    BridgeError, DelegateRequest, Outcome, ProgressLine, SocketBackend, StatusReport, SteerReport,
+    TaskBackend, TaskReport, DEFAULT_DELEGATE_TIMEOUT, DEFAULT_QUERY_TIMEOUT,
+    DEFAULT_STEER_TIMEOUT,
 };
 use cli::{Command, GlobalOptions, RunOptions};
 
@@ -81,6 +86,19 @@ pub fn run_with(args: &[String], io: &mut CliIo) -> u8 {
         Command::Run(options) => execute_run(&options, &globals, stdin, stdout, stderr),
         Command::Status { task_id } => execute_status(task_id.as_deref(), &globals, stdout, stderr),
         Command::Cancel { task_id } => execute_cancel(&task_id, &globals, stdout, stderr),
+        Command::Steer {
+            task_id,
+            text,
+            json,
+        } => execute_steer(
+            &task_id,
+            text.as_deref(),
+            json,
+            &globals,
+            stdin,
+            stdout,
+            stderr,
+        ),
         Command::Tasks => execute_status(None, &globals, stdout, stderr),
     }
 }
@@ -179,6 +197,51 @@ fn execute_cancel(
     }
 }
 
+/// 执行 `steer`。
+fn execute_steer(
+    task_id: &str,
+    text: Option<&str>,
+    json: bool,
+    globals: &GlobalOptions,
+    stdin: &mut dyn BufRead,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> u8 {
+    let text = match resolve_steer_text(text, stdin) {
+        Ok(text) => text,
+        Err(message) => {
+            let _ = writeln!(stderr, "参数错误：{message}");
+            return EXIT_USAGE;
+        }
+    };
+    let backend = SocketBackend::new(globals.bridge_config());
+    let timeout = globals.timeout_for(DEFAULT_STEER_TIMEOUT);
+
+    let mut writer = EventWriter::new(stdout, json);
+    let code = match backend.steer(task_id, &text, timeout) {
+        Ok(report) => {
+            writer.on_steer(&report);
+            match report.outcome {
+                // 指令送达即算成功；任务本身的失败用退出码 1 表达。
+                Some(Outcome::Failed { .. }) => EXIT_FAILURE,
+                _ => EXIT_OK,
+            }
+        }
+        Err(error) => {
+            report_error(stderr, &error);
+            exit_code_for(&error)
+        }
+    };
+    if let Some(error) = writer.take_failure() {
+        if error.kind() == ErrorKind::BrokenPipe {
+            return EXIT_OK;
+        }
+        let _ = writeln!(stderr, "[错误] 输出失败：{error}");
+        return EXIT_FAILURE;
+    }
+    code
+}
+
 /// 一次调用的退出码。
 fn exit_code_for(error: &BridgeError) -> u8 {
     if matches!(
@@ -222,12 +285,28 @@ fn resolve_prompt(prompt: Option<&str>, stdin: &mut dyn BufRead) -> Result<Strin
     Ok(prompt)
 }
 
+/// 取 steer 文本：命令行给了就用命令行的，`None` 或 `-` 表示读标准输入。
+fn resolve_steer_text(text: Option<&str>, stdin: &mut dyn BufRead) -> Result<String, String> {
+    let text = match text {
+        Some(value) if value != "-" => value.to_string(),
+        _ => read_stdin_limited(stdin, MAX_STEER_TEXT_BYTES)?,
+    };
+    if text.trim().is_empty() {
+        return Err("steer 指令不能为空：请传入 TEXT 参数，或通过标准输入提供指令内容".to_string());
+    }
+    Ok(text)
+}
+
 /// 从标准输入读全文，上限 [`MAX_PROMPT_BYTES`]。
 fn read_stdin(stdin: &mut dyn BufRead) -> Result<String, String> {
+    read_stdin_limited(stdin, MAX_PROMPT_BYTES)
+}
+
+/// 从标准输入读全文，超过 `limit` 字节即报错（多读 1 字节用于判断越界）。
+fn read_stdin_limited(stdin: &mut dyn BufRead, limit: usize) -> Result<String, String> {
     let mut buffer = String::new();
-    let limit = (MAX_PROMPT_BYTES + 1) as u64;
     (&mut *stdin)
-        .take(limit)
+        .take((limit + 1) as u64)
         .read_to_string(&mut buffer)
         .map_err(|error| {
             if error.kind() == ErrorKind::InvalidData {
@@ -236,9 +315,10 @@ fn read_stdin(stdin: &mut dyn BufRead) -> Result<String, String> {
                 format!("读取标准输入失败：{error}")
             }
         })?;
-    if buffer.len() > MAX_PROMPT_BYTES {
+    if buffer.len() > limit {
         return Err(format!(
-            "标准输入超过 {MAX_PROMPT_BYTES} 字节上限（约 512 KiB），请拆小后分批提交"
+            "标准输入超过 {limit} 字节上限（约 {} KiB），请拆小后分批提交",
+            limit / 1024
         ));
     }
     Ok(buffer)
@@ -357,6 +437,105 @@ impl<'a> EventWriter<'a> {
         }
     }
 
+    fn on_steer(&mut self, report: &SteerReport) {
+        if self.failure.is_some() {
+            return;
+        }
+        let result = if self.json {
+            let mut result = Ok(());
+            for line in &report.progress {
+                result = write_event(
+                    self.out,
+                    &JsonEvent::Progress {
+                        task_id: &line.task_id,
+                        percent: line.percent,
+                        message: line.message.as_deref(),
+                    },
+                );
+                if result.is_err() {
+                    break;
+                }
+            }
+            if result.is_ok() {
+                result = match &report.outcome {
+                    Some(Outcome::Completed {
+                        summary,
+                        session_id,
+                    }) => write_event(
+                        self.out,
+                        &JsonEvent::Completed {
+                            task_id: &report.task_id,
+                            summary: summary.as_deref(),
+                            session_id: session_id.as_deref(),
+                        },
+                    ),
+                    Some(Outcome::Failed { error }) => write_event(
+                        self.out,
+                        &JsonEvent::Failed {
+                            task_id: &report.task_id,
+                            error,
+                        },
+                    ),
+                    None => write_event(
+                        self.out,
+                        &JsonEvent::SteerAccepted {
+                            task_id: &report.task_id,
+                            waited_seconds: report.waited.as_secs_f64(),
+                        },
+                    ),
+                };
+            }
+            result
+        } else {
+            let mut text = format!(
+                "已向任务 {} 发送 steer 指令：{}\n",
+                report.task_id, report.text
+            );
+            for line in &report.progress {
+                match (line.percent, line.message.as_deref()) {
+                    (Some(percent), Some(message)) => {
+                        text.push_str(&format!("[{percent:>3}%] {message}\n"));
+                    }
+                    (Some(percent), None) => text.push_str(&format!("[{percent:>3}%]\n")),
+                    (None, Some(message)) => text.push_str(&format!("[  ?] {message}\n")),
+                    (None, None) => text.push_str("[  ?]\n"),
+                }
+            }
+            match &report.outcome {
+                Some(Outcome::Completed {
+                    summary,
+                    session_id,
+                }) => {
+                    text.push_str(&format!(
+                        "[完成] 任务 {} 完成，等待 {:.1} 秒\n",
+                        report.task_id,
+                        report.waited.as_secs_f64()
+                    ));
+                    if let Some(summary) = summary {
+                        text.push_str(&format!("摘要：{summary}\n"));
+                    }
+                    if let Some(session_id) = session_id {
+                        text.push_str(&format!("会话：{session_id}\n"));
+                    }
+                }
+                Some(Outcome::Failed { error }) => {
+                    text.push_str(&format!("[失败] 任务 {} 失败：{error}\n", report.task_id));
+                }
+                None => {
+                    text.push_str(&format!(
+                        "[已送达] 任务 {} 仍在运行（{:.1} 秒内没有收到终态）\n",
+                        report.task_id,
+                        report.waited.as_secs_f64()
+                    ));
+                }
+            }
+            self.out.write_all(text.as_bytes())
+        };
+        if let Err(error) = result {
+            self.failure = Some(error);
+        }
+    }
+
     fn on_outcome(&mut self, report: &TaskReport) {
         if self.failure.is_some() {
             return;
@@ -442,6 +621,13 @@ enum JsonEvent<'a> {
         task_id: &'a str,
         /// 失败原因。
         error: &'a str,
+    },
+    /// steer 已送达，但窗口内任务没有结束（正常收尾，不是错误）。
+    SteerAccepted {
+        /// 任务 id。
+        task_id: &'a str,
+        /// 实际等待秒数。
+        waited_seconds: f64,
     },
 }
 

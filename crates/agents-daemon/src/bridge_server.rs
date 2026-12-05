@@ -704,6 +704,8 @@ pub struct TaskService {
     core: TaskCore,
     server: tokio::sync::Mutex<Option<LocalServer>>,
     next_id: AtomicU64,
+    /// 构造时捕获的运行时句柄：桥接连接线程要用它去跑异步的 `steer`。
+    runtime: Option<tokio::runtime::Handle>,
 }
 
 impl TaskService {
@@ -718,6 +720,7 @@ impl TaskService {
             },
             server: tokio::sync::Mutex::new(None),
             next_id: AtomicU64::new(1),
+            runtime: tokio::runtime::Handle::try_current().ok(),
         }
     }
 
@@ -776,6 +779,211 @@ impl TaskService {
         for id in ids {
             let _ = self.core.cancel(&id);
         }
+    }
+
+    /// 把一个委托任务挂进同一张任务表（不启动第二份执行体）。
+    ///
+    /// 委托自己有执行循环，这里只共享「id / 取消标记 / ACP 客户端槽位」：
+    /// 桥接客户端的 `query_status` 能看到它，`cancel_task` 能取消它。
+    pub fn track_delegation(
+        &self,
+        task_id: &str,
+        prompt: &str,
+        cancel: Arc<AtomicBool>,
+        client: Arc<Mutex<Option<AcpClient>>>,
+    ) -> Result<(), String> {
+        let mut tasks = self
+            .core
+            .tasks
+            .lock()
+            .map_err(|_| "任务表锁已损坏".to_string())?;
+        if tasks.contains_key(task_id) {
+            return Err(format!("task_id `{task_id}` 已存在"));
+        }
+        if tasks.len() >= MAX_TASKS {
+            let oldest_finished = tasks
+                .values()
+                .filter(|record| record.state != TaskState::Running)
+                .min_by_key(|record| record.created_at_ms)
+                .map(|record| record.id.clone());
+            match oldest_finished {
+                Some(id) => {
+                    tasks.remove(&id);
+                }
+                None => {
+                    return Err(format!(
+                        "任务表已满（上限 {MAX_TASKS}）：请等待现有任务结束后再提交"
+                    ));
+                }
+            }
+        }
+        tasks.insert(
+            task_id.to_string(),
+            TaskRecord {
+                id: task_id.to_string(),
+                title: task_title(prompt),
+                state: TaskState::Running,
+                percent: 0,
+                message: "已受理（委托）".to_string(),
+                request_id: None,
+                session_id: None,
+                cancel,
+                client,
+                sinks: Vec::new(),
+                created_at_ms: TaskCore::now(),
+            },
+        );
+        Ok(())
+    }
+
+    /// 委托执行体上报进度（与桥接任务的进度帧共用同一条通路）。
+    pub fn report_progress(&self, task_id: &str, percent: u8, message: &str) {
+        self.core
+            .push_progress(task_id, percent, message.to_string());
+    }
+
+    /// 委托执行体写终态：让桥接客户端看到 `completed` / `failed`，而不是
+    /// 一条永远停在 running 的记录。
+    pub fn finish_external(&self, task_id: &str, success: bool, message: &str) {
+        let (sinks, terminal) = {
+            let Ok(mut tasks) = self.core.tasks.lock() else {
+                return;
+            };
+            let Some(record) = tasks.get_mut(task_id) else {
+                return;
+            };
+            record.state = if success {
+                TaskState::Completed
+            } else {
+                TaskState::Failed
+            };
+            record.message = message.to_string();
+            record.percent = 100;
+            (
+                record.sinks.clone(),
+                record.terminal_frame(record.request_id),
+            )
+        };
+        if let Some(frame) = terminal {
+            TaskCore::send(&sinks, &frame);
+        }
+        let _ = self.core.events.send(ServerEvent::TaskFinished {
+            id: task_id.to_string(),
+            status: if success { "completed" } else { "failed" }.to_string(),
+            at_ms: TaskCore::now(),
+        });
+    }
+
+    /// 给运行中的任务追加一段指令。
+    ///
+    /// `steer` 是异步的，但桥接连接的读循环在独立线程上；这里借用构造时捕获的
+    /// 运行时句柄把动作扔回去，读循环本身不阻塞。
+    pub fn steer(
+        &self,
+        task_id: &str,
+        request_id: u64,
+        text: &str,
+        sink: &std::sync::mpsc::SyncSender<BridgeFrame>,
+    ) {
+        if text.trim().is_empty() {
+            let _ = sink.try_send(BridgeFrame::Failed {
+                task_id: task_id.to_string(),
+                request_id: Some(request_id),
+                error: "插话内容不能为空".to_string(),
+            });
+            return;
+        }
+        let (client, percent, message, running) = {
+            let Ok(tasks) = self.core.tasks.lock() else {
+                let _ = sink.try_send(BridgeFrame::Failed {
+                    task_id: task_id.to_string(),
+                    request_id: Some(request_id),
+                    error: "任务表锁已损坏".to_string(),
+                });
+                return;
+            };
+            let Some(record) = tasks.get(task_id) else {
+                let _ = sink.try_send(BridgeFrame::Failed {
+                    task_id: task_id.to_string(),
+                    request_id: Some(request_id),
+                    error: format!("任务 `{task_id}` 不存在"),
+                });
+                return;
+            };
+            let client = record.client.lock().ok().and_then(|guard| guard.clone());
+            (
+                client,
+                record.percent,
+                record.message.clone(),
+                record.state == TaskState::Running,
+            )
+        };
+        if !running {
+            let _ = sink.try_send(BridgeFrame::Failed {
+                task_id: task_id.to_string(),
+                request_id: Some(request_id),
+                error: format!("任务 `{task_id}` 已结束，无法插话"),
+            });
+            return;
+        }
+        let Some(client) = client else {
+            let _ = sink.try_send(BridgeFrame::Failed {
+                task_id: task_id.to_string(),
+                request_id: Some(request_id),
+                error: format!("任务 `{task_id}` 还没有启动 Agent，无法插话"),
+            });
+            return;
+        };
+        let Some(runtime) = self.runtime.clone() else {
+            let _ = sink.try_send(BridgeFrame::Failed {
+                task_id: task_id.to_string(),
+                request_id: Some(request_id),
+                error: "没有可用的异步运行时，无法插话".to_string(),
+            });
+            return;
+        };
+        let task = task_id.to_string();
+        let text = text.to_string();
+        let sink = sink.clone();
+        let core = self.core.clone();
+        runtime.spawn(async move {
+            let result = client.steer(text).await;
+            match result {
+                Ok(agents_acp::SteerOutcome::Delivered { .. }) => {
+                    core.push_progress(&task, percent, "插话已送达当前回合".to_string());
+                    let _ = sink.try_send(BridgeFrame::Progress {
+                        task_id: task,
+                        request_id: Some(request_id),
+                        percent: Some(percent),
+                        message: Some("插话已送达当前回合".to_string()),
+                    });
+                }
+                Ok(agents_acp::SteerOutcome::Queued { position }) => {
+                    let note = format!("当前回合结束后发送（队列第 {position} 位）");
+                    core.push_progress(&task, percent, note.clone());
+                    let _ = sink.try_send(BridgeFrame::Progress {
+                        task_id: task,
+                        request_id: Some(request_id),
+                        percent: Some(percent),
+                        message: Some(note),
+                    });
+                }
+                Ok(agents_acp::SteerOutcome::NotRunning) => {
+                    let _ = sink.try_send(BridgeFrame::Failed {
+                        task_id: task,
+                        request_id: Some(request_id),
+                        error: format!("任务没有运行中的回合（最近回执：{message}）"),
+                    });
+                }
+                Err(error) => {
+                    let _ = sink.try_send(BridgeFrame::Failed {
+                        task_id: task,
+                        request_id: Some(request_id),
+                        error: format!("插话失败：{error}"),
+                    });
+                }
+            }
+        });
     }
 
     /// 查询一个任务。
@@ -1128,6 +1336,14 @@ fn handle_frame(
                     error,
                 });
             }
+        }
+        BridgeFrame::SteerTask {
+            request_id,
+            task_id,
+            text,
+        } => {
+            // 找任务 → 插话 → 回该任务的 Progress 或 Failed（都在 `steer` 里）。
+            tasks.steer(&task_id, request_id, &text, sink);
         }
         BridgeFrame::Progress { .. }
         | BridgeFrame::Completed { .. }

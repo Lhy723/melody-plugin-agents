@@ -696,3 +696,171 @@ fn oversized_stdin_buffer_is_not_read_to_the_end() -> Result<(), Box<dyn std::er
     );
     Ok(())
 }
+
+// ── steer ─────────────────────────────────────────────────────────────────
+
+#[test]
+fn steer_sends_text_and_prints_completion() -> Result<(), Box<dyn std::error::Error>> {
+    let daemon = FakeDaemon::start(|stream, request| {
+        let task_id = task_id_of(request)?;
+        send_frame(
+            stream,
+            json!({"type":"progress","task_id":task_id,"percent":42,"message":"已读文件"}),
+        )?;
+        send_frame(
+            stream,
+            json!({"type":"completed","task_id":task_id,"summary":"按 steer 补了测试","session_id":"sess-2"}),
+        )
+    })?;
+
+    let (mut io, stdout, stderr) = cli_io("");
+    let code = run_with(
+        &with_endpoint(&["steer", "task-1", "补一个测试"], &daemon.endpoint),
+        &mut io,
+    );
+    let request = daemon.request()?;
+    daemon.join();
+
+    assert_eq!(code, EXIT_OK, "stderr：{}", stderr.text());
+    let output = stdout.text();
+    assert!(
+        output.contains("已向任务 task-1 发送 steer 指令"),
+        "{output}"
+    );
+    assert!(output.contains("[ 42%] 已读文件"), "{output}");
+    assert!(output.contains("[完成]"), "{output}");
+    assert!(output.contains("摘要：按 steer 补了测试"), "{output}");
+    assert!(output.contains("会话：sess-2"), "{output}");
+    assert_eq!(request["type"], "steer_task");
+    assert_eq!(request["task_id"], "task-1");
+    assert_eq!(request["text"], "补一个测试");
+    Ok(())
+}
+
+#[test]
+fn steer_reads_text_from_stdin() -> Result<(), Box<dyn std::error::Error>> {
+    let daemon = FakeDaemon::start(|stream, request| {
+        let task_id = task_id_of(request)?;
+        send_frame(
+            stream,
+            json!({"type":"progress","task_id":task_id,"percent":10,"message":"收到"}),
+        )?;
+        // 保持连接直到客户端超时，模拟「任务仍在运行」。
+        thread::sleep(Duration::from_millis(1500));
+        Ok(())
+    })?;
+
+    let (mut io, _stdout, stderr) = cli_io("从标准输入来的指令\n第二行");
+    let code = run_with(
+        &with_endpoint(&["steer", "task-9", "--timeout", "1"], &daemon.endpoint),
+        &mut io,
+    );
+    let request = daemon.request()?;
+    daemon.join();
+    assert_eq!(code, EXIT_OK, "stderr：{}", stderr.text());
+    assert_eq!(request["text"], "从标准输入来的指令\n第二行");
+    Ok(())
+}
+
+#[test]
+fn steer_timeout_is_a_success_with_running_hint() -> Result<(), Box<dyn std::error::Error>> {
+    // daemon 收到请求后保持连接、只在超时之后才关闭。
+    let daemon = FakeDaemon::start(|_stream, _request| {
+        thread::sleep(Duration::from_millis(1500));
+        Ok(())
+    })?;
+
+    let (mut io, stdout, stderr) = cli_io("");
+    let code = run_with(
+        &with_endpoint(
+            &["steer", "task-3", "继续", "--timeout", "1"],
+            &daemon.endpoint,
+        ),
+        &mut io,
+    );
+    daemon.join();
+    assert_eq!(code, EXIT_OK, "steer 送达即成功，stderr：{}", stderr.text());
+    let output = stdout.text();
+    assert!(output.contains("仍在运行"), "{output}");
+    assert!(output.contains("[已送达]"), "{output}");
+    Ok(())
+}
+
+#[test]
+fn steer_json_emits_progress_then_terminal_event() -> Result<(), Box<dyn std::error::Error>> {
+    let daemon = FakeDaemon::start(|stream, request| {
+        let task_id = task_id_of(request)?;
+        send_frame(
+            stream,
+            json!({"type":"progress","task_id":task_id,"percent":30,"message":"分析"}),
+        )?;
+        send_frame(
+            stream,
+            json!({"type":"failed","task_id":task_id,"error":"工作区未授权"}),
+        )
+    })?;
+
+    let (mut io, stdout, _stderr) = cli_io("");
+    let code = run_with(
+        &with_endpoint(&["steer", "task-1", "再试一次", "--json"], &daemon.endpoint),
+        &mut io,
+    );
+    daemon.join();
+    assert_eq!(code, EXIT_FAILURE, "任务失败应退出 1");
+    let events: Vec<Value> = stdout
+        .text()
+        .lines()
+        .map(serde_json::from_str::<Value>)
+        .collect::<Result<_, _>>()?;
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert_eq!(events[0]["event"], "progress");
+    assert_eq!(events[0]["percent"], 30);
+    assert_eq!(events[1]["event"], "failed");
+    assert_eq!(events[1]["error"], "工作区未授权");
+    Ok(())
+}
+
+#[test]
+fn steer_json_without_terminal_frame_emits_accepted() -> Result<(), Box<dyn std::error::Error>> {
+    let daemon = FakeDaemon::start(|stream, request| {
+        let task_id = task_id_of(request)?;
+        send_frame(
+            stream,
+            json!({"type":"progress","task_id":task_id,"percent":20,"message":"继续跑"}),
+        )?;
+        thread::sleep(Duration::from_millis(1500));
+        Ok(())
+    })?;
+
+    let (mut io, stdout, _stderr) = cli_io("");
+    let code = run_with(
+        &with_endpoint(
+            &["steer", "task-1", "继续", "--json", "--timeout", "1"],
+            &daemon.endpoint,
+        ),
+        &mut io,
+    );
+    daemon.join();
+    assert_eq!(code, EXIT_OK);
+    let events: Vec<Value> = stdout
+        .text()
+        .lines()
+        .map(serde_json::from_str::<Value>)
+        .collect::<Result<_, _>>()?;
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert_eq!(events[0]["event"], "progress");
+    assert_eq!(events[1]["event"], "steer_accepted");
+    assert_eq!(events[1]["task_id"], "task-1");
+    assert!(events[1]["waited_seconds"].as_f64().is_some());
+    Ok(())
+}
+
+#[test]
+fn steer_rejects_blank_text_with_usage_exit() -> Result<(), Box<dyn std::error::Error>> {
+    let (mut io, _stdout, stderr) = cli_io("   ");
+    let code = run_with(&args(&["steer", "task-1"]), &mut io);
+    assert_eq!(code, EXIT_USAGE);
+    let message = stderr.text();
+    assert!(message.contains("steer 指令不能为空"), "{message}");
+    Ok(())
+}

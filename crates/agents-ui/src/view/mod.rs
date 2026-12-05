@@ -42,12 +42,18 @@ use crate::setting::{SettingKind, SettingSpec, SettingsDraft};
 use crate::text::truncate_bytes;
 use crate::update::ViewUpdate;
 
+mod automations;
 mod board;
+mod browser;
 mod center;
 mod conversation;
+mod delegations;
 mod modals;
 mod node;
+mod office;
+mod repo_page;
 mod right;
+mod scaffold;
 mod settings_page;
 mod sidebar;
 mod terminal;
@@ -67,6 +73,125 @@ const MAX_MESSAGES: usize = 2000;
 /// 站内通知的保留条数（避免通知区无限长）。
 const MAX_NOTICES: usize = 6;
 
+/// 单条消息正文的保留上限（防一条长消息把整树顶到 1 MiB）。
+const MESSAGE_CONTENT_LIMIT: usize = 12 * 1024;
+
+/// 单条消息思考过程的保留上限。
+const MESSAGE_THINKING_LIMIT: usize = 6 * 1024;
+
+/// 工具卡摘要的字符上限。
+const TOOL_SUMMARY_CHARS: usize = 200;
+
+/// 浏览器审计日志最多展示多少条。
+const MAX_BROWSER_AUDIT_ROWS: usize = 50;
+
+/// 仓库连接卡的数量上限（表单/卡片都在同一页里）。
+const MAX_REPO_CONNECTIONS: usize = 24;
+
+/// 委托卡片数量上限。
+const MAX_DELEGATIONS: usize = 40;
+
+/// 自动化行数量上限。
+const MAX_AUTOMATION_ROWS: usize = 48;
+
+/// 表格类预览的列 / 行上限（宿主 `Table` 的硬限制）。
+const MAX_TABLE_COLUMNS: usize = 12;
+const MAX_TABLE_ROWS: usize = 200;
+
+/// 自动化编辑模态的草稿（`id == None` 表示新建）。
+#[derive(Debug, Default)]
+struct AutomationDraft {
+    open: bool,
+    id: Option<String>,
+    name: String,
+    cron: String,
+    prompt: String,
+    workspace_id: String,
+    enabled: bool,
+}
+
+/// 仓库连接表单的草稿。
+#[derive(Debug)]
+struct RepoForm {
+    provider: String,
+    base_url: String,
+    owner: String,
+    repo: String,
+    token_env: String,
+    test_first: bool,
+}
+
+impl Default for RepoForm {
+    fn default() -> Self {
+        let (base_url, token_env) = repo_provider_defaults(DEFAULT_REPO_PROVIDER);
+        Self {
+            provider: DEFAULT_REPO_PROVIDER.to_string(),
+            base_url: base_url.to_string(),
+            owner: String::new(),
+            repo: String::new(),
+            token_env: token_env.to_string(),
+            test_first: true,
+        }
+    }
+}
+
+/// 仓库连接默认服务商。
+const DEFAULT_REPO_PROVIDER: &str = "github";
+
+/// 服务商对应的默认服务地址与令牌环境变量名。
+///
+/// 只填「地址 + 变量名」，令牌本身永远不进 UI —— 状态机里存密钥等于让密钥跟着
+/// 序列化后的整树到处走。
+fn repo_provider_defaults(provider: &str) -> (&'static str, &'static str) {
+    match provider {
+        "gitlab" => ("https://gitlab.com", "GITLAB_TOKEN"),
+        "gitea" => ("https://gitea.com", "GITEA_TOKEN"),
+        "forgejo" => ("https://codeberg.org", "FORGEJO_TOKEN"),
+        _ => ("https://github.com", "GITHUB_TOKEN"),
+    }
+}
+
+/// 一次仓库连接测试的本地结果（`id` 为空表示「刚提交、还没回执」）。
+#[derive(Debug, Clone, Default)]
+struct RepoTestResult {
+    id: String,
+    ok: bool,
+    message: String,
+}
+
+/// 委托模态的草稿。
+#[derive(Debug, Default)]
+struct DelegationDraft {
+    open: bool,
+    agent: String,
+    workspace_id: String,
+    prompt: String,
+}
+
+/// 项目脚手架模态的草稿。
+#[derive(Debug, Default)]
+struct ScaffoldDraft {
+    open: bool,
+    template: String,
+    name: String,
+    parent_dir: String,
+    register_workspace: bool,
+}
+
+/// 导入历史模态的草稿（空串表示「全部 Agent」）。
+#[derive(Debug, Default)]
+struct ImportDraft {
+    open: bool,
+    agent: String,
+}
+
+/// 待确认的浏览器操作。
+#[derive(Debug, Clone, Default)]
+struct BrowserConfirmation {
+    action_id: String,
+    description: String,
+}
+
 /// 底部终端默认占比。
 const DEFAULT_BOTTOM_RATIO: f32 = 0.28;
 /// 右抽屉默认占比（第一侧占比，即中间区占 72%）。
@@ -80,7 +205,7 @@ const MARKDOWN_PROP_LIMIT: usize = 48 * 1024;
 /// 差异进 `Widget.props` 时的字节预算（需求规定 60 KiB 截断）。
 const DIFF_PROP_LIMIT: usize = 60 * 1024;
 
-/// 中间区的五个标签页。
+/// 中间区的十个标签页。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CenterTab {
     Conversation,
@@ -88,15 +213,25 @@ enum CenterTab {
     Diff,
     Board,
     Tokens,
+    Automations,
+    Repo,
+    Office,
+    Browser,
+    Delegations,
 }
 
 impl CenterTab {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 10] = [
         Self::Conversation,
         Self::Code,
         Self::Diff,
         Self::Board,
         Self::Tokens,
+        Self::Automations,
+        Self::Repo,
+        Self::Office,
+        Self::Browser,
+        Self::Delegations,
     ];
 
     fn id(self) -> &'static str {
@@ -106,6 +241,11 @@ impl CenterTab {
             Self::Diff => "center-tab-diff",
             Self::Board => "center-tab-board",
             Self::Tokens => "center-tab-tokens",
+            Self::Automations => "center-tab-automations",
+            Self::Repo => "center-tab-repo",
+            Self::Office => "center-tab-office",
+            Self::Browser => "center-tab-browser",
+            Self::Delegations => "center-tab-delegations",
         }
     }
 
@@ -116,6 +256,11 @@ impl CenterTab {
             Self::Diff => "差异",
             Self::Board => "看板",
             Self::Tokens => "统计",
+            Self::Automations => "自动化",
+            Self::Repo => "仓库",
+            Self::Office => "预览",
+            Self::Browser => "浏览器",
+            Self::Delegations => "委托",
         }
     }
 
@@ -449,6 +594,30 @@ pub struct AgentsView {
     sync_config: String,
     sync_configs: Vec<ViewSelectOption>,
 
+    // —— 自动化 / 仓库 / 预览 / 浏览器 / 委托 ——
+    automation_modal: AutomationDraft,
+    repo_connections: Vec<RepoConnectionVm>,
+    repo_form: RepoForm,
+    repo_test: Option<RepoTestResult>,
+    office: Option<office::OfficePreviewState>,
+    office_path: String,
+    browser_available: bool,
+    browser_tabs: Vec<BrowserTabVm>,
+    browser_cua: bool,
+    browser_audit: Vec<BrowserAuditVm>,
+    browser_note: String,
+    browser_url: String,
+    browser_confirm: Option<BrowserConfirmation>,
+    delegations: Vec<DelegationVm>,
+    delegation_modal: DelegationDraft,
+    delegation_steer: BTreeMap<String, String>,
+    scaffold: ScaffoldDraft,
+    import: ImportDraft,
+
+    // —— 消息分页 ——
+    messages_has_more: BTreeMap<String, bool>,
+    messages_page: BTreeMap<String, u32>,
+
     // —— 通知与模态 ——
     notices: Vec<NoticeVm>,
     last_error: Option<String>,
@@ -553,6 +722,27 @@ impl AgentsView {
             local_server: false,
             sync_config: DEFAULT_SYNC_CONFIG.to_string(),
             sync_configs: default_sync_configs(),
+
+            automation_modal: AutomationDraft::default(),
+            repo_connections: Vec::new(),
+            repo_form: RepoForm::default(),
+            repo_test: None,
+            office: None,
+            office_path: String::new(),
+            browser_available: false,
+            browser_tabs: Vec::new(),
+            browser_cua: false,
+            browser_audit: Vec::new(),
+            browser_note: String::new(),
+            browser_url: String::new(),
+            browser_confirm: None,
+            delegations: Vec::new(),
+            delegation_modal: DelegationDraft::default(),
+            delegation_steer: BTreeMap::new(),
+            scaffold: ScaffoldDraft::default(),
+            import: ImportDraft::default(),
+            messages_has_more: BTreeMap::new(),
+            messages_page: BTreeMap::new(),
 
             notices: Vec::new(),
             last_error: None,
@@ -717,6 +907,22 @@ impl AgentsView {
                         spec.badge = streaming;
                     }
                 }
+                if section == CenterTab::Delegations {
+                    let running = self
+                        .delegations
+                        .iter()
+                        .filter(|delegation| delegation.status.trim() == "running")
+                        .count();
+                    if running > 0 {
+                        spec.badge = Some(format!("{running}"));
+                    }
+                }
+                if section == CenterTab::Browser
+                    && self.browser_available
+                    && !self.browser_tabs.is_empty()
+                {
+                    spec.badge = Some(self.browser_tabs.len().to_string());
+                }
                 spec
             })
             .collect()
@@ -729,6 +935,11 @@ impl AgentsView {
             CenterTab::Diff => self.build_diff_pane("center"),
             CenterTab::Board => self.build_board(),
             CenterTab::Tokens => self.build_tokens(),
+            CenterTab::Automations => self.build_automations_page(),
+            CenterTab::Repo => self.build_repo_page(),
+            CenterTab::Office => self.build_office_page(),
+            CenterTab::Browser => self.build_browser_page(),
+            CenterTab::Delegations => self.build_delegations_page(),
         }
     }
 
@@ -1140,6 +1351,182 @@ impl AgentsView {
             CENTER_COMMIT_OPEN | RIGHT_COMMIT_OPEN => {
                 self.commit.open = true;
             }
+            OFFICE_PREVIEW => {
+                let path = self.office_path.trim().to_string();
+                if !path.is_empty() {
+                    effects.push(Effect::PreviewOffice { path });
+                }
+            }
+            SIDEBAR_NEW_PROJECT => {
+                self.scaffold = ScaffoldDraft {
+                    open: true,
+                    template: scaffold::scaffold_template_options()
+                        .first()
+                        .map(|option| option.value.clone())
+                        .unwrap_or_default(),
+                    name: String::new(),
+                    parent_dir: String::new(),
+                    register_workspace: true,
+                };
+            }
+            SIDEBAR_IMPORT_HISTORY => {
+                self.import = ImportDraft {
+                    open: true,
+                    agent: scaffold::IMPORT_ALL_AGENTS.to_owned(),
+                };
+            }
+            SCAFFOLD_CONFIRM => {
+                let template = self.scaffold.template.clone();
+                let name = self.scaffold.name.trim().to_string();
+                let parent_dir = self.scaffold.parent_dir.trim().to_string();
+                let register_workspace = self.scaffold.register_workspace;
+                let valid_template = scaffold::scaffold_template_options()
+                    .iter()
+                    .any(|option| option.value == template);
+                if valid_template && !name.is_empty() && !parent_dir.is_empty() {
+                    effects.push(Effect::ScaffoldProject {
+                        template,
+                        name,
+                        parent_dir,
+                        register_workspace,
+                    });
+                    self.scaffold = ScaffoldDraft::default();
+                }
+            }
+            SCAFFOLD_CANCEL => self.scaffold = ScaffoldDraft::default(),
+            HISTORY_CONFIRM => {
+                let agent = self.import.agent.clone();
+                let agent_id = if agent == scaffold::IMPORT_ALL_AGENTS {
+                    None
+                } else {
+                    Some(agent)
+                };
+                effects.push(Effect::ImportHistory { agent_id });
+                self.import = ImportDraft::default();
+            }
+            HISTORY_CANCEL => self.import = ImportDraft::default(),
+            AUTOMATIONS_NEW => {
+                self.automation_modal = AutomationDraft {
+                    open: true,
+                    id: None,
+                    name: String::new(),
+                    cron: String::new(),
+                    prompt: String::new(),
+                    workspace_id: self.default_workspace_id(),
+                    enabled: true,
+                };
+            }
+            AUTOMATIONS_CONFIRM => {
+                let name = self.automation_modal.name.trim().to_string();
+                let cron_expr = self.automation_modal.cron.trim().to_string();
+                let workspace_ok = self
+                    .workspaces
+                    .iter()
+                    .any(|workspace| workspace.id == self.automation_modal.workspace_id);
+                if !name.is_empty() && !cron_expr.is_empty() && workspace_ok {
+                    let prompt = self.automation_modal.prompt.clone();
+                    match self.automation_modal.id.clone() {
+                        Some(id) => effects.push(Effect::AutomationUpdate {
+                            id,
+                            name,
+                            cron_expr,
+                            prompt,
+                            enabled: self.automation_modal.enabled,
+                        }),
+                        None => effects.push(Effect::AutomationCreate {
+                            workspace_id: self.automation_modal.workspace_id.clone(),
+                            name,
+                            cron_expr,
+                            prompt,
+                        }),
+                    }
+                    self.automation_modal = AutomationDraft::default();
+                }
+            }
+            AUTOMATIONS_CANCEL => self.automation_modal = AutomationDraft::default(),
+            REPO_CONNECT_SUBMIT => {
+                let form = &self.repo_form;
+                let ready = !form.base_url.trim().is_empty()
+                    && !form.owner.trim().is_empty()
+                    && !form.repo.trim().is_empty()
+                    && !form.token_env.trim().is_empty();
+                if ready {
+                    effects.push(Effect::RepoConnectionCreate {
+                        provider: form.provider.clone(),
+                        base_url: form.base_url.trim().to_string(),
+                        owner: form.owner.trim().to_string(),
+                        repo: form.repo.trim().to_string(),
+                        token_env: form.token_env.trim().to_string(),
+                    });
+                }
+            }
+            BROWSER_REFRESH | BROWSER_REDETECT => effects.push(Effect::BrowserRefresh),
+            BROWSER_OPEN => {
+                let url = self.browser_url.trim().to_string();
+                if !url.is_empty() {
+                    if self.browser_cua {
+                        // Computer Use 开着时每一步都要人确认：先弹确认，批准后
+                        // 由 daemon 执行；`action_id` 里带上目标地址，状态机不存密码
+                        // 也不存浏览器句柄。
+                        self.browser_confirm = Some(BrowserConfirmation {
+                            action_id: format!(
+                                "browser-open-url:{}",
+                                crate::text::truncate_chars(&url, 160)
+                            ),
+                            description: format!("在可调试浏览器里打开 {url}"),
+                        });
+                    } else {
+                        effects.push(Effect::BrowserOpenUrl { url });
+                    }
+                }
+            }
+            BROWSER_CONFIRM_APPROVE | BROWSER_CONFIRM_REJECT => {
+                if let Some(confirm) = self.browser_confirm.take() {
+                    effects.push(Effect::BrowserConfirmAction {
+                        action_id: confirm.action_id,
+                        approve: id == BROWSER_CONFIRM_APPROVE,
+                    });
+                }
+            }
+            DELEGATIONS_NEW => {
+                self.delegation_modal = DelegationDraft {
+                    open: true,
+                    agent: self
+                        .agents
+                        .first()
+                        .map(|option| option.value.clone())
+                        .unwrap_or_default(),
+                    workspace_id: self.default_workspace_id(),
+                    prompt: String::new(),
+                };
+            }
+            DELEGATION_CONFIRM => {
+                let prompt = self.delegation_modal.prompt.trim().to_string();
+                let agent_ok = self
+                    .agents
+                    .iter()
+                    .any(|option| option.value == self.delegation_modal.agent);
+                let workspace_ok = self
+                    .workspaces
+                    .iter()
+                    .any(|workspace| workspace.id == self.delegation_modal.workspace_id);
+                if !prompt.is_empty() && agent_ok && workspace_ok {
+                    effects.push(Effect::DelegateTask {
+                        prompt,
+                        agent_id: self.delegation_modal.agent.clone(),
+                        workspace_id: self.delegation_modal.workspace_id.clone(),
+                    });
+                    self.delegation_modal = DelegationDraft::default();
+                }
+            }
+            DELEGATION_MODAL_CANCEL => self.delegation_modal = DelegationDraft::default(),
+            CONV_LOAD_EARLIER => {
+                if let Some(session_id) = self.active_session.clone() {
+                    if self.active_session_has_more() {
+                        effects.push(Effect::LoadEarlierMessages { session_id });
+                    }
+                }
+            }
             _ => self.on_prefixed_button(id, effects),
         }
     }
@@ -1241,6 +1628,82 @@ impl AgentsView {
                     id: server.id.clone(),
                 });
             }
+            return;
+        }
+        if let Some(rest) = id.strip_prefix(AUTOMATIONS_RUN_PREFIX) {
+            if let Some(automation) = self.automations.get(parse_index(rest)) {
+                effects.push(Effect::AutomationRunNow {
+                    id: automation.id.clone(),
+                });
+            }
+            return;
+        }
+        if let Some(rest) = id.strip_prefix(AUTOMATIONS_EDIT_PREFIX) {
+            let index = parse_index(rest);
+            if let Some(automation) = self.automations.get(index) {
+                // `AutomationVm` 只有名称 / Cron / 启用 / 上次状态，没有提示词与
+                // 工作区；编辑时先把能填的填上，提示词留空表示「不改」。
+                self.automation_modal = AutomationDraft {
+                    open: true,
+                    id: Some(automation.id.clone()),
+                    name: automation.name.clone(),
+                    cron: automation.cron.clone(),
+                    prompt: String::new(),
+                    workspace_id: self.default_workspace_id(),
+                    enabled: automation.enabled,
+                };
+            }
+            return;
+        }
+        if let Some(rest) = id.strip_prefix(AUTOMATIONS_DELETE_PREFIX) {
+            if let Some(automation) = self.automations.get(parse_index(rest)) {
+                effects.push(Effect::AutomationDelete {
+                    id: automation.id.clone(),
+                });
+            }
+            return;
+        }
+        if let Some(rest) = id.strip_prefix(REPO_TEST_PREFIX) {
+            if let Some(connection) = self.repo_connections.get(parse_index(rest)) {
+                effects.push(Effect::RepoConnectionTest {
+                    id: connection.id.clone(),
+                });
+            }
+            return;
+        }
+        if let Some(rest) = id.strip_prefix(REPO_DELETE_PREFIX) {
+            if let Some(connection) = self.repo_connections.get(parse_index(rest)) {
+                effects.push(Effect::RepoConnectionDelete {
+                    id: connection.id.clone(),
+                });
+            }
+            return;
+        }
+        // 先匹配「发送引导」（它比输入框前缀更长），否则 `steer-send-0` 会被
+        // 当成 `steer-` 的后续段落，解析失败后静默丢掉。
+        if let Some(rest) = id.strip_prefix(DELEGATION_STEER_SEND_PREFIX) {
+            let index = parse_index(rest);
+            if let Some(delegation) = self.delegations.get(index) {
+                let text = self
+                    .delegation_steer
+                    .get(&delegation.task_id)
+                    .map(|text| text.trim().to_string())
+                    .unwrap_or_default();
+                if !text.is_empty() {
+                    effects.push(Effect::SteerDelegation {
+                        task_id: delegation.task_id.clone(),
+                        text,
+                    });
+                }
+            }
+            return;
+        }
+        if let Some(rest) = id.strip_prefix(DELEGATION_CANCEL_PREFIX) {
+            if let Some(delegation) = self.delegations.get(parse_index(rest)) {
+                effects.push(Effect::CancelDelegation {
+                    task_id: delegation.task_id.clone(),
+                });
+            }
         }
     }
 
@@ -1302,7 +1765,28 @@ impl AgentsView {
             ISSUE_TITLE => self.issue.title = value,
             RIGHT_FILE_FILTER => self.file_filter = value,
             COMPOSER => self.composer.draft = value,
+            AUTOMATIONS_NAME => self.automation_modal.name = value,
+            AUTOMATIONS_CRON => self.automation_modal.cron = value,
+            OFFICE_PATH => self.office_path = value,
+            BROWSER_URL => self.browser_url = value,
+            REPO_CONNECT_BASE_URL => self.repo_form.base_url = value,
+            REPO_CONNECT_OWNER => self.repo_form.owner = value,
+            REPO_CONNECT_REPO => self.repo_form.repo = value,
+            REPO_CONNECT_TOKEN_ENV => self.repo_form.token_env = value,
+            SCAFFOLD_NAME => self.scaffold.name = value,
+            SCAFFOLD_PARENT => self.scaffold.parent_dir = value,
             _ => {
+                if let Some(rest) = id.strip_prefix(DELEGATION_STEER_PREFIX) {
+                    let index = parse_index(rest);
+                    if let Some(task_id) = self
+                        .delegations
+                        .get(index)
+                        .map(|delegation| delegation.task_id.clone())
+                    {
+                        self.delegation_steer.insert(task_id, value);
+                    }
+                    return;
+                }
                 if let Some(key) = self.setting_key_for(id) {
                     self.set_draft_text(&key, value);
                 }
@@ -1316,6 +1800,8 @@ impl AgentsView {
             BOARD_TODO_PROMPT => self.todo_prompt = value,
             MCP_SPEC => self.mcp_spec = value,
             ISSUE_BODY => self.issue.body = value,
+            AUTOMATIONS_PROMPT => self.automation_modal.prompt = value,
+            DELEGATION_PROMPT => self.delegation_modal.prompt = value,
             CENTER_FILE_EDITOR | RIGHT_FILE_EDITOR => {
                 if let Some(file) = self.open_file.as_mut() {
                     if !file.is_read_only() {
@@ -1333,6 +1819,19 @@ impl AgentsView {
             SYNC_LOCAL_SERVER => {
                 self.local_server = value;
                 effects.push(Effect::ToggleLocalServer { enabled: value });
+            }
+            AUTOMATIONS_ENABLED => {
+                // 创建态没有 enabled 字段可提交（见 automations.rs 的说明），
+                // 只有编辑态才接受这个开关的改动。
+                if self.automation_modal.id.is_some() {
+                    self.automation_modal.enabled = value;
+                }
+            }
+            REPO_CONNECT_TEST_FIRST => self.repo_form.test_first = value,
+            SCAFFOLD_REGISTER => self.scaffold.register_workspace = value,
+            BROWSER_CUA => {
+                self.browser_cua = value;
+                effects.push(Effect::BrowserToggleComputerUse { enabled: value });
             }
             _ => {
                 if let Some(key) = self.setting_key_for(id) {
@@ -1393,6 +1892,20 @@ impl AgentsView {
             REPO_ISSUE_SELECT => self.issue_select = value.parse::<u64>().ok(),
             REPO_PR_SELECT => self.pull_select = value.parse::<u64>().ok(),
             SYNC_CONFIG => self.sync_config = value.to_string(),
+            AUTOMATIONS_WORKSPACE => self.automation_modal.workspace_id = value.to_string(),
+            REPO_CONNECT_PROVIDER => {
+                self.repo_form.provider = value.to_string();
+                // 换服务商时把地址与令牌变量名换成该服务商的默认值：用户已经
+                // 手填过的值会被覆盖，但「GitHub 的地址配 GitLab 的变量名」这种
+                // 半改状态更容易出错，默认值至少是自洽的一组。
+                let (base_url, token_env) = repo_provider_defaults(value);
+                self.repo_form.base_url = base_url.to_string();
+                self.repo_form.token_env = token_env.to_string();
+            }
+            DELEGATION_AGENT => self.delegation_modal.agent = value.to_string(),
+            DELEGATION_WORKSPACE => self.delegation_modal.workspace_id = value.to_string(),
+            SCAFFOLD_TEMPLATE => self.scaffold.template = value.to_string(),
+            HISTORY_AGENT => self.import.agent = value.to_string(),
             _ => {
                 if let Some(key) = self.setting_key_for(id) {
                     self.set_draft_select(&key, value);
@@ -1481,8 +1994,35 @@ impl AgentsView {
                 self.settings_open = false;
                 effects.push(Effect::CloseSettings);
             }
+            MODAL_AUTOMATION => self.automation_modal = AutomationDraft::default(),
+            MODAL_DELEGATION => self.delegation_modal = DelegationDraft::default(),
+            MODAL_SCAFFOLD => self.scaffold = ScaffoldDraft::default(),
+            MODAL_IMPORT_HISTORY => self.import = ImportDraft::default(),
+            MODAL_BROWSER_CONFIRM => {
+                // Esc 等于「拒绝」：一次浏览器操作没有第三种结局，静默关掉会让
+                // daemon 一直等一个永远不来的回执。
+                if let Some(confirm) = self.browser_confirm.take() {
+                    effects.push(Effect::BrowserConfirmAction {
+                        action_id: confirm.action_id,
+                        approve: false,
+                    });
+                }
+            }
             _ => {}
         }
+    }
+
+    /// 默认工作区：当前选中的那一个，没有就取列表第一个。
+    fn default_workspace_id(&self) -> String {
+        self.active_workspace
+            .clone()
+            .filter(|id| self.workspaces.iter().any(|workspace| &workspace.id == id))
+            .or_else(|| {
+                self.workspaces
+                    .first()
+                    .map(|workspace| workspace.id.clone())
+            })
+            .unwrap_or_default()
     }
 
     fn on_split(&mut self, id: &str, ratio: f32) -> Option<Effect> {
@@ -1596,6 +2136,8 @@ impl AgentsView {
             ViewUpdate::SessionRemoved { id } => {
                 self.sessions.retain(|session| session.id != id);
                 self.messages.remove(&id);
+                self.messages_has_more.remove(&id);
+                self.messages_page.remove(&id);
                 self.busy.remove(&id);
                 self.register_sessions();
                 self.reconcile_session();
@@ -1605,6 +2147,23 @@ impl AgentsView {
                 session_id,
                 messages,
             } => {
+                // 全量替换意味着「从最早一条开始」，分页状态跟着归零。
+                self.messages_has_more.remove(&session_id);
+                self.messages_page.insert(session_id.clone(), 1);
+                self.set_messages(&session_id, messages);
+                if self.active_session.as_deref() == Some(session_id.as_str()) {
+                    self.messages_loading = false;
+                }
+                self.full_render_required.set(true);
+            }
+            ViewUpdate::MessagesPage {
+                session_id,
+                page,
+                messages,
+                has_more,
+            } => {
+                self.messages_page.insert(session_id.clone(), page);
+                self.messages_has_more.insert(session_id.clone(), has_more);
                 self.set_messages(&session_id, messages);
                 if self.active_session.as_deref() == Some(session_id.as_str()) {
                     self.messages_loading = false;
@@ -1933,6 +2492,139 @@ impl AgentsView {
             ViewUpdate::Automations { automations } => {
                 self.automations = automations;
                 self.replace_settings_body(&mut ops);
+                if self.was_rendered(AUTOMATIONS_BODY) {
+                    let body = self.build_automations_body();
+                    ops.push(ViewPatchOp::ReplaceNode {
+                        id: AUTOMATIONS_BODY.to_string(),
+                        node: body,
+                    });
+                }
+            }
+            ViewUpdate::HistoryImported {
+                sessions,
+                messages,
+                skipped,
+                message,
+            } => {
+                let summary = if message.trim().is_empty() {
+                    format!("导入 {sessions} 个会话、{messages} 条消息，跳过 {skipped} 条")
+                } else {
+                    message
+                };
+                self.notices.push(NoticeVm {
+                    level: NoticeLevel::Success,
+                    title: "历史导入完成".to_string(),
+                    body: summary,
+                });
+                self.trim_notices();
+                self.replace_notices(&mut ops);
+            }
+            ViewUpdate::ScaffoldFinished {
+                workspace_id,
+                path,
+                message,
+            } => {
+                let summary = if message.trim().is_empty() {
+                    format!("项目已生成：{path}")
+                } else {
+                    format!("{message}：{path}")
+                };
+                let body = if workspace_id.trim().is_empty() {
+                    summary
+                } else {
+                    format!("{summary}（工作区 {workspace_id}）")
+                };
+                self.notices.push(NoticeVm {
+                    level: NoticeLevel::Success,
+                    title: "项目已创建".to_string(),
+                    body,
+                });
+                self.trim_notices();
+                self.replace_notices(&mut ops);
+            }
+            ViewUpdate::OfficePreview {
+                path,
+                kind,
+                title,
+                markdown,
+                rows,
+                note,
+            } => {
+                self.office = Some(office::OfficePreviewState {
+                    path: path.clone(),
+                    kind,
+                    title,
+                    markdown,
+                    rows,
+                    note,
+                });
+                self.office_path = path;
+                if self.was_rendered(OFFICE_BODY) {
+                    let body = self.build_office_body();
+                    ops.push(ViewPatchOp::ReplaceNode {
+                        id: OFFICE_BODY.to_string(),
+                        node: body,
+                    });
+                }
+            }
+            ViewUpdate::BrowserState {
+                available,
+                tabs,
+                cua_enabled,
+                audit,
+                note,
+            } => {
+                self.browser_available = available;
+                self.browser_tabs = tabs;
+                self.browser_cua = cua_enabled;
+                self.browser_audit = audit;
+                self.browser_note = note;
+                if self.was_rendered(BROWSER_BODY) {
+                    let body = self.build_browser_body();
+                    ops.push(ViewPatchOp::ReplaceNode {
+                        id: BROWSER_BODY.to_string(),
+                        node: body,
+                    });
+                }
+            }
+            ViewUpdate::RepoConnections { items } => {
+                self.repo_connections = items;
+                if self.was_rendered(REPO_PAGE_BODY) {
+                    let body = self.build_repo_page_body();
+                    ops.push(ViewPatchOp::ReplaceNode {
+                        id: REPO_PAGE_BODY.to_string(),
+                        node: body,
+                    });
+                }
+            }
+            ViewUpdate::RepoConnectionTested { id, ok, message } => {
+                self.repo_test = Some(RepoTestResult { id, ok, message });
+                if self.was_rendered(REPO_PAGE_BODY) {
+                    let body = self.build_repo_page_body();
+                    ops.push(ViewPatchOp::ReplaceNode {
+                        id: REPO_PAGE_BODY.to_string(),
+                        node: body,
+                    });
+                }
+            }
+            ViewUpdate::Delegations { items } => {
+                self.delegations = items;
+                // 委托消失后它的引导草稿也不能留着，否则下一次同名任务会带着
+                // 上一次没发出去的文本出现。
+                let live: BTreeSet<String> = self
+                    .delegations
+                    .iter()
+                    .map(|delegation| delegation.task_id.clone())
+                    .collect();
+                self.delegation_steer
+                    .retain(|task_id, _| live.contains(task_id));
+                if self.was_rendered(DELEGATIONS_BODY) {
+                    let body = self.build_delegations_body();
+                    ops.push(ViewPatchOp::ReplaceNode {
+                        id: DELEGATIONS_BODY.to_string(),
+                        node: body,
+                    });
+                }
             }
             ViewUpdate::SyncConfigs { configs } => {
                 if !configs.is_empty() {
@@ -1955,10 +2647,7 @@ impl AgentsView {
                 for notice in notices {
                     self.notices.push(notice);
                 }
-                let excess = self.notices.len().saturating_sub(MAX_NOTICES);
-                if excess > 0 {
-                    self.notices.drain(0..excess);
-                }
+                self.trim_notices();
                 self.replace_notices(&mut ops);
             }
             ViewUpdate::Error { message } => {
@@ -1968,10 +2657,7 @@ impl AgentsView {
                     title: "操作失败".to_string(),
                     body: message,
                 });
-                let excess = self.notices.len().saturating_sub(MAX_NOTICES);
-                if excess > 0 {
-                    self.notices.drain(0..excess);
-                }
+                self.trim_notices();
                 self.replace_notices(&mut ops);
             }
             ViewUpdate::Agents { agents } => {
@@ -1983,6 +2669,17 @@ impl AgentsView {
                     reconcile_choice(&mut self.composer.agent, &self.agents);
                     reconcile_choice(&mut self.todo_agent, &self.agents);
                     reconcile_choice(&mut self.skill_agent, &self.agents);
+                    reconcile_choice(&mut self.delegation_modal.agent, &self.agents);
+                    // 导入历史的「来源 Agent」允许一个额外的「全部」哨兵值，
+                    // 不能直接用 reconcile_choice（它会把这个哨兵换成第一个 Agent）。
+                    if self.import.agent != scaffold::IMPORT_ALL_AGENTS
+                        && !self
+                            .agents
+                            .iter()
+                            .any(|option| option.value == self.import.agent)
+                    {
+                        self.import.agent = scaffold::IMPORT_ALL_AGENTS.to_owned();
+                    }
                 }
                 if self.was_rendered(COMPOSER_AGENT) {
                     let node = self.build_agent_select();
@@ -2062,6 +2759,16 @@ impl AgentsView {
                 .map(|workspace| workspace.id.clone());
             self.reconcile_session();
         }
+        // 模态里的工作区下拉同样是「选中值必须存在」：工作区被删掉之后还留着
+        // 旧 id，宿主会拒绝整棵树。
+        let fallback = self.default_workspace_id();
+        let known = |id: &str| self.workspaces.iter().any(|workspace| workspace.id == id);
+        if !known(&self.automation_modal.workspace_id) {
+            self.automation_modal.workspace_id = fallback.clone();
+        }
+        if !known(&self.delegation_modal.workspace_id) {
+            self.delegation_modal.workspace_id = fallback;
+        }
     }
 
     fn reconcile_session(&mut self) {
@@ -2110,9 +2817,20 @@ impl AgentsView {
 
     fn set_messages(&mut self, session_id: &str, messages: Vec<MessageVm>) {
         let mut messages = dedupe_messages(messages);
+        for message in &mut messages {
+            trim_message(message);
+        }
         trim_messages(&mut messages);
         self.messages.insert(session_id.to_string(), messages);
         self.register_messages(session_id);
+    }
+
+    /// 站内通知只留最近几条。
+    fn trim_notices(&mut self) {
+        let excess = self.notices.len().saturating_sub(MAX_NOTICES);
+        if excess > 0 {
+            self.notices.drain(0..excess);
+        }
     }
 
     fn register_messages(&mut self, session_id: &str) {
@@ -2142,6 +2860,8 @@ impl AgentsView {
     }
 
     fn append_message(&mut self, session_id: &str, message: MessageVm) -> Vec<ViewPatchOp> {
+        let mut message = message;
+        trim_message(&mut message);
         let is_active = self.active_session.as_deref() == Some(session_id);
         let before = self
             .messages
@@ -2495,6 +3215,28 @@ fn trim_messages(messages: &mut Vec<MessageVm>) {
     if messages.len() > MAX_MESSAGES {
         let excess = messages.len() - MAX_MESSAGES;
         messages.drain(0..excess);
+    }
+}
+
+/// 单条消息的展示上限：[`MESSAGE_CONTENT_LIMIT`] / [`MESSAGE_THINKING_LIMIT`] /
+/// [`TOOL_SUMMARY_CHARS`]。
+///
+/// `Messages` 与 `MessagesPage` 都走这里 —— 两条入口如果各写一份，翻页回来的
+/// 消息就会比首屏的长一倍。截断提示直接追加在文本末尾（和 Markdown Widget 的
+/// 处理一致），不额外占一个节点。
+fn trim_message(message: &mut MessageVm) {
+    message.content = truncate_bytes(
+        &message.content,
+        MESSAGE_CONTENT_LIMIT,
+        crate::text::TRUNCATION_NOTICE,
+    );
+    message.thinking = truncate_bytes(
+        &message.thinking,
+        MESSAGE_THINKING_LIMIT,
+        crate::text::TRUNCATION_NOTICE,
+    );
+    for call in &mut message.tool_calls {
+        call.summary = crate::text::truncate_chars(&call.summary, TOOL_SUMMARY_CHARS);
     }
 }
 

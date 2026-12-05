@@ -90,6 +90,17 @@ pub enum ProtocolError {
         field: &'static str,
     },
 
+    /// 字段超过字节上限。
+    #[error("字段 `{field}` 的 {size} 字节超过上限 {limit} 字节")]
+    FieldTooLong {
+        /// 字段名。
+        field: &'static str,
+        /// 实际字节数。
+        size: usize,
+        /// 上限字节数。
+        limit: usize,
+    },
+
     /// 数值越界。
     #[error("字段 `{field}` 的值 {value} 超出合法区间 {min}..={max}")]
     OutOfRange {

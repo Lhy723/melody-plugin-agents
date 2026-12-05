@@ -23,7 +23,13 @@ axum = { version = "0.8", features = ["ws"] }
 chacha20poly1305 = "0.10"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 cron = "0.12"
+# PDF 文本层提取：`lopdf` 自带 `Document::extract_text`，纯 Rust、无需外部命令。
+# 关掉默认的 rayon / chrono-clock：预览只需要按页取文本，不需要并行与时间戳。
+lopdf = { version = "0.48", default-features = false }
 portable-pty = "0.9"
+# OOXML（docx / xlsx / pptx）是 zip + XML：用流式 XML 读取器按事件取文本，
+# 不引入完整 DOM，避免大文档解析时再复制一份内存里的树。
+quick-xml = "0.42"
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "charset", "http2"] }
 serde = { workspace = true }

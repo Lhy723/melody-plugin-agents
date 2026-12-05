@@ -83,6 +83,44 @@ impl MessageRepo {
         })
     }
 
+    /// 批量插入消息（单事务；空切片返回 0）。
+    ///
+    /// 导入历史会话时一次写几百条消息：逐条 `insert` 会各自取一次连接锁并各开
+    /// 一个隐式事务，慢且可能留下「写了一半」的会话。这里整批在一个事务里，
+    /// 任意一条失败（外键、唯一约束、类型）都会整体回滚。
+    pub fn insert_many(&self, messages: &[Message]) -> DbResult<usize> {
+        if messages.is_empty() {
+            return Ok(0);
+        }
+        self.db.with_tx(|tx| {
+            for message in messages {
+                execute(
+                    tx,
+                    "INSERT INTO messages
+                         (id, session_id, role, content_md, thinking_md, tool_calls_json,
+                          inline_diffs_json, ui_render_json, input_tokens, output_tokens,
+                          cache_read_tokens, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                    params![
+                        message.id,
+                        message.session_id,
+                        message.role.as_str(),
+                        message.content_md,
+                        message.thinking_md,
+                        message.tool_calls_json,
+                        message.inline_diffs_json,
+                        message.ui_render_json,
+                        message.input_tokens,
+                        message.output_tokens,
+                        message.cache_read_tokens,
+                        message.created_at,
+                    ],
+                )?;
+            }
+            Ok(messages.len())
+        })
+    }
+
     /// 按 id 取消息。
     pub fn get(&self, id: &str) -> DbResult<Option<Message>> {
         self.db.with_conn(|conn| {

@@ -35,10 +35,26 @@ use crate::sink::Publisher;
 const DELTA_FLUSH_BYTES: usize = 16 * 1024;
 /// 流式增量的合批间隔。
 const DELTA_FLUSH_INTERVAL: Duration = Duration::from_millis(50);
-/// 单次加载的消息条数。
-pub const MESSAGE_PAGE: i64 = 200;
+/// 默认加载的消息条数（累积窗口的第一页）。
+///
+/// 从 200 降到 20 是 P0：30 条 50 KiB 的消息就足以让整树越过 1 MiB 单帧上限，
+/// 宿主会**静默丢帧** —— 对话页看起来「突然空白」。小窗口 + 显式「加载更早」
+/// 把每次发送的体积压在预算内。
+pub const MESSAGE_PAGE: i64 = 20;
+/// 累积窗口最多翻到第几页（20 / 40 / 60 条）。
+pub const MESSAGE_PAGE_LIMIT: u32 = 3;
 /// 启动时加载的会话条数上限。
 pub const SESSION_PAGE: i64 = 200;
+/// 一条消息正文的字节上限（与 UI 的裁剪保持一致）。
+pub const MESSAGE_CONTENT_LIMIT: usize = 12 * 1024;
+/// 一条消息思考过程的字节上限。
+pub const MESSAGE_THINKING_LIMIT: usize = 6 * 1024;
+/// 一条消息最多展示几张工具卡。
+pub const MESSAGE_TOOL_LIMIT: usize = 6;
+/// 整树编码后的软预算：超过就丢最旧的消息，而不是让宿主丢掉整帧。
+const VIEW_BUDGET_BYTES: usize = 900 * 1024;
+/// 增量补丁的软预算：超过就退回整树（整树仍会走预算裁剪）。
+const PATCH_BUDGET_BYTES: usize = 48 * 1024;
 /// Token 趋势的天数。
 const TOKEN_TREND_DAYS: i64 = 30;
 
@@ -115,6 +131,20 @@ pub struct EffectContext {
     pub active_session: Option<String>,
 }
 
+/// 某个会话最近一次发送的消息窗口。
+///
+/// 预算裁剪需要「从最旧一条开始丢」的能力，而 `AgentsView` 只接受整体替换，
+/// 因此在 daemon 侧保留一份窗口副本：丢一条 → 用剩下的重新 apply 一次。
+#[derive(Debug, Clone)]
+struct MessageSnapshot {
+    /// 当前的累积页码。
+    page: u32,
+    /// 窗口里的消息（旧 → 新）。
+    messages: Vec<agents_ui::MessageVm>,
+    /// 是否还有更早的消息。
+    has_more: bool,
+}
+
 /// 主循环状态。
 pub struct App {
     services: Services,
@@ -126,6 +156,8 @@ pub struct App {
     sessions: Vec<Session>,
     selected_workspace: Option<String>,
     turns: HashMap<String, TurnState>,
+    /// 会话 → 最近一次发送的消息窗口。
+    message_snapshots: HashMap<String, MessageSnapshot>,
     started: bool,
     /// 停机请求（主循环看到后走优雅停机）。
     pub exit_requested: bool,
@@ -146,6 +178,7 @@ impl App {
             sessions: Vec::new(),
             selected_workspace: None,
             turns: HashMap::new(),
+            message_snapshots: HashMap::new(),
             started: false,
             exit_requested: false,
         }
@@ -159,21 +192,89 @@ impl App {
         }
     }
 
-    /// 整树重发。
-    fn push_view(&self) {
-        let view = self.ui.render();
-        if self
-            .publisher
-            .publish(&PluginFrame::ViewReplaced { view })
-            .is_err()
-        {
-            // 超限的视图不能写半帧；记录错误并用一条日志帧告诉宿主。
-            eprintln!("melody.agents：整树视图超过单帧上限，已丢弃本次推送");
-            let _ = self.publisher.publish(&PluginFrame::Log {
-                level: LogLevel::Error,
-                message: "视图树超过 1 MiB 单帧上限，已跳过本次整树推送".to_string(),
+    /// 整树重发（带预算裁剪）。
+    ///
+    /// 超过 [`VIEW_BUDGET_BYTES`] 时从**当前会话最旧一条**开始丢消息，丢到装得下
+    /// 为止；确实丢过就顺手把「只显示了最近 N 条」告诉用户。绝不静默丢帧 ——
+    /// 宿主那边看到的就是一块空白，比一条明确的提示糟得多。
+    fn push_view(&mut self) {
+        let mut dropped: Option<(String, usize)> = None;
+        loop {
+            let view = self.ui.render();
+            let size = encoded_view_size(&view);
+            if size <= VIEW_BUDGET_BYTES {
+                if self
+                    .publisher
+                    .publish(&PluginFrame::ViewReplaced { view })
+                    .is_err()
+                {
+                    // 超限的视图不能写半帧；记录错误并用一条日志帧告诉宿主。
+                    eprintln!("melody.agents：整树视图超过单帧上限，已丢弃本次推送");
+                    let _ = self.publisher.publish(&PluginFrame::Log {
+                        level: LogLevel::Error,
+                        message: "视图树超过 1 MiB 单帧上限，已跳过本次整树推送".to_string(),
+                    });
+                }
+                break;
+            }
+            let Some(session_id) = self.trim_oldest_message() else {
+                // 没有可丢的消息：此时只能报错，不能再静默丢帧。
+                let message = format!(
+                    "视图树编码后仍有 {size} 字节，超过单帧预算（{} KiB）；\
+                     已跳过本次推送，请用搜索定位更早内容",
+                    VIEW_BUDGET_BYTES / 1024
+                );
+                eprintln!("melody.agents：{message}");
+                let _ = self.publisher.publish(&PluginFrame::Log {
+                    level: LogLevel::Error,
+                    message: message.clone(),
+                });
+                break;
+            };
+            dropped.get_or_insert((session_id, 0)).1 += 1;
+        }
+        if let Some((session_id, count)) = dropped {
+            let remaining = self
+                .message_snapshots
+                .get(&session_id)
+                .map(|snapshot| snapshot.messages.len())
+                .unwrap_or(0);
+            self.apply_update(ViewUpdate::Error {
+                message: format!(
+                    "会话过长，已只显示最近 {remaining} 条（为装进 1 MiB 单帧丢掉了 {count} 条），\
+                     请用搜索定位更早内容"
+                ),
             });
         }
+    }
+
+    /// 从当前会话的窗口里丢一条最旧的消息并重新应用；没有可丢的返回 `None`。
+    fn trim_oldest_message(&mut self) -> Option<String> {
+        let session_id = self
+            .ui
+            .active_session_id()
+            .map(str::to_string)
+            .or_else(|| {
+                self.message_snapshots
+                    .keys()
+                    .next()
+                    .map(|id| id.to_string())
+            })?;
+        let snapshot = self.message_snapshots.get_mut(&session_id)?;
+        if snapshot.messages.is_empty() {
+            return None;
+        }
+        snapshot.messages.remove(0);
+        snapshot.has_more = false;
+        let page = snapshot.page;
+        let messages = snapshot.messages.clone();
+        let _ = self.ui.apply(ViewUpdate::MessagesPage {
+            session_id: session_id.clone(),
+            page,
+            messages,
+            has_more: false,
+        });
+        Some(session_id)
     }
 
     /// 带视图的成功应答（超限时降级成 `ok:false`）。
@@ -197,15 +298,116 @@ impl App {
     }
 
     fn apply_update(&mut self, update: ViewUpdate) {
+        // 消息窗口的推送统一走预算裁剪（`MessagesPage` 是它唯一的入口）。
+        if let ViewUpdate::MessagesPage {
+            session_id,
+            page,
+            messages,
+            has_more,
+        } = &update
+        {
+            let session_id = session_id.clone();
+            let page = *page;
+            let has_more = *has_more;
+            let messages = messages.clone();
+            self.apply_messages_window(session_id, page, messages, has_more);
+            return;
+        }
+        // 追加消息也要进窗口副本，否则下一次预算裁剪会把它丢掉。
+        if let ViewUpdate::MessageAppended {
+            session_id,
+            message,
+        } = &update
+        {
+            if let Some(snapshot) = self.message_snapshots.get_mut(session_id) {
+                snapshot.messages.push(message.clone());
+            }
+        }
         let ops = self.ui.apply(update);
+        if self.ui.take_full_render() {
+            self.push_view();
+        } else {
+            self.publish_ops(ops);
+        }
+    }
+
+    /// 发一批增量补丁；过大（> 48 KiB）或发送失败时退回整树。
+    ///
+    /// 整树本身还会走 [`App::push_view`] 的预算裁剪，因此不会出现
+    /// 「补丁丢了、整树也超限、用户只看到空白」。
+    fn publish_ops(&mut self, ops: Vec<agents_protocol::ViewPatchOp>) {
+        if ops.is_empty() {
+            return;
+        }
+        let frame = PluginFrame::ViewPatched { ops };
+        if encoded_frame_size(&frame) > PATCH_BUDGET_BYTES
+            || self.publisher.publish(&frame).is_err()
+        {
+            self.push_view();
+        }
+    }
+
+    /// 应用一个消息窗口，并在发送前做字节预算。
+    ///
+    /// 1. 逐条裁剪（正文 12 KiB / 思考 6 KiB / 工具卡 6 张）；
+    /// 2. 渲染整树、编码，超过 [`VIEW_BUDGET_BYTES`] 就从最旧一条开始丢；
+    /// 3. 丢过消息则 `has_more=false`，并明确告诉用户「只显示了最近 N 条」。
+    fn apply_messages_window(
+        &mut self,
+        session_id: String,
+        page: u32,
+        mut messages: Vec<agents_ui::MessageVm>,
+        has_more: bool,
+    ) {
+        for message in &mut messages {
+            crate::convert::trim_message_vm(message);
+        }
+        let mut has_more = has_more;
+        let mut dropped = 0usize;
+        let ops = loop {
+            let ops = self.ui.apply(ViewUpdate::MessagesPage {
+                session_id: session_id.clone(),
+                page,
+                messages: messages.clone(),
+                has_more,
+            });
+            let size = encoded_view_size(&self.ui.render());
+            if size <= VIEW_BUDGET_BYTES {
+                break ops;
+            }
+            if messages.is_empty() {
+                break ops;
+            }
+            messages.remove(0);
+            dropped += 1;
+            has_more = false;
+        };
+        self.message_snapshots.insert(
+            session_id.clone(),
+            MessageSnapshot {
+                page,
+                messages: messages.clone(),
+                has_more,
+            },
+        );
+        self.services.set_message_page(&session_id, page);
         if self.ui.take_full_render() {
             self.push_view();
         } else if !ops.is_empty() {
             let frame = PluginFrame::ViewPatched { ops };
-            if self.publisher.publish(&frame).is_err() {
-                // 补丁超限或队列满：退回整树（整树也超限时 push_view 自己会记日志）。
+            if encoded_frame_size(&frame) > PATCH_BUDGET_BYTES
+                || self.publisher.publish(&frame).is_err()
+            {
                 self.push_view();
             }
+        }
+        if dropped > 0 {
+            self.apply_update(ViewUpdate::Error {
+                message: format!(
+                    "会话过长，已只显示最近 {} 条，请用搜索定位更早内容",
+                    messages.len()
+                ),
+            });
         }
     }
 
@@ -286,6 +488,37 @@ impl App {
             ReloadWhat::FileTree => self.reload_file_tree().await,
             ReloadWhat::UsageToday => self.reload_usage_today().await,
             ReloadWhat::Board => self.reload_board().await,
+            ReloadWhat::RepoConnections => self.reload_repo_connections().await,
+            ReloadWhat::Delegations => {
+                let items = self.services.delegations.snapshot();
+                self.apply_update(ViewUpdate::Delegations { items });
+            }
+        }
+    }
+
+    /// 仓库连接列表（仓库页的列表与「测试」按钮都吃这一份）。
+    pub async fn reload_repo_connections(&mut self) {
+        let repos = self.services.repos.clone();
+        let loaded =
+            crate::blocking(move || repos.repos.list(0, 200).map_err(|error| error.to_string()))
+                .await;
+        match loaded {
+            Ok(rows) => {
+                let items = rows
+                    .iter()
+                    .map(|row| agents_ui::RepoConnectionVm {
+                        id: row.id.clone(),
+                        provider: row.provider.clone(),
+                        base_url: row.base_url.clone(),
+                        owner: row.owner.clone(),
+                        repo: row.repo.clone(),
+                        // 状态只有「测试过」才知道：未知不是失败，用 unknown。
+                        status: "unknown".to_string(),
+                    })
+                    .collect();
+                self.apply_update(ViewUpdate::RepoConnections { items });
+            }
+            Err(error) => self.apply_update(ViewUpdate::Error { message: error }),
         }
     }
 
@@ -408,6 +641,10 @@ impl App {
         self.reload_sync_configs().await;
         self.reload_file_tree().await;
         self.reload_usage_today().await;
+        // 仓库页与委托页的初始数据：不推的话两个页面永远是空态。
+        self.reload_repo_connections().await;
+        let items = self.services.delegations.snapshot();
+        self.apply_update(ViewUpdate::Delegations { items });
     }
 
     /// 把随包分发的 `skills/` 扫进数据库索引。
@@ -533,11 +770,16 @@ impl App {
         self.reload_messages(&session_id).await;
     }
 
-    /// 按会话加载消息（最近一页）。
+    /// 按会话加载消息（默认最近 [`MESSAGE_PAGE`] 条）。
+    ///
+    /// 打开会话一律回到第 1 页：分页是「累积窗口」，从一个更大的窗口往回退会
+    /// 让「加载更早」的按钮状态与真实窗口对不上。
     pub async fn reload_messages(&mut self, session_id: &str) {
         let repos = self.services.repos.clone();
         let registry = Arc::clone(&self.services.registry);
         let sid = session_id.to_string();
+        self.services.set_message_page(session_id, 1);
+        self.message_snapshots.remove(session_id);
         let agent_label = self
             .sessions
             .iter()
@@ -554,17 +796,23 @@ impl App {
                 .messages
                 .list_page(&sid, offset, MESSAGE_PAGE)
                 .map_err(|error| error.to_string())?;
-            Ok(rows
+            let messages: Vec<agents_ui::MessageVm> = rows
                 .iter()
                 .map(|row| convert::message_vm(row, &agent_label))
-                .collect::<Vec<_>>())
+                .collect();
+            Ok((count, messages))
         })
         .await;
         match loaded {
-            Ok(messages) => self.apply_update(ViewUpdate::Messages {
-                session_id: session_id.to_string(),
-                messages,
-            }),
+            Ok((total, messages)) => {
+                let sent = messages.len() as i64;
+                self.apply_update(ViewUpdate::MessagesPage {
+                    session_id: session_id.to_string(),
+                    page: 1,
+                    messages,
+                    has_more: total > sent,
+                });
+            }
             Err(error) => self.apply_update(ViewUpdate::Error { message: error }),
         }
     }
@@ -898,6 +1146,12 @@ impl App {
                 self.reload_board().await;
             }
             Msg::Notice { level, title, body } => self.notify(level, &title, body),
+            Msg::SelectWorkspace(id) => {
+                // 后台任务（脚手架）建好并注册了工作区，主循环负责切过去。
+                self.selected_workspace = Some(id);
+                self.message_snapshots.clear();
+                self.reload(ReloadWhat::WorkspaceSessions).await;
+            }
         }
     }
 
@@ -1444,6 +1698,18 @@ impl App {
     }
 }
 
+/// 视图树编码后的字节数（序列化失败按「超预算」处理）。
+fn encoded_view_size(view: &ViewNode) -> usize {
+    serde_json::to_vec(view)
+        .map(|bytes| bytes.len())
+        .unwrap_or(usize::MAX)
+}
+
+/// 协议帧编码后的字节数（编码失败按「超预算」处理）。
+fn encoded_frame_size(frame: &PluginFrame) -> usize {
+    frame.encode().map(|line| line.len()).unwrap_or(usize::MAX)
+}
+
 fn sync_label(config: &SyncConfig) -> String {
     if config.url.trim().is_empty() {
         config.provider.clone()
@@ -1487,5 +1753,221 @@ mod tests {
         turn.cache_read = 3;
         turn.cache_write = 4;
         assert_eq!(turn.billable_tokens(), 10);
+    }
+
+    /// 记录所有出站帧文本的写端（验证「补丁超限 → 退回整树」用）。
+    #[derive(Clone, Default)]
+    struct RecordingWriter(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl RecordingWriter {
+        fn text(&self) -> String {
+            self.0
+                .lock()
+                .map(|bytes| String::from_utf8_lossy(&bytes).to_string())
+                .unwrap_or_default()
+        }
+
+        /// 等到输出里出现某个片段（写线程是异步的）。
+        fn wait_for(&self, needle: &str) -> bool {
+            for _ in 0..100 {
+                if self.text().contains(needle) {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            false
+        }
+    }
+
+    impl std::io::Write for RecordingWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if let Ok(mut bytes) = self.0.lock() {
+                bytes.extend_from_slice(buf);
+            }
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// 造一个「有活动会话」的 App，让对话页真的参与渲染。
+    fn app_with_active_session(
+    ) -> Result<(App, crate::test_support::TestRig, RecordingWriter), Box<dyn std::error::Error>>
+    {
+        let rig = crate::test_support::TestRig::new()?;
+        let recorder = RecordingWriter::default();
+        let (publisher, _writer) = crate::sink::spawn_writer_to(recorder.clone());
+        let mut app = App::new(rig.services.clone(), publisher);
+        app.apply_update(ViewUpdate::Workspaces {
+            workspaces: vec![agents_ui::WorkspaceVm {
+                id: "w1".to_string(),
+                name: "w".to_string(),
+                root_path: rig.authorized.path().to_string_lossy().to_string(),
+                default_agent: "claude-code".to_string(),
+            }],
+        });
+        app.apply_update(ViewUpdate::Sessions {
+            sessions: vec![agents_ui::SessionVm {
+                id: "s1".to_string(),
+                workspace_id: "w1".to_string(),
+                agent_id: "claude-code".to_string(),
+                agent_label: "Claude".to_string(),
+                title: "长会话".to_string(),
+                ..Default::default()
+            }],
+        });
+        Ok((app, rig, recorder))
+    }
+
+    #[test]
+    fn message_window_is_trimmed_to_the_view_budget() -> Result<(), Box<dyn std::error::Error>> {
+        let (mut app, _rig, _recorder) = app_with_active_session()?;
+        assert_eq!(
+            app.ui.active_session_id().map(str::to_string),
+            Some("s1".to_string()),
+            "UI 应当自动选中第一个会话"
+        );
+        // 30 条 × 50 KiB = 1.5 MiB 原始体积：不裁剪必然超过 1 MiB 单帧上限。
+        let messages: Vec<agents_ui::MessageVm> = (0..30)
+            .map(|index| agents_ui::MessageVm {
+                id: format!("m{index}"),
+                role: agents_ui::MessageRole::User,
+                author: "我".to_string(),
+                content: "x".repeat(50 * 1024),
+                ..Default::default()
+            })
+            .collect();
+        app.apply_update(ViewUpdate::MessagesPage {
+            session_id: "s1".to_string(),
+            page: 1,
+            messages,
+            has_more: true,
+        });
+        let size = serde_json::to_vec(&app.render())?.len();
+        assert!(
+            size <= VIEW_BUDGET_BYTES,
+            "整树编码 {size} 字节，超过预算 {VIEW_BUDGET_BYTES}"
+        );
+        let snapshot = match app.message_snapshots.get("s1") {
+            Some(snapshot) => snapshot,
+            None => return Err("没有留下消息窗口快照".into()),
+        };
+        // 每条被裁到 12 KiB 后 30 条仍在预算内：不丢消息，但正文必须被截断。
+        assert_eq!(snapshot.messages.len(), 30, "预算内不应丢消息");
+        assert!(snapshot.has_more, "has_more 应当保留");
+        for message in &snapshot.messages {
+            assert!(
+                message.content.len() <= MESSAGE_CONTENT_LIMIT + 64,
+                "正文没有裁到上限：{}",
+                message.content.len()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_window_drops_the_oldest_messages() -> Result<(), Box<dyn std::error::Error>> {
+        let (mut app, _rig, _recorder) = app_with_active_session()?;
+        // 每条都接近上限（正文 12 KiB + 思考 6 KiB + 差异 6 KiB ≈ 24 KiB），
+        // 60 条 ≈ 1.4 MiB：裁剪单条不够，必须从最旧一条开始丢。
+        let messages: Vec<agents_ui::MessageVm> = (0..60)
+            .map(|index| agents_ui::MessageVm {
+                id: format!("m{index}"),
+                role: agents_ui::MessageRole::User,
+                author: "我".to_string(),
+                content: "x".repeat(50 * 1024),
+                thinking: "y".repeat(20 * 1024),
+                inline_diff: Some(format!("+{index}")),
+                ..Default::default()
+            })
+            .collect();
+        app.apply_update(ViewUpdate::MessagesPage {
+            session_id: "s1".to_string(),
+            page: 3,
+            messages,
+            has_more: true,
+        });
+        let size = serde_json::to_vec(&app.render())?.len();
+        assert!(size <= VIEW_BUDGET_BYTES, "整树 {size} 字节仍然超预算");
+        let snapshot = match app.message_snapshots.get("s1") {
+            Some(snapshot) => snapshot,
+            None => return Err("没有留下消息窗口快照".into()),
+        };
+        assert!(snapshot.messages.len() < 60, "应当丢掉最旧的消息");
+        assert!(!snapshot.has_more, "丢过消息就不能再声称还有更早的");
+        let rendered = serde_json::to_string(&app.render())?;
+        assert!(
+            rendered.contains("会话过长"),
+            "应当推一条中文提示，而不是静默丢帧"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn small_message_window_is_kept_whole() -> Result<(), Box<dyn std::error::Error>> {
+        let (mut app, _rig, _recorder) = app_with_active_session()?;
+        let messages: Vec<agents_ui::MessageVm> = (0..20)
+            .map(|index| agents_ui::MessageVm {
+                id: format!("m{index}"),
+                role: agents_ui::MessageRole::User,
+                content: format!("短消息 {index}"),
+                ..Default::default()
+            })
+            .collect();
+        app.apply_update(ViewUpdate::MessagesPage {
+            session_id: "s1".to_string(),
+            page: 1,
+            messages,
+            has_more: true,
+        });
+        let snapshot = match app.message_snapshots.get("s1") {
+            Some(snapshot) => snapshot,
+            None => return Err("没有留下消息窗口快照".into()),
+        };
+        assert_eq!(snapshot.messages.len(), 20, "预算内不应丢消息");
+        assert!(snapshot.has_more, "has_more 应当保留");
+        let rendered = serde_json::to_string(&app.render())?;
+        assert!(
+            rendered.contains("conv-load-earlier"),
+            "有更早消息时对话页应当出现「加载更早」"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_patch_falls_back_to_a_full_render() -> Result<(), Box<dyn std::error::Error>> {
+        let (mut app, _rig, recorder) = app_with_active_session()?;
+        // 一批 60 KiB 的补丁（UI 单条 markdown 会裁到 12 KiB，所以用多条 ops
+        // 拼出超过 48 KiB 的补丁帧）：必须退回整树，而不是静默丢弃。
+        let ops: Vec<agents_protocol::ViewPatchOp> = (0..6)
+            .map(|index| agents_protocol::ViewPatchOp::SetWidgetProps {
+                id: format!("node-{index}"),
+                props: serde_json::json!({ "markdown": "y".repeat(10 * 1024) }),
+            })
+            .collect();
+        app.publish_ops(ops);
+        assert!(
+            recorder.wait_for("view_replaced"),
+            "超 48 KiB 的补丁应当回退成整树重发（输出 {} 字节）",
+            recorder.text().len()
+        );
+        assert!(
+            encoded_view_size(&app.render()) <= VIEW_BUDGET_BYTES,
+            "整树本身必须落在预算内"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn small_patch_is_published_as_a_patch() -> Result<(), Box<dyn std::error::Error>> {
+        let (mut app, _rig, recorder) = app_with_active_session()?;
+        app.publish_ops(vec![agents_protocol::ViewPatchOp::SetWidgetProps {
+            id: "node-1".to_string(),
+            props: serde_json::json!({ "markdown": "短" }),
+        }]);
+        assert!(recorder.wait_for("view_patched"), "小补丁应当直接下发");
+        Ok(())
     }
 }

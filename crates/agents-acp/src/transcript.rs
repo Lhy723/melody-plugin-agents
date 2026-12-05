@@ -272,6 +272,15 @@ pub trait TranscriptParser: Send + Sync {
     /// 默认扫描根目录（按 `$HOME` / XDG 展开；不存在时返回空）。
     fn roots(&self) -> Vec<PathBuf>;
 
+    /// 未做「存在性过滤」的默认根目录。
+    ///
+    /// [`Self::roots`] 会把不存在的目录提前过滤掉（生产扫描少做无用的 `stat`），
+    /// 但「从另一个 `$HOME` 导入历史」需要原始根目录列表再整体换前缀 —— 过滤后的
+    /// 列表在目标目录不存在时会变成空集，没法重定位。默认实现退回 [`Self::roots`]。
+    fn raw_roots(&self) -> Vec<PathBuf> {
+        self.roots()
+    }
+
     /// 该 Agent 会话文件的扩展名（含点，小写）。
     fn extensions(&self) -> Vec<&'static str>;
 

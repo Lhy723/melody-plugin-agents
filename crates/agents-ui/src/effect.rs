@@ -330,6 +330,129 @@ pub enum Effect {
         /// id。
         id: String,
     },
+    /// 导入历史会话（`agent_id` 为 `None` 表示所有 Agent）。
+    ImportHistory {
+        /// 限定 Agent；`None` 表示全部。
+        agent_id: Option<String>,
+    },
+    /// 用模板脚手架一个新项目，并（可选）注册成工作区。
+    ScaffoldProject {
+        /// 模板标识（`rsc-cli` / `rust-lib` / `node-ts` / `python`）。
+        template: String,
+        /// 项目名。
+        name: String,
+        /// 父目录绝对路径。
+        parent_dir: String,
+        /// 完成后是否注册成工作区。
+        register_workspace: bool,
+    },
+    /// 预览一个 Office / PDF 文件（daemon 解析成 Markdown 或表格后回推）。
+    PreviewOffice {
+        /// 文件路径。
+        path: String,
+    },
+    /// 重新检测可调试浏览器并刷新标签页列表。
+    BrowserRefresh,
+    /// 在可调试浏览器里打开一个地址。
+    BrowserOpenUrl {
+        /// 完整 URL。
+        url: String,
+    },
+    /// 开关 Computer Use（允许插件代用户操作浏览器）。
+    BrowserToggleComputerUse {
+        /// 是否启用。
+        enabled: bool,
+    },
+    /// 批准或拒绝一条浏览器操作（`action_id` 由 UI 在发起前生成并在确认弹窗里展示）。
+    BrowserConfirmAction {
+        /// 操作 id。
+        action_id: String,
+        /// 是否批准。
+        approve: bool,
+    },
+    /// 新建一条自动化（Cron）。
+    AutomationCreate {
+        /// 所属工作区。
+        workspace_id: String,
+        /// 名称。
+        name: String,
+        /// Cron 表达式。
+        cron_expr: String,
+        /// 提示词。
+        prompt: String,
+    },
+    /// 更新一条自动化（名称 / 表达式 / 提示词 / 启用）。
+    AutomationUpdate {
+        /// 自动化 id。
+        id: String,
+        /// 名称。
+        name: String,
+        /// Cron 表达式。
+        cron_expr: String,
+        /// 提示词。
+        prompt: String,
+        /// 是否启用。
+        enabled: bool,
+    },
+    /// 删除一条自动化。
+    AutomationDelete {
+        /// 自动化 id。
+        id: String,
+    },
+    /// 立即运行一条自动化。
+    AutomationRunNow {
+        /// 自动化 id。
+        id: String,
+    },
+    /// 新建仓库连接。
+    RepoConnectionCreate {
+        /// 服务商（`github` / `gitlab` / `gitea` / `forgejo`）。
+        provider: String,
+        /// 服务地址。
+        base_url: String,
+        /// 仓库所有者。
+        owner: String,
+        /// 仓库名。
+        repo: String,
+        /// 存放令牌的环境变量名（不传令牌本身）。
+        token_env: String,
+    },
+    /// 测试一个仓库连接。
+    RepoConnectionTest {
+        /// 连接 id。
+        id: String,
+    },
+    /// 删除一个仓库连接。
+    RepoConnectionDelete {
+        /// 连接 id。
+        id: String,
+    },
+    /// 加载当前会话更早的一页消息。
+    LoadEarlierMessages {
+        /// 会话 id。
+        session_id: String,
+    },
+    /// 新建一个委托任务。
+    DelegateTask {
+        /// 交给对方的提示词。
+        prompt: String,
+        /// 目标 Agent。
+        agent_id: String,
+        /// 目标工作区。
+        workspace_id: String,
+    },
+    /// 取消一个委托任务。
+    CancelDelegation {
+        /// 任务 id。
+        task_id: String,
+    },
+    /// 给运行中的委托追加一段引导。
+    SteerDelegation {
+        /// 任务 id。
+        task_id: String,
+        /// 追加文本。
+        text: String,
+    },
     /// 打开设置。
     OpenSettings,
     /// 关闭设置。

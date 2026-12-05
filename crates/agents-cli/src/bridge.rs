@@ -33,6 +33,12 @@ pub const DEFAULT_DELEGATE_TIMEOUT: Duration = Duration::from_secs(120);
 /// 状态 / 取消这类一问一答的默认等待时长。
 pub const DEFAULT_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// steer 的收集窗口：发完指令后最多看 5 秒该任务的进度。
+///
+/// steer 不是「再提交一个任务」，调用方要的是「指令已送达 + 当前进度」，
+/// 而不是等任务跑完；5 秒足够覆盖 daemon 回显的第一批 progress 帧。
+pub const DEFAULT_STEER_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// 建连超时：回环地址上 5 秒还没连上，基本可以判定 daemon 卡死。
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -147,6 +153,10 @@ pub enum BridgeError {
     /// 提示词为空。
     #[error("提示词不能为空")]
     EmptyPrompt,
+
+    /// steer 文本为空。
+    #[error("steer 指令文本不能为空")]
+    EmptySteerText,
 
     /// 协议层错误（坏帧、超长行、写入失败等）。
     #[error("桥接帧错误：{0}")]
@@ -314,6 +324,24 @@ pub struct TaskReport {
     pub elapsed: Duration,
 }
 
+/// 一次 steer 的结果。
+///
+/// `outcome` 为 `None` 表示「指令已送达，但 5 秒窗口内任务还没结束」——这是正常
+/// 结果，不是错误：steer 的意义在于把指令插进运行中的回合，而不是等它跑完。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SteerReport {
+    /// 目标任务 id。
+    pub task_id: String,
+    /// 发送的指令文本（回显给调用方确认）。
+    pub text: String,
+    /// 窗口内收到的进度。
+    pub progress: Vec<ProgressLine>,
+    /// 窗口内收到的终态（没有就是仍在运行）。
+    pub outcome: Option<Outcome>,
+    /// 实际等待时长。
+    pub waited: Duration,
+}
+
 /// 状态查询的一条结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatusReport {
@@ -371,6 +399,14 @@ pub trait TaskBackend {
 
     /// 取消任务。
     fn cancel(&self, task_id: &str, timeout: Duration) -> Result<CancelReport, BridgeError>;
+
+    /// 给运行中的任务追加指令，并在窗口内收集该任务的进度/终态。
+    fn steer(
+        &self,
+        task_id: &str,
+        text: &str,
+        timeout: Duration,
+    ) -> Result<SteerReport, BridgeError>;
 
     /// 探测桥接端点。
     fn describe(&self) -> Result<BridgeInfo, BridgeError>;
@@ -561,6 +597,82 @@ impl TaskBackend for SocketBackend {
         Ok(CancelReport {
             task_id: task_id.to_string(),
             acknowledgement,
+        })
+    }
+
+    fn steer(
+        &self,
+        task_id: &str,
+        text: &str,
+        timeout: Duration,
+    ) -> Result<SteerReport, BridgeError> {
+        if text.trim().is_empty() {
+            return Err(BridgeError::EmptySteerText);
+        }
+        let endpoint = self.config.resolve()?;
+        let mut connection = Connection::open(&endpoint)?;
+        let request_id = connection.request_id();
+        connection.send(&BridgeFrame::SteerTask {
+            request_id,
+            task_id: task_id.to_string(),
+            text: text.to_string(),
+        })?;
+
+        let deadline = Deadline::new(timeout);
+        let mut progress: Vec<ProgressLine> = Vec::new();
+        while let Some(remaining) = deadline.remaining() {
+            match connection.recv(remaining)? {
+                Recv::Frame(frame) => {
+                    // 只认目标任务：同一条连接上可能混着 daemon 的其它广播。
+                    if frame.task_id() != Some(task_id) {
+                        continue;
+                    }
+                    match frame {
+                        BridgeFrame::Progress {
+                            percent, message, ..
+                        } => progress.push(ProgressLine {
+                            task_id: task_id.to_string(),
+                            percent,
+                            message,
+                        }),
+                        BridgeFrame::Completed {
+                            summary,
+                            session_id,
+                            ..
+                        } => {
+                            return Ok(SteerReport {
+                                task_id: task_id.to_string(),
+                                text: text.to_string(),
+                                progress,
+                                outcome: Some(Outcome::Completed {
+                                    summary,
+                                    session_id,
+                                }),
+                                waited: deadline.elapsed(),
+                            });
+                        }
+                        BridgeFrame::Failed { error, .. } => {
+                            return Ok(SteerReport {
+                                task_id: task_id.to_string(),
+                                text: text.to_string(),
+                                progress,
+                                outcome: Some(Outcome::Failed { error }),
+                                waited: deadline.elapsed(),
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+                Recv::Timeout => break,
+                Recv::Closed => return Err(BridgeError::ConnectionClosed),
+            }
+        }
+        Ok(SteerReport {
+            task_id: task_id.to_string(),
+            text: text.to_string(),
+            progress,
+            outcome: None,
+            waited: deadline.elapsed(),
         })
     }
 
@@ -908,5 +1020,149 @@ mod tests {
             Some(Outcome::Completed { .. })
         ));
         assert_eq!(entries[0].percent, Some(100));
+    }
+
+    // ── steer（真实回环连接）──────────────────────────────────────────────
+
+    use std::io::{BufRead, Write as _};
+    use std::sync::{Arc, Mutex};
+
+    /// 假 daemon 的句柄：监听地址、收到的帧、线程句柄。
+    type DaemonHandle = (
+        String,
+        Arc<Mutex<Vec<BridgeFrame>>>,
+        std::thread::JoinHandle<()>,
+    );
+
+    /// 起一个只收一帧、然后按脚本回帧的假 daemon。
+    fn start_daemon<F>(script: F) -> Result<DaemonHandle, std::io::Error>
+    where
+        F: FnOnce(&mut std::net::TcpStream, &BridgeFrame) + Send + 'static,
+    {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let address = listener.local_addr()?;
+        let seen: Arc<Mutex<Vec<BridgeFrame>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&seen);
+        let handle = std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let Ok(read_half) = stream.try_clone() else {
+                return;
+            };
+            let mut reader = std::io::BufReader::new(read_half);
+            let mut line = String::new();
+            if reader.read_line(&mut line).is_err() {
+                return;
+            }
+            let Ok(frame) = BridgeFrame::decode(&line) else {
+                return;
+            };
+            if let Ok(mut guard) = captured.lock() {
+                guard.push(frame.clone());
+            }
+            script(&mut stream, &frame);
+        });
+        Ok((address.to_string(), seen, handle))
+    }
+
+    /// 往连接里写一帧。
+    fn write_frame(stream: &mut std::net::TcpStream, frame: &BridgeFrame) -> std::io::Result<()> {
+        let mut line = frame
+            .encode()
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+        line.push('\n');
+        stream.write_all(line.as_bytes())?;
+        stream.flush()
+    }
+
+    fn endpoint_config(address: &str) -> BridgeConfig {
+        BridgeConfig {
+            config_dir: None,
+            endpoint: Some(address.to_string()),
+        }
+    }
+
+    #[test]
+    fn steer_sends_frame_and_collects_until_completion() -> Result<(), Box<dyn std::error::Error>> {
+        let (address, seen, handle) = start_daemon(|stream, frame| {
+            let task_id = frame.task_id().unwrap_or_default().to_string();
+            let _ = write_frame(stream, &BridgeFrame::progress(&task_id, 42, "已读文件"));
+            let _ = write_frame(
+                stream,
+                &BridgeFrame::completed(&task_id, "按 steer 补了测试"),
+            );
+        })?;
+        let backend = SocketBackend::new(endpoint_config(&address));
+        let report = backend.steer("task-1", "补一个测试", Duration::from_secs(2))?;
+        let _ = handle.join();
+
+        let frames = seen.lock().map_err(|_| "锁中毒")?.clone();
+        assert_eq!(frames.len(), 1, "daemon 应当只收到一帧 steer");
+        match &frames[0] {
+            BridgeFrame::SteerTask {
+                request_id,
+                task_id,
+                text,
+            } => {
+                assert_eq!(*request_id, 1, "第一条请求的 request_id 从 1 开始");
+                assert_eq!(task_id, "task-1");
+                assert_eq!(text, "补一个测试");
+            }
+            other => return Err(format!("期望 steer_task，实际 {other:?}").into()),
+        }
+
+        assert_eq!(report.task_id, "task-1");
+        assert_eq!(report.progress.len(), 1);
+        assert_eq!(report.progress[0].percent, Some(42));
+        assert!(matches!(
+            report.outcome,
+            Some(Outcome::Completed { ref summary, .. }) if summary.as_deref() == Some("按 steer 补了测试")
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn steer_times_out_but_reports_the_running_task() -> Result<(), Box<dyn std::error::Error>> {
+        // 连接必须一直开着：客户端 100ms 超时后应返回「仍在运行」，而不是断连错误。
+        let (address, _seen, handle) = start_daemon(|_stream, _frame| {
+            std::thread::sleep(Duration::from_millis(400));
+        })?;
+        let backend = SocketBackend::new(endpoint_config(&address));
+        let report = backend.steer("task-9", "继续", Duration::from_millis(100))?;
+        let _ = handle.join();
+        assert_eq!(report.task_id, "task-9");
+        assert!(report.outcome.is_none(), "超时窗口内没有终态");
+        assert!(report.progress.is_empty());
+        assert!(report.waited >= Duration::from_millis(90));
+        Ok(())
+    }
+
+    #[test]
+    fn steer_reports_unknown_task_as_failed_outcome() -> Result<(), Box<dyn std::error::Error>> {
+        let (address, _seen, handle) = start_daemon(|stream, frame| {
+            let task_id = frame.task_id().unwrap_or_default().to_string();
+            let _ = write_frame(
+                stream,
+                &BridgeFrame::failed(&task_id, "没有找到任务，可能已经结束"),
+            );
+        })?;
+        let backend = SocketBackend::new(endpoint_config(&address));
+        let report = backend.steer("missing", "继续", Duration::from_secs(2))?;
+        let _ = handle.join();
+        assert!(matches!(
+            report.outcome,
+            Some(Outcome::Failed { ref error }) if error.contains("没有找到任务")
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn steer_rejects_blank_text_before_connecting() {
+        let backend = SocketBackend::default();
+        assert!(matches!(
+            backend.steer("task-1", "   ", Duration::from_secs(1)),
+            Err(BridgeError::EmptySteerText)
+        ));
     }
 }

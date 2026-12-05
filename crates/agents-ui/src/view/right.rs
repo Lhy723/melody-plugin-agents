@@ -103,8 +103,8 @@ impl AgentsView {
                 for check in self.checks.iter().take(24) {
                     chips.push(badge(
                         format!(
-                            "{} {}",
-                            check_symbol(&check.conclusion),
+                            "{} · {}",
+                            status_label(&check.conclusion),
                             crate::text::truncate_chars(&check.name, 24)
                         ),
                         check_tone(&check.conclusion),
@@ -167,7 +167,7 @@ fn issue_table(issues: &[IssueVm]) -> ViewNode {
             vec![
                 format!("#{}", issue.number),
                 crate::text::truncate_chars(&issue.title, 120),
-                crate::text::truncate_chars(&issue.state, 24),
+                status_label(&issue.state),
                 crate::text::truncate_chars(&issue.assignee, 24),
             ]
         })
@@ -189,7 +189,7 @@ fn pull_table(pulls: &[PullVm]) -> ViewNode {
             vec![
                 format!("#{}", pull.number),
                 crate::text::truncate_chars(&pull.title, 120),
-                crate::text::truncate_chars(&pull.state, 24),
+                status_label(&pull.state),
                 crate::text::truncate_chars(&pull.branch, 32),
             ]
         })
@@ -204,15 +204,6 @@ fn table(headers: Vec<String>, rows: Vec<Vec<String>>, placeholder: &str) -> Vie
         return muted_text(placeholder);
     }
     ViewNode::Table { headers, rows }
-}
-
-fn check_symbol(conclusion: &str) -> &'static str {
-    match conclusion {
-        "success" => "✓",
-        "failure" => "✗",
-        "pending" => "…",
-        _ => "·",
-    }
 }
 
 fn check_tone(conclusion: &str) -> ColorToken {

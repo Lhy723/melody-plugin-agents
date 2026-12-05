@@ -243,6 +243,68 @@ impl Daemon {
     fn pid(&self) -> u32 {
         self.child.id()
     }
+
+    /// 请求一次整树渲染并返回 `view`。
+    fn render_view(&mut self, request_id: u64) -> Result<serde_json::Value, Box<dyn Error>> {
+        self.send(&serde_json::json!({
+            "type": "render",
+            "request_id": request_id,
+            "settings": {},
+        }))?;
+        let response = self
+            .recv_kind("response", Duration::from_secs(10))
+            .map_err(|error| self.attach_stderr(error))?;
+        match response.get("view") {
+            Some(view) => Ok(view.clone()),
+            None => Err(format!("render 响应缺少 view：{response}").into()),
+        }
+    }
+
+    /// 反复渲染，直到片段消失。
+    fn render_until_absent(
+        &mut self,
+        needle: &str,
+        request_id: u64,
+    ) -> Result<serde_json::Value, Box<dyn Error>> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let view = self.render_view(request_id)?;
+            if !view.to_string().contains(needle) {
+                return Ok(view);
+            }
+            if Instant::now() >= deadline {
+                return Err(format!("等待视图移除 `{needle}` 超时").into());
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+/// 造一个带 `count` 条消息的会话（每条正文 `size` 字节）。
+fn seed_long_session(
+    db_path: &Path,
+    root: &Path,
+    count: usize,
+    size: usize,
+) -> Result<(), Box<dyn Error>> {
+    let db = Db::open(db_path)?;
+    db.migrate()?;
+    let workspace = agents_db::Workspace::new("长会话", root.display().to_string());
+    agents_db::WorkspaceRepo::new(db.clone()).insert(&workspace)?;
+    let session = agents_db::Session::new(&workspace.id, "claude-code", "很长的历史");
+    agents_db::SessionRepo::new(db.clone()).insert(&session)?;
+    let mut rows = Vec::new();
+    for index in 0..count {
+        let mut message = agents_db::Message::new(
+            &session.id,
+            agents_db::MessageRole::User,
+            format!("第 {index} 条：{}", "字".repeat(size)),
+        );
+        message.created_at = agents_db::now_ms() + index as i64;
+        rows.push(message);
+    }
+    agents_db::MessageRepo::new(db.clone()).insert_many(&rows)?;
+    Ok(())
 }
 
 fn failure(message: String) -> Box<dyn Error> {
@@ -1178,6 +1240,206 @@ fn bridge_submit_reports_progress_and_completion() -> TestResult {
     assert_eq!(status.code(), Some(0));
     let alive = wait_pids_gone(&pids, Duration::from_secs(3));
     assert!(alive.is_empty(), "停机后假 Agent 仍然存活：{alive:?}");
+    Ok(())
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 4. 分页：30 条 50 KiB 的消息不能撞破 1 MiB 单帧上限
+// ═══════════════════════════════════════════════════════════════════════════
+
+#[test]
+fn long_session_is_capped_below_the_view_budget() -> TestResult {
+    let config = tempfile::tempdir()?;
+    let authorized = tempfile::tempdir()?;
+    let plugin = tempfile::tempdir()?;
+    let root = authorized.path().join("repo");
+    std::fs::create_dir_all(&root)?;
+    // 30 条 × 50 KiB ≈ 1.5 MiB：不裁剪必然超过每帧 1 MiB。
+    seed_long_session(&config.path().join("agents.db"), &root, 30, 50 * 1024)?;
+    let mut daemon = Daemon::spawn(config, authorized, plugin, &[])?;
+    daemon.start(serde_json::json!({}))?;
+
+    // 直接测一次真实渲染：这棵树包含对话页的全部消息。
+    let view = daemon.render_view(40)?;
+    let max_view = serde_json::to_vec(&view)?.len();
+    eprintln!("30×50 KiB 会话的整树编码：{max_view} 字节");
+    assert!(
+        max_view <= 900 * 1024,
+        "整树编码 {max_view} 字节，超过 900 KiB 预算"
+    );
+    let text = view.to_string();
+    assert!(text.contains("第 29 条"), "对话页应渲染最新一条");
+    assert!(
+        !text.contains("第 0 条"),
+        "第一页只有最近 20 条，最早一条不该出现"
+    );
+
+    // 再点一次「加载更早」：预算已经裁到 has_more=false，按钮其实不该在树上，
+    // 但即使宿主强行派发也不能让 daemon 崩或再次超限。
+    daemon.send(&serde_json::json!({
+        "type": "dispatch",
+        "request_id": 41,
+        "event": { "type": "button_click", "id": "conv-load-earlier" },
+        "settings": {},
+    }))?;
+    let ack = daemon
+        .recv_kind("response", Duration::from_secs(10))
+        .map_err(|error| daemon.attach_stderr(error))?;
+    assert_eq!(ack["ok"], true);
+
+    let again = daemon.render_view(43)?;
+    let size = serde_json::to_vec(&again)?.len();
+    assert!(size <= 900 * 1024, "后续整树仍然超限：{size}");
+
+    let stderr_text = daemon.stderr_text();
+    let status = daemon
+        .shutdown()
+        .map_err(|error| format!("{error}\n--- daemon stderr ---\n{stderr_text}"))?;
+    assert_eq!(status.code(), Some(0));
+    assert!(
+        !stderr_text.contains("超过单帧上限"),
+        "不应走到「静默丢帧」的兜底：{stderr_text}"
+    );
+    Ok(())
+}
+
+#[test]
+fn load_earlier_reveals_older_messages_once() -> TestResult {
+    let config = tempfile::tempdir()?;
+    let authorized = tempfile::tempdir()?;
+    let plugin = tempfile::tempdir()?;
+    let root = authorized.path().join("repo");
+    std::fs::create_dir_all(&root)?;
+    // 每条很短：第一页（20 条）装得下，has_more 必须是 true。
+    seed_long_session(&config.path().join("agents.db"), &root, 30, 8)?;
+    let mut daemon = Daemon::spawn(config, authorized, plugin, &[])?;
+    daemon.start(serde_json::json!({}))?;
+
+    // 第一页：最近 20 条（第 10..29 条），并且有「加载更早」。
+    let first = daemon.render_view(40)?;
+    let first_text = first.to_string();
+    assert!(first_text.contains("第 29 条"), "第一页应包含最新一条");
+    assert!(first_text.contains("第 10 条"), "第一页应包含第 10 条");
+    assert!(
+        !first_text.contains("第 9 条"),
+        "第一页不该包含第 9 条（它属于更早的窗口）"
+    );
+    assert!(
+        first_text.contains("conv-load-earlier"),
+        "还有更早消息时应当出现「加载更早」"
+    );
+
+    daemon.send(&serde_json::json!({
+        "type": "dispatch",
+        "request_id": 42,
+        "event": { "type": "button_click", "id": "conv-load-earlier" },
+        "settings": {},
+    }))?;
+    let ack = daemon
+        .recv_kind("response", Duration::from_secs(10))
+        .map_err(|error| daemon.attach_stderr(error))?;
+    assert_eq!(ack["ok"], true);
+
+    // 30 条全部在窗口里之后，「加载更早」必须消失。
+    let second = daemon
+        .render_until_absent("conv-load-earlier", 42)
+        .map_err(|error| daemon.attach_stderr(error.to_string()))?;
+    let second_text = second.to_string();
+    assert!(
+        second_text.contains("第 0 条"),
+        "加载更早之后应当能看到最早的消息（30 条全部在窗口里）"
+    );
+
+    let stderr_text = daemon.stderr_text();
+    let status = daemon
+        .shutdown()
+        .map_err(|error| format!("{error}\n--- daemon stderr ---\n{stderr_text}"))?;
+    assert_eq!(status.code(), Some(0));
+    Ok(())
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 5. 桥接 SteerTask：运行中的任务收到 Progress（而不是被忽略）
+// ═══════════════════════════════════════════════════════════════════════════
+
+#[test]
+fn bridge_steer_task_reports_progress() -> TestResult {
+    let config = tempfile::tempdir()?;
+    let authorized = tempfile::tempdir()?;
+    let plugin = tempfile::tempdir()?;
+    seed_fake_agent(&config.path().join("agents.db"))?;
+    let pid_file = config.path().join("fake-pids.txt");
+    let mut daemon = Daemon::spawn(
+        config,
+        authorized,
+        plugin,
+        &[("FAKE_ACP_PID_FILE", pid_file.to_string_lossy().to_string())],
+    )?;
+    daemon.start(serde_json::json!({ "default_agent": "fake" }))?;
+
+    let bridge_path = daemon.config_dir.join("bridge.json");
+    let endpoint = wait_endpoint(&bridge_path, Duration::from_secs(10))?;
+    let mut client = BridgeClient::connect(&endpoint)?;
+    client.send(&BridgeFrame::SubmitTask {
+        request_id: 20,
+        task_id: Some("steer-1".to_string()),
+        prompt: "[slow] 慢慢来".to_string(),
+        agent: Some("fake".to_string()),
+        workspace: None,
+        model: None,
+    })?;
+
+    // 等到「正在执行」：说明回合已经跑起来，steer 才会走 Queued/Delivered。
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if Instant::now() >= deadline {
+            return Err("等待任务进入执行态超时".into());
+        }
+        let frame = client.recv(deadline)?;
+        if let BridgeFrame::Progress {
+            task_id, message, ..
+        } = &frame
+        {
+            if task_id == "steer-1" && message.as_deref() == Some("正在执行") {
+                break;
+            }
+        }
+    }
+
+    client.send(&BridgeFrame::steer(21, "steer-1", "换个方向"))?;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut receipt = String::new();
+    loop {
+        if Instant::now() >= deadline {
+            return Err(format!("等待插话回执超时（已收到：{receipt}）").into());
+        }
+        let frame = client.recv(deadline)?;
+        match &frame {
+            BridgeFrame::Progress {
+                task_id, message, ..
+            } if task_id == "steer-1" => {
+                let text = message.clone().unwrap_or_default();
+                if text.contains("插话") || text.contains("队列") {
+                    receipt = text;
+                    break;
+                }
+            }
+            BridgeFrame::Failed { task_id, error, .. } if task_id == "steer-1" => {
+                return Err(format!("插话被拒绝：{error}").into());
+            }
+            _ => {}
+        }
+    }
+    assert!(!receipt.is_empty(), "插话回执不能为空");
+
+    client.send(&BridgeFrame::cancel(22, "steer-1"))?;
+    let _ = client.recv_terminal("steer-1")?;
+
+    let stderr_text = daemon.stderr_text();
+    let status = daemon
+        .shutdown()
+        .map_err(|error| format!("{error}\n--- daemon stderr ---\n{stderr_text}"))?;
+    assert_eq!(status.code(), Some(0));
     Ok(())
 }
 

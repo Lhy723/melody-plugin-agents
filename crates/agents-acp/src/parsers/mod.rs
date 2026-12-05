@@ -172,6 +172,10 @@ impl TranscriptParser for LayoutParser {
             .collect()
     }
 
+    fn raw_roots(&self) -> Vec<PathBuf> {
+        self.config.roots.clone()
+    }
+
     fn extensions(&self) -> Vec<&'static str> {
         self.config.extensions.clone()
     }
@@ -1245,6 +1249,10 @@ macro_rules! define_parser {
 
             fn roots(&self) -> Vec<std::path::PathBuf> {
                 $crate::transcript::TranscriptParser::roots(&self.inner)
+            }
+
+            fn raw_roots(&self) -> Vec<std::path::PathBuf> {
+                $crate::transcript::TranscriptParser::raw_roots(&self.inner)
             }
 
             fn extensions(&self) -> Vec<&'static str> {

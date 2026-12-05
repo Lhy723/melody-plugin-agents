@@ -252,6 +252,52 @@ pub fn day_label(key: &str) -> String {
     }
 }
 
+/// 逐条裁剪一条消息，保证单条消息不会撑爆整树预算。
+///
+/// 三处上限与 UI 的裁剪保持一致：正文 12 KiB、思考 6 KiB、工具卡 6 张。截断
+/// 一定带一句中文提示 —— 「内容突然少了一截」比「明确说明被截断」难解释得多。
+pub fn trim_message_vm(message: &mut MessageVm) {
+    let limit = crate::app::MESSAGE_TOOL_LIMIT;
+    let tool_note = if message.tool_calls.len() > limit {
+        let hidden = message.tool_calls.len() - limit;
+        message.tool_calls.truncate(limit);
+        Some(format!("（另有 {hidden} 张工具卡因过长未展示）"))
+    } else {
+        None
+    };
+    // 先给工具卡说明留出位置，再裁正文：否则 12 KiB 的截断会把说明一起切掉。
+    let reserve = tool_note.as_ref().map(|note| note.len() + 2).unwrap_or(0);
+    trim_text_to_bytes(
+        &mut message.content,
+        crate::app::MESSAGE_CONTENT_LIMIT.saturating_sub(reserve),
+        "内容过长，已截断",
+    );
+    if let Some(note) = tool_note {
+        message.content.push_str("\n\n");
+        message.content.push_str(&note);
+    }
+    trim_text_to_bytes(
+        &mut message.thinking,
+        crate::app::MESSAGE_THINKING_LIMIT,
+        "思考过程过长，已截断",
+    );
+    if let Some(diff) = message.inline_diff.as_mut() {
+        trim_text_to_bytes(diff, crate::app::MESSAGE_THINKING_LIMIT, "差异过长，已截断");
+    }
+}
+
+/// 按 UTF-8 字符边界截断，并追加一句说明。
+fn trim_text_to_bytes(text: &mut String, limit: usize, note: &str) {
+    if text.len() <= limit {
+        return;
+    }
+    let mut cut = truncate_bytes(text, limit);
+    cut.push_str("\n\n…（");
+    cut.push_str(note);
+    cut.push('）');
+    *text = cut;
+}
+
 /// 按字符（不是字节）截断，附带省略号。
 pub fn truncate_chars(text: &str, limit: usize) -> String {
     if text.chars().count() <= limit {
@@ -365,6 +411,53 @@ mod tests {
     fn truncation_counts_chars_not_bytes() {
         assert_eq!(truncate_chars("你好世界", 2), "你好…");
         assert_eq!(truncate_chars("ab", 2), "ab");
+    }
+
+    #[test]
+    fn message_trimming_respects_all_three_limits() {
+        let mut message = MessageVm {
+            id: "m".to_string(),
+            content: "汉".repeat(4 * 1024),
+            thinking: "思".repeat(4 * 1024),
+            tool_calls: (0..10)
+                .map(|index| ToolCallVm {
+                    id: format!("t{index}"),
+                    name: "read".to_string(),
+                    ..Default::default()
+                })
+                .collect(),
+            inline_diff: Some("+".repeat(20 * 1024)),
+            ..Default::default()
+        };
+        trim_message_vm(&mut message);
+        assert!(
+            message.content.len() <= crate::app::MESSAGE_CONTENT_LIMIT + 64,
+            "正文超限：{}",
+            message.content.len()
+        );
+        assert!(message.content.contains("已截断"), "要带中文提示");
+        assert!(
+            message.thinking.len() <= crate::app::MESSAGE_THINKING_LIMIT + 64,
+            "思考超限：{}",
+            message.thinking.len()
+        );
+        assert_eq!(message.tool_calls.len(), crate::app::MESSAGE_TOOL_LIMIT);
+        assert!(message.content.contains("工具卡"), "工具卡截断也要说明");
+        let diff = message.inline_diff.unwrap_or_default();
+        assert!(diff.len() <= crate::app::MESSAGE_THINKING_LIMIT + 64);
+    }
+
+    #[test]
+    fn message_trimming_leaves_short_messages_alone() {
+        let mut message = MessageVm {
+            id: "m".to_string(),
+            content: "短".to_string(),
+            thinking: "想法".to_string(),
+            ..Default::default()
+        };
+        trim_message_vm(&mut message);
+        assert_eq!(message.content, "短");
+        assert_eq!(message.thinking, "想法");
     }
 
     #[test]

@@ -1,21 +1,31 @@
-//! stdio MCP Server 的协议层：JSON-RPC 2.0 分发 + 四个工具。
+//! stdio MCP Server 的协议层：JSON-RPC 2.0 分发 + 六个工具。
 //!
 //! 传输帧是「一行一条 JSON」（MCP 的 stdio 传输），由 [`crate::serve_stdio`] 负责
 //! 读写；本模块只做纯函数式的请求分发，因此可以在没有任何 socket 的情况下单测。
 //!
-//! # 为什么工具是四个而不是文档里写的 `list_workspaces`
+//! # 为什么工具是六个而不是文档里写的 `list_workspaces`
 //!
-//! `docs/04` 把第四个工具列为可选的 `list_workspaces`，但桥接协议 v1
-//! （[`agents_protocol::bridge`]）只有 `submit_task` / `query_status` /
-//! `cancel_task` 三种请求帧，没有任何「工作区列表」应答。按红线「不许假造」，
-//! 这个工具被删掉，第四个位置换成**真实可用**的 `bridge_status`：它只读端口文件
-//! 并建一次连接，用来诊断最常见的故障「daemon 未运行」。
+//! `docs/04` 把可选工具列为 `list_workspaces`，但桥接协议 v1
+//! （[`agents_protocol::bridge`]）没有任何「工作区列表」应答帧。按红线「不许假造」，
+//! 这个工具被删掉，换成**真实可用**的 `bridge_status`：它只读端口文件并建一次
+//! 连接，用来诊断最常见的故障「daemon 未运行」。
+//!
+//! 任务生命周期相关的六个工具：
+//!
+//! | 工具 | 请求帧 | 用途 |
+//! | :--- | :--- | :--- |
+//! | `delegate_task` | `submit_task` | 提交任务并阻塞到终态 |
+//! | `task_status` | `query_status` | 查单个任务 / 任务快照 |
+//! | `cancel_task` | `cancel_task` | 取消任务 |
+//! | `steer_task` | `steer_task` | 给运行中的任务追加指令 |
+//! | `list_tasks` | `query_status`（无 task_id） | 只列任务，不查单个 |
+//! | `bridge_status` | `query_status`（探活） | 诊断 daemon 是否在运行 |
 
 use serde_json::{json, Value};
 
 use crate::bridge::{
-    BridgeInfo, DelegateRequest, Outcome, ProgressLine, StatusReport, TaskBackend, TaskReport,
-    DEFAULT_QUERY_TIMEOUT,
+    BridgeInfo, DelegateRequest, Outcome, ProgressLine, StatusReport, SteerReport, TaskBackend,
+    TaskReport, DEFAULT_QUERY_TIMEOUT, DEFAULT_STEER_TIMEOUT,
 };
 
 /// MCP 服务名（`initialize` 的 `serverInfo.name`）。
@@ -31,10 +41,12 @@ pub const LATEST_PROTOCOL_VERSION: &str = "2025-06-18";
 pub const SUPPORTED_PROTOCOL_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
 
 /// 工具名列表（错误信息里也用这份）。
-pub const TOOL_NAMES: [&str; 4] = [
+pub const TOOL_NAMES: [&str; 6] = [
     "delegate_task",
     "task_status",
     "cancel_task",
+    "steer_task",
+    "list_tasks",
     "bridge_status",
 ];
 
@@ -182,6 +194,8 @@ impl<B: TaskBackend> McpServer<B> {
             "delegate_task" => self.delegate_tool(&arguments),
             "task_status" => self.status_tool(&arguments),
             "cancel_task" => self.cancel_tool(&arguments),
+            "steer_task" => self.steer_tool(&arguments),
+            "list_tasks" => self.list_tasks_tool(),
             "bridge_status" => self.bridge_tool(),
             other => {
                 return error_response(
@@ -247,6 +261,36 @@ impl<B: TaskBackend> McpServer<B> {
                 report.acknowledgement.as_ref(),
             ))),
             Err(error) => Ok(ToolResult::failed(format!("取消请求失败：{error}"))),
+        }
+    }
+
+    /// `steer_task`：给运行中的任务插一条指令，最多收集 5 秒进度。
+    fn steer_tool(&self, arguments: &Value) -> Result<ToolResult, String> {
+        let task_id = required_string(arguments, "task_id")?;
+        let text = required_string(arguments, "text")?;
+        match self.backend.steer(&task_id, &text, DEFAULT_STEER_TIMEOUT) {
+            Ok(report) => {
+                let failed = matches!(report.outcome, Some(Outcome::Failed { .. }));
+                let rendered = render_steer(&report);
+                if failed {
+                    Ok(ToolResult::failed(rendered))
+                } else {
+                    Ok(ToolResult::ok(rendered))
+                }
+            }
+            Err(error) => Ok(ToolResult::failed(format!("steer 失败：{error}"))),
+        }
+    }
+
+    /// `list_tasks`：只列任务，不要求 `task_id`。
+    ///
+    /// 与 `task_status` 共用「700 毫秒静默窗口」的快照语义；单独暴露是因为
+    /// 「现在有哪些任务在跑」是 MCP 客户端最常用的一个调用，不该夹带
+    /// `task_status` 的单任务分支参数。
+    fn list_tasks_tool(&self) -> Result<ToolResult, String> {
+        match self.backend.status(None, DEFAULT_QUERY_TIMEOUT) {
+            Ok(entries) => Ok(ToolResult::ok(render_snapshot(None, &entries))),
+            Err(error) => Ok(ToolResult::failed(format!("任务列表查询失败：{error}"))),
         }
     }
 
@@ -362,6 +406,37 @@ fn tool_definitions() -> Value {
                     }
                 },
                 "required": ["task_id"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "steer_task",
+            "description": "给正在运行的任务追加一条指令（steer），不新开回合。\
+    指令送达后最多等待 5 秒收集该任务的进度：任务在窗口内结束就返回终态，\
+    否则返回「指令已送达，仍在运行」以及已收到的进度。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "task_id": {
+                        "type": "string",
+                        "description": "要 steer 的任务 id"
+                    },
+                    "text": {
+                        "type": "string",
+                        "description": "追加的指令文本（不能为空，最长 16 KiB）"
+                    }
+                },
+                "required": ["task_id", "text"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "list_tasks",
+            "description": "列出当前任务快照（正在运行/刚结束的任务）。\
+    桥接协议 v1 没有列表终止帧，按 700 毫秒静默窗口收口；没有任务时明确返回「当前没有运行中的任务」。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
                 "additionalProperties": false
             }
         },
@@ -504,7 +579,7 @@ fn render_snapshot(task_id: Option<&str>, entries: &[StatusReport]) -> String {
         return match task_id {
             Some(id) => format!("没有查到任务 {id} 的状态（daemon 未回传该任务）"),
             None => format!(
-                "当前没有可读取的任务（桥接协议 v1 没有「列表结束」帧：{} 毫秒内没有收到任何任务快照）。",
+                "当前没有运行中的任务（桥接协议 v1 没有「列表结束」帧：{} 毫秒内没有收到任何任务快照）。",
                 crate::bridge::SNAPSHOT_QUIET_WINDOW.as_millis()
             ),
         };
@@ -515,6 +590,37 @@ fn render_snapshot(task_id: Option<&str>, entries: &[StatusReport]) -> String {
     let mut lines = vec![format!("当前任务（{} 个）：", entries.len())];
     for entry in entries {
         lines.push(render_task_line(entry));
+    }
+    lines.join("\n")
+}
+
+/// steer 的文本结果。
+fn render_steer(report: &SteerReport) -> String {
+    let waited = format!("{:.1} 秒", report.waited.as_secs_f64());
+    let mut lines = vec![format!(
+        "已向任务 {} 发送 steer 指令（等待 {waited}）：{}",
+        report.task_id, report.text
+    )];
+    lines.extend(progress_block(&report.progress));
+    match &report.outcome {
+        Some(Outcome::Completed {
+            summary,
+            session_id,
+        }) => {
+            lines.push(format!("任务已完成（等待 {waited}）"));
+            if let Some(summary) = summary {
+                lines.push(format!("摘要：{summary}"));
+            }
+            if let Some(session_id) = session_id {
+                lines.push(format!("会话：{session_id}"));
+            }
+        }
+        Some(Outcome::Failed { error }) => {
+            lines.push(format!("任务失败：{error}"));
+        }
+        None => lines.push(format!(
+            "任务仍在运行（{waited}内没有收到终态）；指令已送达，可稍后用 task_status 继续查看"
+        )),
     }
     lines.join("\n")
 }
@@ -567,7 +673,7 @@ fn error_response(id: Value, code: i64, message: impl Into<String>) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bridge::{BridgeError, CancelReport};
+    use crate::bridge::{BridgeError, CancelReport, SteerReport};
     use std::cell::RefCell;
     use std::time::Duration;
 
@@ -577,8 +683,10 @@ mod tests {
         delegate: RefCell<Option<Result<TaskReport, BridgeError>>>,
         status: RefCell<Option<Result<Vec<StatusReport>, BridgeError>>>,
         cancel: RefCell<Option<Result<CancelReport, BridgeError>>>,
+        steer: RefCell<Option<Result<SteerReport, BridgeError>>>,
         describe: RefCell<Option<Result<BridgeInfo, BridgeError>>>,
         seen_requests: RefCell<Vec<DelegateRequest>>,
+        seen_steers: RefCell<Vec<(String, String)>>,
     }
 
     impl FakeBackend {
@@ -625,6 +733,24 @@ mod tests {
             self.cancel.borrow_mut().take().unwrap_or(Ok(CancelReport {
                 task_id: task_id.to_string(),
                 acknowledgement: None,
+            }))
+        }
+
+        fn steer(
+            &self,
+            task_id: &str,
+            text: &str,
+            _timeout: Duration,
+        ) -> Result<SteerReport, BridgeError> {
+            self.seen_steers
+                .borrow_mut()
+                .push((task_id.to_string(), text.to_string()));
+            self.steer.borrow_mut().take().unwrap_or(Ok(SteerReport {
+                task_id: task_id.to_string(),
+                text: text.to_string(),
+                progress: Vec::new(),
+                outcome: None,
+                waited: Duration::from_secs(5),
             }))
         }
 
@@ -730,7 +856,7 @@ mod tests {
     }
 
     #[test]
-    fn tools_list_exposes_four_well_formed_tools() {
+    fn tools_list_exposes_six_well_formed_tools() {
         let server = McpServer::new(FakeBackend::default());
         let reply = server
             .handle_line(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
@@ -982,7 +1108,185 @@ mod tests {
             .as_str()
             .unwrap_or_default();
         assert_eq!(reply["result"]["isError"], false);
-        assert!(text.contains("当前没有可读取的任务"), "{text}");
+        assert!(text.contains("当前没有运行中的任务"), "{text}");
+    }
+
+    #[test]
+    fn list_tasks_collects_snapshot_without_task_id() {
+        let backend = FakeBackend::default();
+        *backend.status.borrow_mut() = Some(Ok(vec![
+            StatusReport {
+                task_id: "task-a".to_string(),
+                percent: Some(40),
+                message: Some("读文件中".to_string()),
+                outcome: None,
+            },
+            StatusReport {
+                task_id: "task-b".to_string(),
+                percent: None,
+                message: None,
+                outcome: Some(Outcome::Completed {
+                    summary: None,
+                    session_id: None,
+                }),
+            },
+        ]));
+        let server = McpServer::new(backend);
+        let reply = call(&server, "list_tasks", json!({}));
+        assert_eq!(reply["result"]["isError"], false);
+        let text = reply["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(text.contains("当前任务（2 个）"), "{text}");
+        assert!(text.contains("task-a：运行中（40%）"), "{text}");
+        assert!(text.contains("task-b：已完成"), "{text}");
+    }
+
+    #[test]
+    fn list_tasks_reports_the_explicit_empty_message() {
+        let server = McpServer::new(FakeBackend::default());
+        let reply = call(&server, "list_tasks", json!({}));
+        assert_eq!(reply["result"]["isError"], false);
+        let text = reply["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(text.contains("当前没有运行中的任务"), "{text}");
+    }
+
+    #[test]
+    fn steer_task_forwards_and_returns_running_state() {
+        let backend = FakeBackend::default();
+        *backend.steer.borrow_mut() = Some(Ok(SteerReport {
+            task_id: "task-1".to_string(),
+            text: "补一个测试".to_string(),
+            progress: vec![ProgressLine {
+                task_id: "task-1".to_string(),
+                percent: Some(55),
+                message: Some("正在写补丁".to_string()),
+            }],
+            outcome: None,
+            waited: Duration::from_millis(5000),
+        }));
+        let server = McpServer::new(backend);
+        let reply = call(
+            &server,
+            "steer_task",
+            json!({"task_id": "task-1", "text": "补一个测试"}),
+        );
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+        let text = reply["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(text.contains("发送 steer 指令"), "{text}");
+        assert!(text.contains("补一个测试"), "{text}");
+        assert!(text.contains("[55%] 正在写补丁"), "{text}");
+        assert!(text.contains("仍在运行"), "{text}");
+
+        let seen = server.backend().seen_steers.borrow();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].0, "task-1");
+        assert_eq!(seen[0].1, "补一个测试");
+    }
+
+    #[test]
+    fn steer_task_completion_and_failure_are_rendered() {
+        for (outcome, expected_error) in [
+            (
+                Outcome::Completed {
+                    summary: Some("已改完".to_string()),
+                    session_id: Some("sess-9".to_string()),
+                },
+                false,
+            ),
+            (
+                Outcome::Failed {
+                    error: "任务已被取消".to_string(),
+                },
+                true,
+            ),
+        ] {
+            let backend = FakeBackend::default();
+            *backend.steer.borrow_mut() = Some(Ok(SteerReport {
+                task_id: "task-1".to_string(),
+                text: "继续".to_string(),
+                progress: Vec::new(),
+                outcome: Some(outcome),
+                waited: Duration::from_millis(1200),
+            }));
+            let server = McpServer::new(backend);
+            let reply = call(
+                &server,
+                "steer_task",
+                json!({"task_id": "task-1", "text": "继续"}),
+            );
+            assert_eq!(
+                reply["result"]["isError"],
+                json!(expected_error),
+                "isError 必须跟随终态：{reply}"
+            );
+            let text = reply["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or_default();
+            assert!(text.contains("进度：（无）"), "{text}");
+            if expected_error {
+                assert!(text.contains("任务失败"), "{text}");
+                assert!(text.contains("任务已被取消"), "{text}");
+            } else {
+                assert!(text.contains("任务已完成"), "{text}");
+                assert!(text.contains("摘要：已改完"), "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn steer_task_unknown_task_surfaces_daemon_failure() {
+        let backend = FakeBackend::default();
+        *backend.steer.borrow_mut() = Some(Ok(SteerReport {
+            task_id: "missing-task".to_string(),
+            text: "继续".to_string(),
+            progress: Vec::new(),
+            outcome: Some(Outcome::Failed {
+                error: "没有找到任务 missing-task".to_string(),
+            }),
+            waited: Duration::from_millis(30),
+        }));
+        let server = McpServer::new(backend);
+        let reply = call(
+            &server,
+            "steer_task",
+            json!({"task_id": "missing-task", "text": "继续"}),
+        );
+        assert_eq!(reply["result"]["isError"], true);
+        let text = reply["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(text.contains("没有找到任务 missing-task"), "{text}");
+    }
+
+    #[test]
+    fn steer_task_transport_error_is_tool_error() {
+        let backend = FakeBackend::default();
+        *backend.steer.borrow_mut() = Some(Err(BridgeError::EmptySteerText));
+        let server = McpServer::new(backend);
+        let reply = call(
+            &server,
+            "steer_task",
+            json!({"task_id": "task-1", "text": "继续"}),
+        );
+        assert_eq!(reply["result"]["isError"], true);
+        let text = reply["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(text.contains("steer 失败"), "{text}");
+    }
+
+    #[test]
+    fn steer_task_requires_task_id_and_text() {
+        let server = McpServer::new(FakeBackend::default());
+        for arguments in [json!({}), json!({"task_id": "t"}), json!({"text": "x"})] {
+            let reply = call(&server, "steer_task", arguments);
+            assert_eq!(reply["error"]["code"], INVALID_PARAMS, "{reply}");
+        }
     }
 
     #[test]

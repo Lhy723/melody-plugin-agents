@@ -1,6 +1,6 @@
 //! 命令行参数解析与中文帮助。
 //!
-//! 不引 clap：这里只有四个子命令、九个开关，手写解析比多一个依赖更容易做到
+//! 不引 clap：这里只有五个子命令、十个开关，手写解析比多一个依赖更容易做到
 //! 「全部文案中文、错误信息可执行」。解析器是纯函数，测试直接喂 `&[String]`。
 
 use std::path::PathBuf;
@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use crate::bridge::{
     default_config_dir, BridgeConfig, DEFAULT_DELEGATE_TIMEOUT, DEFAULT_QUERY_TIMEOUT,
+    DEFAULT_STEER_TIMEOUT,
 };
 
 /// 等待超时的上限（秒）：再长就没有排查意义了。
@@ -72,6 +73,15 @@ pub enum Command {
     Cancel {
         /// 任务 id。
         task_id: String,
+    },
+    /// 给运行中的任务追加指令。
+    Steer {
+        /// 任务 id。
+        task_id: String,
+        /// 指令文本；`None` 或 `-` 表示从标准输入读。
+        text: Option<String>,
+        /// 输出 NDJSON 事件流。
+        json: bool,
     },
     /// 列出当前任务（等价于不带参数的 `status`）。
     Tasks,
@@ -141,7 +151,7 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
     }
 
     let Some(name) = subcommand else {
-        return Err("缺少子命令（可用：run / status / cancel / tasks）".to_string());
+        return Err("缺少子命令（可用：run / status / cancel / steer / tasks）".to_string());
     };
     let command = match name.as_str() {
         "run" => parse_run(&rest)?,
@@ -151,13 +161,14 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
         "cancel" => Command::Cancel {
             task_id: required_positional(&rest, "cancel")?,
         },
+        "steer" => parse_steer(&rest)?,
         "tasks" => {
             require_no_positional(&rest, "tasks")?;
             Command::Tasks
         }
         other => {
             return Err(format!(
-                "未知子命令 `{other}`（可用：run / status / cancel / tasks）"
+                "未知子命令 `{other}`（可用：run / status / cancel / steer / tasks）"
             ));
         }
     };
@@ -203,6 +214,41 @@ fn parse_run(args: &[String]) -> Result<Command, String> {
         }
     }
     Ok(Command::Run(options))
+}
+
+/// 解析 `steer` 的选项：`steer TASK_ID [TEXT] [--json]`。
+fn parse_steer(args: &[String]) -> Result<Command, String> {
+    let mut json = false;
+    let mut positionals: Vec<String> = Vec::new();
+    for raw in args {
+        let arg = raw.as_str();
+        if arg == "--json" {
+            json = true;
+            continue;
+        }
+        if arg.starts_with('-') && arg != "-" {
+            return Err(format!(
+                "steer 不支持选项 `{arg}`（可用：--json；指令文本用位置参数或标准输入）"
+            ));
+        }
+        positionals.push(arg.to_string());
+    }
+    let mut positionals = positionals.into_iter();
+    let task_id = positionals.next().ok_or("steer 需要一个任务 id")?;
+    if task_id == "-" {
+        return Err("steer 的任务 id 不能是 `-`".to_string());
+    }
+    let text = positionals.next();
+    if let Some(extra) = positionals.next() {
+        return Err(format!(
+            "steer 最多接受 TASK_ID 与 TEXT 两个参数，多余的是 `{extra}`"
+        ));
+    }
+    Ok(Command::Steer {
+        task_id,
+        text,
+        json,
+    })
 }
 
 /// 取下一个参数作为开关的取值。
@@ -289,6 +335,7 @@ melody.agents 伴生命令行工具：把任务提交给正在运行的 agents-d
   melody-agents-cli run [PROMPT] [--agent ID] [--workspace DIR] [--model M] [--json]
   melody-agents-cli status [TASK_ID]
   melody-agents-cli cancel TASK_ID
+  melody-agents-cli steer TASK_ID [TEXT] [--json]
   melody-agents-cli tasks
 
 子命令：
@@ -296,12 +343,15 @@ melody.agents 伴生命令行工具：把任务提交给正在运行的 agents-d
            PROMPT 上限 512 KiB。
   status   查询任务状态；省略 TASK_ID 时列出当前任务快照。
   cancel   取消一个任务（daemon 可能不回确认帧）。
+  steer    给运行中的任务追加一条指令（不新开回合）。省略 TEXT（或写 `-`）时从标准输入
+           读取全文，上限 16 KiB；发送后最多等 {steer} 秒收集该任务的进度与终态，
+           任务仍未结束时正常退出并提示「仍在运行」。
   tasks    列出当前任务快照，等价于 `status` 不带参数。
 
 全局选项（可写在子命令前后）：
   --config-dir DIR      覆盖 MELODY_CONFIG_DIR（桥接端口文件 bridge.json 所在目录）
   --endpoint HOST:PORT  直接指定桥接地址，跳过 bridge.json；只接受回环地址
-  --timeout SECS        等待 daemon 的秒数（run 默认 {delegate}，其余默认 {query}）
+  --timeout SECS        等待 daemon 的秒数（run 默认 {delegate}，steer 默认 {steer}，其余默认 {query}）
   -h, --help            显示本帮助
   -V, --version         显示版本
 
@@ -310,6 +360,10 @@ run 选项：
   --workspace DIR       工作区根目录（必须已授权给插件）
   --model M             覆盖默认模型
   --json                以 NDJSON 事件流输出：progress / completed / failed
+
+steer 选项：
+  --json                以 NDJSON 事件流输出：progress / completed / failed /
+                        steer_accepted（窗口内任务未结束时的收尾事件）
 
 退出码：
   0  成功
@@ -322,6 +376,7 @@ run 选项：
         version = env!("CARGO_PKG_VERSION"),
         delegate = DEFAULT_DELEGATE_TIMEOUT.as_secs(),
         query = DEFAULT_QUERY_TIMEOUT.as_secs(),
+        steer = DEFAULT_STEER_TIMEOUT.as_secs(),
     )
 }
 
@@ -401,6 +456,53 @@ mod tests {
     }
 
     #[test]
+    fn steer_accepts_task_id_optional_text_and_json() -> Result<(), String> {
+        let invocation = parse(&args(&["steer", "task-1", "补一个测试", "--json"]))?;
+        match invocation.command {
+            Command::Steer {
+                task_id,
+                text,
+                json,
+            } => {
+                assert_eq!(task_id, "task-1");
+                assert_eq!(text.as_deref(), Some("补一个测试"));
+                assert!(json);
+            }
+            other => return Err(format!("期望 Steer，实际 {other:?}")),
+        }
+
+        // 省略 TEXT：等 run_with 从标准输入读。
+        let invocation = parse(&args(&["steer", "task-2"]))?;
+        match invocation.command {
+            Command::Steer { text, json, .. } => {
+                assert!(text.is_none());
+                assert!(!json);
+            }
+            other => return Err(format!("期望 Steer，实际 {other:?}")),
+        }
+
+        // `-` 表示从标准输入读文本。
+        let invocation = parse(&args(&["steer", "task-3", "-"]))?;
+        match invocation.command {
+            Command::Steer { text, .. } => assert_eq!(text.as_deref(), Some("-")),
+            other => return Err(format!("期望 Steer，实际 {other:?}")),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_steer_arguments_are_rejected() {
+        for broken in [
+            args(&["steer"]),
+            args(&["steer", "-"]),
+            args(&["steer", "task-1", "a", "b"]),
+            args(&["steer", "task-1", "--nope"]),
+        ] {
+            assert!(parse(&broken).is_err(), "`{broken:?}` 必须被拒绝");
+        }
+    }
+
+    #[test]
     fn help_and_version_win_over_the_rest() -> Result<(), String> {
         assert!(matches!(
             parse(&args(&["run", "x", "--help"]))?.command,
@@ -442,8 +544,10 @@ mod tests {
             "run",
             "status",
             "cancel",
+            "steer",
             "tasks",
             "--json",
+            "steer_accepted",
             "退出码",
         ] {
             assert!(help.contains(expected), "帮助缺少 `{expected}`：\n{help}");

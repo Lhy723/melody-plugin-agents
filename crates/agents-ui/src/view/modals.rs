@@ -1,4 +1,5 @@
-//! 模态框：权限审批、新建工作区、提交、新建议题、设置。
+//! 模态框：权限审批、新建工作区、提交、新建议题、设置、自动化、委托、浏览器确认、
+//! 新建项目、导入历史。
 //!
 //! 宿主把 `Modal` 画在窗口坐标系里的最上层（`deferred` + `snap_to_window`），
 //! 所以节点挂在哪一层不影响它的视觉位置，只影响校验树里的路径。这里统一挂在
@@ -29,6 +30,21 @@ impl AgentsView {
         }
         if self.settings_open {
             modals.push(self.build_settings_modal());
+        }
+        if self.automation_modal.open {
+            modals.push(self.build_automation_modal());
+        }
+        if self.delegation_modal.open {
+            modals.push(self.build_delegation_modal());
+        }
+        if self.browser_confirm.is_some() {
+            modals.push(self.build_browser_confirm_modal());
+        }
+        if self.scaffold.open {
+            modals.push(self.build_scaffold_modal());
+        }
+        if self.import.open {
+            modals.push(self.build_import_modal());
         }
         modals
     }

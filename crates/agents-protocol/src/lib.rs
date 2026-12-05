@@ -54,6 +54,7 @@ pub const PROTOCOL_VERSION: u32 = melody_plugin_api::PROTOCOL_VERSION;
 
 pub use bridge::{
     BridgeEndpoint, BridgeFrame, BRIDGE_BIND_ADDR, BRIDGE_ENDPOINT_FILE, BRIDGE_PROTOCOL_VERSION,
+    MAX_STEER_TEXT_BYTES,
 };
 pub use error::{ProtocolError, ProtocolResult};
 pub use frame::{

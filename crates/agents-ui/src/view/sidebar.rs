@@ -53,6 +53,11 @@ impl AgentsView {
                     small_button(SIDEBAR_NEW_WORKSPACE, "工作区", Some("folder-plus")),
                     icon_button(SIDEBAR_SETTINGS, "settings", "设置"),
                 ]),
+                // 这两个入口都会在磁盘上留痕（生成目录 / 写入历史），所以都弹模态。
+                hstack_wrap(vec![
+                    small_button(SIDEBAR_NEW_PROJECT, "新建项目", Some("package-plus")),
+                    small_button(SIDEBAR_IMPORT_HISTORY, "导入历史", Some("history")),
+                ]),
                 self.build_tag_chips(),
                 self.build_session_tree(),
                 divider(),
