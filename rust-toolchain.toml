@@ -1,0 +1,8 @@
+# 工具链单一真源：本地与 CI 用同一个编译器，避免「CI 用 stable、本地用固定版本」
+# 导致的静默漂移（协议类型来自宿主 crate，编译器行为必须可复现）。
+#
+# 版本与宿主 `/Users/lhy/Project/Client/melody-alpha/rust-toolchain.toml` 保持一致。
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

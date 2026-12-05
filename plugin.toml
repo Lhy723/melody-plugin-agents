@@ -1,0 +1,127 @@
+# `melody.agents` 插件清单。
+#
+# 字段严格对应宿主 `melody-plugin-api`（rev 220a034）里的 `PluginManifest`：
+# 顶层字段即 `PluginManifest` 的字段名，`[sidecar_entries]` / `[navigation]` /
+# `[permissions]` 分别映射 `sidecar_entries` / `navigation` / `permissions`，
+# `[[settings]]` 映射 `settings: Vec<SettingField>`（`type` 是枚举标签）。
+#
+# 注意：`PluginManifest` **没有** `protocol` 字段。协议版本由宿主在 `start` 帧里
+# 下发（`protocol = 1`），插件清单不重复声明，避免出现第二个可漂移的版本源。
+id = "melody.agents"
+name = "多智能体工作台"
+version = "0.1.0"
+description = "纯 GPUI 原生的多智能体 AI 编码工作台：多 Agent 会话编排、Worktree 隔离、To-do 队列、Cron 自动化、仓库面板与 Token 用量统计"
+entry = "bin/melody-agents-macos-aarch64"
+runtime_tier = "sidecar"
+
+# 旁路进程入口表：宿主按 `<os>-<arch>` 平台键取当前平台的可执行文件，
+# 命不中时才回退上面的 `entry`。两个平台各发一个插件包，包内只放本平台二进制。
+[sidecar_entries]
+macos-aarch64 = "bin/melody-agents-macos-aarch64"
+windows-x86_64 = "bin/melody-agents-windows-x86_64.exe"
+
+[navigation]
+icon = "bot"
+label = "智能体"
+order = 10
+
+[permissions]
+fs_read = true
+fs_write = true
+kv = true
+notifications = true
+process_exec = true
+pty = true
+background_daemon = true
+local_server = true
+os_automation = true
+# 显式域名白名单（禁止 `*`）：宿主逐条校验，写 `https://…` 或带路径都会被拒绝。
+http_domains = [
+  # 仓库面板：GitHub / GitLab / Gitea / Codeberg 实例
+  "api.github.com",
+  "github.com",
+  "gitlab.com",
+  "gitea.com",
+  "codeberg.org",
+  # Release 资产与 raw 文件下载（`*.` 前缀通配由宿主支持）
+  "*.githubusercontent.com",
+  # IM 渠道适配器
+  "api.telegram.org",
+  "open.feishu.cn",
+  "qyapi.weixin.qq.com",
+]
+# 能力总线白名单：本插件不主动调用其他插件的能力。
+bus_invoke = []
+
+# ── 设置项 ────────────────────────────────────────────────────────────────────
+# 键名与 `agents-daemon` 的 `Settings` 结构逐字段对齐（见 docs/06-CRATE-CONTRACTS.md）。
+# 宿主只负责渲染与持久化，越界值会被宿主钳制到区间内，插件侧仍要再校验一次。
+
+[[settings]]
+type = "text"
+key = "default_agent"
+label = "默认 Agent"
+description = "新会话默认使用的内置 Agent 预设 id（agents-acp 注册表键，例如 claude-code、codex-cli）"
+default = "claude-code"
+
+[[settings]]
+type = "path"
+key = "default_workspace"
+label = "默认工作区"
+description = "新建会话的默认工作区根目录；选中后宿主会把它加入本插件的文件系统授权根"
+directory = true
+default = ""
+
+[[settings]]
+type = "number"
+key = "max_parallel"
+label = "最大并发任务数"
+description = "To-do 队列与多 Agent 看板同时执行的任务上限（每个任务可能拉起一个 ACP 子进程与一个 PTY）"
+min = 1.0
+max = 16.0
+step = 1.0
+default = 4.0
+
+[[settings]]
+type = "bool"
+key = "enable_local_server"
+label = "启用本地 HTTP 服务"
+description = "开启后监听本机端口，供伴生 CLI/浏览器面板连接；默认关闭"
+default = false
+
+[[settings]]
+type = "number"
+key = "local_server_port"
+label = "本地服务端口"
+description = "本地 HTTP/WS 服务监听端口（仅绑定 127.0.0.1，不对外暴露）"
+min = 1024.0
+max = 65535.0
+step = 1.0
+default = 8790.0
+
+[[settings]]
+type = "bool"
+key = "enable_notifications"
+label = "任务完成通知"
+description = "无人值守任务或 Cron 自动化结束时发送系统通知"
+default = true
+
+[[settings]]
+type = "select"
+key = "git_provider"
+label = "代码托管平台"
+description = "仓库面板默认使用的托管平台（实际连接信息保存在插件私有 SQLite 中）"
+options = [
+  { value = "github", label = "GitHub" },
+  { value = "gitlab", label = "GitLab" },
+  { value = "gitea", label = "Gitea" },
+  { value = "codeberg", label = "Codeberg" },
+]
+default = "github"
+
+[[settings]]
+type = "text"
+key = "terminal_shell"
+label = "终端 Shell"
+description = "集成终端使用的 shell 可执行文件绝对路径；留空表示使用系统默认（zsh / PowerShell）"
+default = ""

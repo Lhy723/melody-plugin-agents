@@ -1,0 +1,25 @@
+[package]
+name = "agents-protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+description = "melody.agents 的协议唯一真源：宿主 NDJSON 帧、增量补丁、终端 pane 与本地桥接帧"
+publish = false
+
+[lib]
+name = "agents_protocol"
+path = "src/lib.rs"
+
+[dependencies]
+melody-plugin-api = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+toml = { workspace = true }
+
+[lints]
+workspace = true

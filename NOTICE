@@ -1,0 +1,33 @@
+melody.agents
+Copyright 2026 Lhy723
+
+本作品以 Apache License 2.0 授权发布，完整条款见同目录的 LICENSE 文件。
+
+上游致谢
+========
+
+本项目在**协议设计与交互设计**上参考了 Codeg 项目，在此向上游作者致谢：
+
+  Codeg（spacering-net/codeg）v0.50.2
+  https://github.com/spacering-net/codeg
+  许可证：Apache License 2.0
+
+参考范围限于：多智能体会话编排的交互模型、三栏工作台的信息架构、To-do 队列
+与 Worktree 隔离的流程设计、仓库面板与 Token 用量视图的功能划分。
+
+独立性声明
+==========
+
+melody.agents 是**独立实现**：全部代码由本项目自行编写，不包含、不复制、不改编
+Codeg 的源代码，也不链接其任何代码或资源。上游项目与本项目之间不存在赞助、
+背书或维护关系；上游名称与商标归其各自所有者所有，本项目仅作事实性引用。
+
+本项目的宿主契约（`ViewNode` / `UiEvent` / `ViewPatchOp` / `DrawCmd` / `ColorToken`
+/ `PluginManifest` 等）由 melody-alpha 插件 API 定义，对应 crate 为
+`melody-plugin-api`（https://github.com/Lhy723/melody-alpha），按其自身许可证使用。
+
+第三方依赖
+==========
+
+本项目通过 Cargo 依赖树引入的第三方 crate 各自保留其原始许可证，分发时的完整
+清单以 `Cargo.lock` 与各 crate 的许可证文件为准。

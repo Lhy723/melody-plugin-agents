@@ -1,0 +1,94 @@
+name: CI
+
+# 日常验证：macOS 与 Windows 各跑一遍 fmt / clippy / test。
+# 打包不跟随 push（发版才需要产物），由 release.yml 在推 `v*` tag 时执行。
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - 'docs/**'
+      - '**/*.md'
+      - 'LICENSE'
+      - 'NOTICE'
+  pull_request:
+    paths-ignore:
+      - 'docs/**'
+      - '**/*.md'
+      - 'LICENSE'
+      - 'NOTICE'
+  workflow_dispatch:
+
+# 同一分支的旧运行在新提交到达时自动取消，节省 macOS / Windows 分钟数。
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  check-and-test:
+    name: Check & test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      # 单平台失败不要立刻干掉另一个平台的诊断信息。
+      fail-fast: false
+      matrix:
+        # 显式固定 macOS 镜像：`macos-latest` 会随 GitHub 升级漂移，且高峰期
+        # arm64 池可能长时间拿不到机器（直接 cancelled）；macos-14 已于 2026-11 退役。
+        os: [macos-26, windows-latest]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # 脚本守卫不需要 Rust，放在最前面最早暴露问题。
+      # 只在 macOS 的 bash 下运行，因此注释可以写中文；反过来，任何在 Windows
+      # 上以内联 PowerShell 运行的步骤必须全 ASCII —— PowerShell 5.1 按系统 ANSI
+      # 代码页读取无 BOM 的内联脚本，中文会变乱码甚至吃掉引号。本仓库的做法是
+      # Windows 侧一律用 `shell: bash` 调 scripts/package.sh，不写内联 PS。
+      - name: Shell script guards (bash 3.2 syntax)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # macOS 的 /bin/bash 仍是 3.2，本脚本必须在这份 bash 下就能过语法检查。
+          /bin/bash -n scripts/package.sh
+
+          # bash 3.2 会把 `$VAR` 后面紧跟的非 ASCII 字节吞进变量名；中文标点前
+          # 必须写 ${VAR}。上面 -n 只能查语法，查不出这个运行期坑。
+          if perl -ne 'exit 1 if /\$[A-Za-z_][A-Za-z0-9_]*[^\x00-\x7F]/;' scripts/package.sh; then
+            echo "OK: no bare \$VAR immediately followed by a non-ASCII byte"
+          else
+            echo "ERROR: write \${VAR} when a variable is followed by a non-ASCII byte" >&2
+            perl -ne 'print "$ARGV:$.: $_" if /\$[A-Za-z_][A-Za-z0-9_]*[^\x00-\x7F]/;' scripts/package.sh >&2
+            exit 1
+          fi
+
+      - name: Install Rust (rust-toolchain.toml)
+        shell: bash
+        run: |
+          set -euo pipefail
+          TOOLCHAIN="$(sed -n 's/^channel[[:space:]]*=[[:space:]]*"\(.*\)"/\1/p' rust-toolchain.toml | head -n 1)"
+          rustup toolchain install "${TOOLCHAIN:-stable}" --profile minimal \
+            --component rustfmt --component clippy
+          rustc --version
+          cargo --version
+
+      - name: Cache cargo & target
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.os }}
+
+      - name: cargo fmt --all --check
+        run: cargo fmt --all --check
+
+      - name: cargo clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: cargo test
+        run: cargo test --workspace

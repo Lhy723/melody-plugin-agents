@@ -1,0 +1,57 @@
+# `melody.agents` 最终工作区（零 MVP：从第 1 个提交起就是终态 9-crate 结构）。
+#
+# 成员用 `crates/*` 通配：每个 crate 由各自的负责人一次建到位，根清单不再随
+# 新增 crate 反复改动。当前只有 `agents-protocol`，其余 8 个 crate 落地后
+# 自动进入工作区，无需改本文件。
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+# 与宿主 `/Users/lhy/Project/Client/melody-alpha` 的 `workspace.package.rust-version`
+# 保持一致：插件协议类型直接来自宿主 crate，编译器下限必须对齐。
+rust-version = "1.99"
+repository = "https://github.com/Lhy723/melody-plugin-agents"
+
+[workspace.dependencies]
+# 只收**外部**依赖：版本在根清单一处收口，成员侧不写具体版本号。
+#
+# 内部 crate 之间的边一律写显式相对路径（`agents-protocol = { path = "../agents-protocol" }`）：
+# 内部依赖没有版本号要对齐，放进这里只会换来「声明了但暂时没人用」的
+# `unused_workspace_dependencies` 告警，反而掩盖真正的构建问题。
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+toml = "0.8"
+
+# 宿主协议底座（`ViewNode` / `UiEvent` / `ViewPatchOp` / `DrawCmd` / `ColorToken`
+# / `PluginManifest` / `SettingsValues` 的唯一真源）。
+#
+# 用 git 依赖而不是 path 依赖：插件仓库要在 CI 的干净环境里独立构建，不能假设
+# 宿主的本地检出存在。锁定 `rev` 而不是 `branch = "main"`，是为了让协议类型的
+# 每个字段都可复现 —— 宿主一旦改动协议，必须是一次显式的 rev 升级提交。
+melody-plugin-api = { git = "https://github.com/Lhy723/melody-alpha", rev = "220a034b73b7040e75fdb58eee1d990d6c5fa176" }
+
+[workspace.lints.rust]
+# 全工作区红线：插件侧不出现任何 `unsafe`。
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+# `priority = -1` 是 clippy 的硬性要求：同一张表里既有 lint 组又有单条 lint 时，
+# 必须显式给出组的优先级，否则 clippy 直接报 `lint group all has the same priority`。
+all = { level = "warn", priority = -1 }
+# 协议层是进程边界上的唯一输入口，任何 `unwrap` / `expect` 都可能被一行坏 JSON
+# 触发 panic 而拖垮整个 sidecar，因此直接 deny。
+unwrap_used = "deny"
+expect_used = "deny"
+
+# 发布档位：sidecar 二进制要随插件包分发，体积优先。
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

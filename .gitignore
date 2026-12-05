@@ -1,0 +1,14 @@
+# Rust 构建产物
+target/
+dist/
+
+# 插件安装包（scripts/package.sh 产出，不入库）
+*.zip
+*.sha256
+
+# 本机杂项
+.DS_Store
+*.log
+
+# Alma 工作区快照（历史入口，保留以免误提交）
+.alma-snapshots

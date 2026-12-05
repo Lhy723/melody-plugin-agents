@@ -1,0 +1,90 @@
+name: Release
+
+# 发版：推 `v*` tag 触发双平台打包（scripts/package.sh），产物 zip + sha256
+# 上传到同名 GitHub Release。打 tag 前请确认 plugin.toml / Cargo.toml 版本一致。
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  package:
+    name: Package (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        # 与 ci.yml 保持同一组镜像：macos-26 = arm64（aarch64-apple-darwin），
+        # windows-latest = x86_64-pc-windows-msvc。
+        os: [macos-26, windows-latest]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust (rust-toolchain.toml)
+        shell: bash
+        run: |
+          set -euo pipefail
+          TOOLCHAIN="$(sed -n 's/^channel[[:space:]]*=[[:space:]]*"\(.*\)"/\1/p' rust-toolchain.toml | head -n 1)"
+          rustup toolchain install "${TOOLCHAIN:-stable}" --profile minimal \
+            --component rustfmt --component clippy
+          rustc --version
+          cargo --version
+
+      - name: Cache cargo & target
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.os }}
+
+      # Windows 侧同样走 bash（Git for Windows 自带），脚本只有一份，
+      # 避免 macOS / Windows 两套打包逻辑漂移。
+      - name: Package plugin zip
+        shell: bash
+        run: bash scripts/package.sh
+
+      - name: Upload package artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: plugin-${{ matrix.os }}
+          path: |
+            dist/*.zip
+            dist/*.sha256
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: package
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download package artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      # 用 gh CLI 而不是第三方 release action：tag 重跑时可幂等覆盖（--clobber），
+      # 且不引入额外的 action 供应链。
+      - name: Create or update release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          ls -l dist
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" dist/* --clobber
+          else
+            gh release create "${TAG}" dist/* \
+              --title "melody.agents ${TAG}" \
+              --generate-notes
+          fi
