@@ -11,7 +11,7 @@
 //! | 实时 Diff | [`GitRepo::diff_worktree`] / [`GitRepo::diff_staged`] / [`GitRepo::diff_against`] |
 //! | 并排视图 | [`FileDiff::to_side_by_side`] |
 //! | 冲突块写回 | [`GitRepo::conflict_hunks`] / [`GitRepo::resolve_hunk`] |
-//! | 四家托管平台 | [`forge::ForgeClient`] + `GitHubClient` / `GitLabClient` / `GiteaClient` |
+//! | 四家托管平台 | [`forge::ForgeClient`] + `GitHubClient` / `GitLabClient` / `GiteaClient`（Issue、PR、PR 文件列表、CI、合并） |
 //!
 //! # 设计红线
 //!
@@ -66,9 +66,10 @@ pub use diff::{parse_unified_diff, DiffLine, DiffLineKind, DiffStatus, FileDiff,
 pub use error::{GitError, GitErrorKind, GitResult};
 pub use forge::{
     gitea::GiteaClient, github::GitHubClient, gitlab::GitLabClient, to_todo, CheckRun, CheckState,
-    CheckSummary, ForgeClient, ForgeConfig, ForgeKind, HttpMethod, HttpRequest, HttpResponse,
-    HttpTransport, Issue, IssueDraft, IssueFilter, ItemState, MergeMethod, MergeResult,
-    PullRequest, StateFilter, TodoDraft, UreqTransport,
+    CheckSummary, FileChange, ForgeClient, ForgeConfig, ForgeKind, HttpMethod, HttpRequest,
+    HttpResponse, HttpTransport, Issue, IssueDraft, IssueFilter, ItemState, MergeMethod,
+    MergeResult, PullRequest, StateFilter, TodoDraft, UreqTransport, DEFAULT_PER_PAGE,
+    FILE_PAGE_SIZE, MAX_PATCH_BYTES, MAX_PULL_REQUEST_FILES,
 };
 pub use repo::{Branch, CommitInfo, GitRepo};
 pub use runner::{

@@ -123,6 +123,8 @@ fn execute_run(
         agent: options.agent.clone(),
         workspace: options.workspace.clone(),
         model: options.model.clone(),
+        // CLI 是用户直接发起的任务，没有父任务（深度 0）。
+        parent_task_id: None,
     };
     let backend = SocketBackend::new(globals.bridge_config());
     let timeout = globals.timeout_for(DEFAULT_DELEGATE_TIMEOUT);

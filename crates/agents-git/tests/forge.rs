@@ -4,9 +4,12 @@
 
 mod common;
 
+use std::cell::Cell;
+
 use agents_git::{
-    to_todo, CheckState, ForgeClient, ForgeConfig, ForgeKind, GitHubClient, GitLabClient,
-    GiteaClient, Issue, IssueDraft, IssueFilter, ItemState, MergeMethod, StateFilter,
+    to_todo, CheckRun, CheckState, FileChange, ForgeClient, ForgeConfig, ForgeKind, GitError,
+    GitHubClient, GitLabClient, GitResult, GiteaClient, Issue, IssueDraft, IssueFilter, ItemState,
+    MergeMethod, MergeResult, PullRequest, StateFilter, MAX_PATCH_BYTES,
 };
 use common::{FakeResponse, FakeServer, TestResult};
 use serde_json::Value;
@@ -221,6 +224,129 @@ fn github_create_issue_posts_the_draft() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn github_pull_request_files_parse_fields_and_truncate_patch() -> TestResult {
+    // 一份 ASCII 超长补丁（验证前缀保留与截断位置），一份中文补丁（验证 UTF-8 边界）。
+    let huge = format!("HEAD{}TAIL", "a".repeat(5000));
+    let chinese = "中".repeat(2000);
+    let body = format!(
+        r#"[{{"filename":"src/main.rs","status":"modified","additions":12,"deletions":3,"patch":"@@ -1,2 +1,2 @@\n-旧行\n+新行"}},
+            {{"filename":"src/new.rs","previous_filename":"src/old.rs","status":"renamed","additions":0,"deletions":0}},
+            {{"filename":"docs/长文.md","status":"added","additions":2000,"deletions":0,"patch":"{chinese}"}},
+            {{"filename":"big.txt","status":"modified","additions":5000,"deletions":0,"patch":"{huge}"}}]"#
+    );
+    let server = FakeServer::start(vec![FakeResponse::json(&body)])?;
+    let client = GitHubClient::new(ForgeConfig::new(&server.base_url, "o", "r", "t")?);
+
+    let files = client.pull_request_files(42)?;
+    assert_eq!(files.len(), 4);
+
+    let modified = files.first().ok_or("缺少第一个文件")?;
+    assert_eq!(modified.path, "src/main.rs");
+    assert_eq!(modified.old_path, None);
+    assert_eq!(modified.status, "modified");
+    assert_eq!(modified.additions, 12);
+    assert_eq!(modified.deletions, 3);
+    let patch = modified.patch.as_deref().ok_or("缺少补丁")?;
+    assert!(patch.contains("旧行"), "实际补丁：{patch}");
+
+    let renamed = files.get(1).ok_or("缺少重命名文件")?;
+    assert_eq!(renamed.path, "src/new.rs");
+    assert_eq!(renamed.old_path.as_deref(), Some("src/old.rs"));
+    assert_eq!(renamed.status, "renamed");
+    assert_eq!(renamed.patch, None);
+
+    let chinese_patch = files
+        .get(2)
+        .and_then(|file| file.patch.as_deref())
+        .ok_or("缺少中文补丁")?;
+    assert!(chinese_patch.len() <= MAX_PATCH_BYTES);
+    assert_eq!(chinese_patch.len(), 4095, "4096 不是 3 的倍数，边界要回退");
+    assert!(chinese_patch.chars().all(|ch| ch == '中'));
+
+    let huge_patch = files
+        .get(3)
+        .and_then(|file| file.patch.as_deref())
+        .ok_or("缺少超长补丁")?;
+    assert_eq!(huge_patch.len(), MAX_PATCH_BYTES);
+    assert!(huge_patch.starts_with("HEAD"));
+    assert!(!huge_patch.contains("TAIL"), "截断后不该保留尾部");
+
+    let requests = server.finish()?;
+    assert_eq!(requests.len(), 1, "不满一页就不要再翻页");
+    let request = requests.first().ok_or("缺少请求")?;
+    assert_eq!(request.path(), "/repos/o/r/pulls/42/files");
+    assert_eq!(request.query_value("per_page").as_deref(), Some("100"));
+    assert_eq!(request.query_value("page").as_deref(), Some("1"));
+    assert_eq!(request.header("Authorization"), Some("Bearer t"));
+    Ok(())
+}
+
+#[test]
+fn github_pull_request_files_merge_pages_up_to_the_cap() -> TestResult {
+    let server = FakeServer::start(vec![
+        FakeResponse::json(&github_files_page(0, 100)),
+        FakeResponse::json(&github_files_page(100, 100)),
+        FakeResponse::json(&github_files_page(200, 100)),
+    ])?;
+    let client = GitHubClient::new(ForgeConfig::new(&server.base_url, "o", "r", "t")?);
+
+    let files = client.pull_request_files(7)?;
+    assert_eq!(files.len(), 300, "三页各 100 条应全部合并");
+    assert_eq!(
+        files.first().map(|file| file.path.as_str()),
+        Some("src/f0.rs")
+    );
+    assert_eq!(
+        files.last().map(|file| file.path.as_str()),
+        Some("src/f299.rs")
+    );
+
+    let requests = server.finish()?;
+    assert_eq!(requests.len(), 3, "到 300 条后必须停止翻页");
+    let pages: Vec<Option<String>> = requests
+        .iter()
+        .map(|request| request.query_value("page"))
+        .collect();
+    assert_eq!(
+        pages,
+        vec![
+            Some("1".to_string()),
+            Some("2".to_string()),
+            Some("3".to_string())
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn github_pull_request_files_map_not_found() -> TestResult {
+    let server = FakeServer::start(vec![FakeResponse::status(
+        404,
+        r#"{"message":"Not Found"}"#,
+    )])?;
+    let client = GitHubClient::new(ForgeConfig::new(&server.base_url, "o", "r", "t")?);
+
+    let result = client
+        .pull_request_files(404)
+        .map(|_| ())
+        .map_err(|error| error.kind());
+    assert_eq!(result, Err(agents_git::GitErrorKind::NotFound));
+    Ok(())
+}
+
+/// 生成一页 GitHub `/files` 响应（`count` 条）。
+fn github_files_page(start: usize, count: usize) -> String {
+    let items: Vec<String> = (start..start + count)
+        .map(|index| {
+            format!(
+                r#"{{"filename":"src/f{index}.rs","status":"modified","additions":1,"deletions":0,"patch":"@@ -1 +1 @@"}}"#
+            )
+        })
+        .collect();
+    format!("[{}]", items.join(","))
+}
+
 // ── GitLab ──────────────────────────────────────────────────────────────────
 
 #[test]
@@ -340,6 +466,72 @@ fn gitlab_rebase_merge_is_reported_as_unsupported() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn gitlab_pull_request_files_derive_status_and_paths() -> TestResult {
+    let body = r#"{"changes":[
+        {"old_path":"src/new.rs","new_path":"src/new.rs","new_file":true,"deleted_file":false,"renamed_file":false,"diff":"+新增一行"},
+        {"old_path":"src/gone.rs","new_path":"src/gone.rs","new_file":false,"deleted_file":true,"renamed_file":false,"diff":"-删除一行"},
+        {"old_path":"src/old.rs","new_path":"src/renamed.rs","new_file":false,"deleted_file":false,"renamed_file":true,"diff":"@@ -1 +1 @@"},
+        {"old_path":"src/b.rs","new_path":"src/b.rs","new_file":false,"deleted_file":false,"renamed_file":false,"diff":""}
+    ]}"#;
+    let server = FakeServer::start(vec![FakeResponse::json(body)])?;
+    let client = GitLabClient::new(ForgeConfig::new(
+        &server.base_url,
+        "group/sub",
+        "demo",
+        "t",
+    )?);
+
+    let files = client.pull_request_files(7)?;
+    assert_eq!(files.len(), 4);
+
+    let added = files.first().ok_or("缺少新增文件")?;
+    assert_eq!(added.path, "src/new.rs");
+    assert_eq!(added.status, "added");
+    assert_eq!(added.old_path, None);
+    assert_eq!(added.additions, 0, "GitLab 的 changes 不提供行数");
+
+    let removed = files.get(1).ok_or("缺少删除文件")?;
+    assert_eq!(removed.status, "removed");
+    assert_eq!(removed.old_path, None, "未重命名不该上报旧路径");
+
+    let renamed = files.get(2).ok_or("缺少重命名文件")?;
+    assert_eq!(renamed.path, "src/renamed.rs");
+    assert_eq!(renamed.status, "renamed");
+    assert_eq!(renamed.old_path.as_deref(), Some("src/old.rs"));
+    assert_eq!(renamed.patch.as_deref(), Some("@@ -1 +1 @@"));
+
+    let modified = files.get(3).ok_or("缺少修改文件")?;
+    assert_eq!(modified.status, "modified");
+    assert_eq!(modified.patch, None, "空 diff 应归一成 None");
+
+    let requests = server.finish()?;
+    assert_eq!(requests.len(), 1, "GitLab 的 changes 接口不分页");
+    let request = requests.first().ok_or("缺少请求")?;
+    assert_eq!(
+        request.path(),
+        "/api/v4/projects/group%2Fsub%2Fdemo/merge_requests/7/changes"
+    );
+    assert_eq!(request.header("PRIVATE-TOKEN"), Some("t"));
+    Ok(())
+}
+
+#[test]
+fn gitlab_pull_request_files_map_unauthorized() -> TestResult {
+    let server = FakeServer::start(vec![FakeResponse::status(
+        401,
+        r#"{"message":"401 Unauthorized"}"#,
+    )])?;
+    let client = GitLabClient::new(ForgeConfig::new(&server.base_url, "g", "p", "bad")?);
+
+    let result = client
+        .pull_request_files(1)
+        .map(|_| ())
+        .map_err(|error| error.kind());
+    assert_eq!(result, Err(agents_git::GitErrorKind::Unauthorized));
+    Ok(())
+}
+
 // ── Gitea / Forgejo ─────────────────────────────────────────────────────────
 
 #[test]
@@ -417,11 +609,311 @@ fn gitea_create_issue_resolves_label_names_to_ids() -> TestResult {
 }
 
 #[test]
+fn gitea_pull_request_files_paginate_and_parse() -> TestResult {
+    let huge = "b".repeat(5000);
+    let second_page = format!(
+        r#"[{{"filename":"src/renamed.rs","previous_filename":"src/old.rs","status":"renamed","additions":4,"deletions":1,"patch":"@@ -1 +1 @@"}},
+            {{"filename":"src/big.rs","status":"modified","additions":9000,"deletions":0,"patch":"{huge}"}}]"#
+    );
+    let server = FakeServer::start(vec![
+        FakeResponse::json(&gitea_files_page(0, 100)),
+        FakeResponse::json(&second_page),
+    ])?;
+    let client = GiteaClient::new(ForgeConfig::new(&server.base_url, "o", "r", "t")?);
+
+    let files = client.pull_request_files(3)?;
+    assert_eq!(files.len(), 102, "两页应合并");
+
+    let renamed = files.get(100).ok_or("缺少重命名文件")?;
+    assert_eq!(renamed.path, "src/renamed.rs");
+    assert_eq!(renamed.old_path.as_deref(), Some("src/old.rs"));
+    assert_eq!(renamed.status, "renamed");
+    assert_eq!(renamed.additions, 4);
+    assert_eq!(renamed.deletions, 1);
+
+    let big = files.get(101).ok_or("缺少超长补丁文件")?;
+    let patch = big.patch.as_deref().ok_or("缺少补丁")?;
+    assert_eq!(patch.len(), MAX_PATCH_BYTES, "Gitea 的补丁同样截到 4 KiB");
+
+    let requests = server.finish()?;
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        requests.first().map(|r| r.path().to_string()),
+        Some("/api/v1/repos/o/r/pulls/3/files".to_string())
+    );
+    assert_eq!(
+        requests.first().and_then(|r| r.query_value("limit")),
+        Some("100".to_string())
+    );
+    assert_eq!(
+        requests.first().and_then(|r| r.query_value("page")),
+        Some("1".to_string())
+    );
+    assert_eq!(
+        requests.get(1).and_then(|r| r.query_value("page")),
+        Some("2".to_string())
+    );
+    Ok(())
+}
+
+#[test]
+fn gitea_pull_request_files_map_not_found() -> TestResult {
+    let server = FakeServer::start(vec![FakeResponse::status(
+        404,
+        r#"{"message":"Not Found"}"#,
+    )])?;
+    let client = GiteaClient::new(ForgeConfig::new(&server.base_url, "o", "r", "t")?);
+
+    let result = client
+        .pull_request_files(99)
+        .map(|_| ())
+        .map_err(|error| error.kind());
+    assert_eq!(result, Err(agents_git::GitErrorKind::NotFound));
+    Ok(())
+}
+
+#[test]
+fn forgejo_pull_request_files_use_the_same_api() -> TestResult {
+    let body = r#"[{"filename":"README.md","status":"modified","additions":1,"deletions":0,"patch":"@@ -1 +1 @@"}]"#;
+    let server = FakeServer::start(vec![FakeResponse::json(body)])?;
+    let config = ForgeConfig::new(&server.base_url, "o", "r", "t")?;
+    let client = GiteaClient::forgejo(config);
+
+    assert_eq!(client.kind(), ForgeKind::Forgejo);
+    let files = client.pull_request_files(5)?;
+    assert_eq!(files.len(), 1);
+
+    let requests = server.finish()?;
+    let request = requests.first().ok_or("缺少请求")?;
+    assert_eq!(request.path(), "/api/v1/repos/o/r/pulls/5/files");
+    Ok(())
+}
+
+/// 生成一页 Gitea `/files` 响应（`count` 条）。
+fn gitea_files_page(start: usize, count: usize) -> String {
+    let items: Vec<String> = (start..start + count)
+        .map(|index| {
+            format!(
+                r#"{{"filename":"src/g{index}.rs","status":"modified","additions":1,"deletions":0,"patch":"@@ -1 +1 @@"}}"#
+            )
+        })
+        .collect();
+    format!("[{}]", items.join(","))
+}
+
+#[test]
 fn forgejo_client_reports_its_own_kind() -> TestResult {
     let config = ForgeConfig::new("https://codeberg.org", "o", "r", "t")?;
     let client = GiteaClient::forgejo(config);
     assert_eq!(client.kind(), ForgeKind::Forgejo);
     assert_eq!(client.config().base_url, "https://codeberg.org/api/v1");
+    Ok(())
+}
+
+// ── 分页 / 筛选参数 ─────────────────────────────────────────────────────────
+
+#[test]
+fn github_issue_filters_encode_labels_and_pages() -> TestResult {
+    let server = FakeServer::start(vec![FakeResponse::json("[]")])?;
+    let client = GitHubClient::new(ForgeConfig::new(&server.base_url, "o", "r", "t")?);
+    let filter = IssueFilter {
+        state: StateFilter::Closed,
+        labels: vec!["bug".to_string(), "docs".to_string()],
+        page: 3,
+        per_page: 12,
+        ..IssueFilter::default()
+    };
+    let issues = client.list_issues(&filter)?;
+    assert!(issues.is_empty());
+
+    let requests = server.finish()?;
+    let request = requests.first().ok_or("缺少请求")?;
+    assert_eq!(request.path(), "/repos/o/r/issues");
+    assert_eq!(request.query_value("state").as_deref(), Some("closed"));
+    assert_eq!(request.query_value("labels").as_deref(), Some("bug,docs"));
+    assert_eq!(request.query_value("page").as_deref(), Some("3"));
+    assert_eq!(request.query_value("per_page").as_deref(), Some("12"));
+    Ok(())
+}
+
+#[test]
+fn gitlab_issue_filters_encode_labels_and_pages() -> TestResult {
+    let server = FakeServer::start(vec![FakeResponse::json("[]")])?;
+    let client = GitLabClient::new(ForgeConfig::new(&server.base_url, "g", "p", "t")?);
+    let filter = IssueFilter {
+        state: StateFilter::All,
+        labels: vec!["bug".to_string(), "docs".to_string()],
+        page: 4,
+        per_page: 25,
+        ..IssueFilter::default()
+    };
+    client.list_issues(&filter)?;
+
+    let requests = server.finish()?;
+    let request = requests.first().ok_or("缺少请求")?;
+    assert_eq!(request.query_value("labels").as_deref(), Some("bug,docs"));
+    assert_eq!(request.query_value("page").as_deref(), Some("4"));
+    assert_eq!(request.query_value("per_page").as_deref(), Some("25"));
+    assert_eq!(request.query_value("state").as_deref(), Some("all"));
+    Ok(())
+}
+
+#[test]
+fn gitea_issue_filters_encode_labels_and_pages() -> TestResult {
+    let server = FakeServer::start(vec![FakeResponse::json("[]")])?;
+    let client = GiteaClient::new(ForgeConfig::new(&server.base_url, "o", "r", "t")?);
+    let filter = IssueFilter {
+        state: StateFilter::Open,
+        labels: vec!["bug".to_string(), "docs".to_string()],
+        page: 5,
+        per_page: 20,
+        ..IssueFilter::default()
+    };
+    client.list_issues(&filter)?;
+
+    let requests = server.finish()?;
+    let request = requests.first().ok_or("缺少请求")?;
+    assert_eq!(request.query_value("labels").as_deref(), Some("bug,docs"));
+    assert_eq!(request.query_value("page").as_deref(), Some("5"));
+    // Gitea 的页大小参数叫 `limit`，其余两家叫 `per_page`。
+    assert_eq!(request.query_value("limit").as_deref(), Some("20"));
+    assert_eq!(request.query_value("per_page"), None);
+    Ok(())
+}
+
+#[test]
+fn github_pull_request_pages_pass_page_and_per_page() -> TestResult {
+    let server = FakeServer::start(vec![FakeResponse::json("[]")])?;
+    let client = GitHubClient::new(ForgeConfig::new(&server.base_url, "o", "r", "t")?);
+    client.list_pull_requests_page(StateFilter::All, 2, 50)?;
+
+    let requests = server.finish()?;
+    let request = requests.first().ok_or("缺少请求")?;
+    assert_eq!(request.path(), "/repos/o/r/pulls");
+    assert_eq!(request.query_value("state").as_deref(), Some("all"));
+    assert_eq!(request.query_value("page").as_deref(), Some("2"));
+    assert_eq!(request.query_value("per_page").as_deref(), Some("50"));
+    Ok(())
+}
+
+#[test]
+fn gitlab_pull_request_pages_pass_page_and_per_page() -> TestResult {
+    let server = FakeServer::start(vec![FakeResponse::json("[]")])?;
+    let client = GitLabClient::new(ForgeConfig::new(&server.base_url, "g", "p", "t")?);
+    client.list_pull_requests_page(StateFilter::Open, 3, 40)?;
+
+    let requests = server.finish()?;
+    let request = requests.first().ok_or("缺少请求")?;
+    assert_eq!(request.path(), "/api/v4/projects/g%2Fp/merge_requests");
+    assert_eq!(request.query_value("state").as_deref(), Some("opened"));
+    assert_eq!(request.query_value("page").as_deref(), Some("3"));
+    assert_eq!(request.query_value("per_page").as_deref(), Some("40"));
+    Ok(())
+}
+
+#[test]
+fn gitea_pull_request_pages_pass_page_and_limit() -> TestResult {
+    let server = FakeServer::start(vec![FakeResponse::json("[]")])?;
+    let client = GiteaClient::new(ForgeConfig::new(&server.base_url, "o", "r", "t")?);
+    client.list_pull_requests_page(StateFilter::Closed, 6, 10)?;
+
+    let requests = server.finish()?;
+    let request = requests.first().ok_or("缺少请求")?;
+    assert_eq!(request.path(), "/api/v1/repos/o/r/pulls");
+    assert_eq!(request.query_value("state").as_deref(), Some("closed"));
+    assert_eq!(request.query_value("page").as_deref(), Some("6"));
+    assert_eq!(request.query_value("limit").as_deref(), Some("10"));
+    Ok(())
+}
+
+#[test]
+fn pagination_parameters_are_validated_before_any_request() -> TestResult {
+    let server = FakeServer::start(vec![])?;
+    let client = GitHubClient::new(ForgeConfig::new(&server.base_url, "o", "r", "t")?);
+
+    for (page, per_page) in [(0u32, 30u32), (1, 0), (1, 101)] {
+        let result = client
+            .list_pull_requests_page(StateFilter::Open, page, per_page)
+            .map(|_| ())
+            .map_err(|error| error.kind());
+        assert_eq!(
+            result,
+            Err(agents_git::GitErrorKind::InvalidArgument),
+            "page={page} per_page={per_page}"
+        );
+    }
+    let filter = IssueFilter {
+        page: 0,
+        ..IssueFilter::default()
+    };
+    let result = client
+        .list_issues(&filter)
+        .map(|_| ())
+        .map_err(|error| error.kind());
+    assert_eq!(result, Err(agents_git::GitErrorKind::InvalidArgument));
+
+    let requests = server.finish()?;
+    assert!(requests.is_empty(), "参数不合法时不该发出请求");
+    Ok(())
+}
+
+/// 只实现必需方法的测试桩：验证 trait 的默认实现。
+struct StubClient {
+    last_page: Cell<Option<(u32, u32)>>,
+}
+
+impl ForgeClient for StubClient {
+    fn kind(&self) -> ForgeKind {
+        ForgeKind::GitHub
+    }
+
+    fn list_issues(&self, _filter: &IssueFilter) -> GitResult<Vec<Issue>> {
+        Ok(Vec::new())
+    }
+
+    fn list_pull_requests_page(
+        &self,
+        _state: StateFilter,
+        page: u32,
+        per_page: u32,
+    ) -> GitResult<Vec<PullRequest>> {
+        self.last_page.set(Some((page, per_page)));
+        Ok(Vec::new())
+    }
+
+    fn checks(&self, _number: u64) -> GitResult<Vec<CheckRun>> {
+        Err(stub_unsupported())
+    }
+
+    fn merge_pull_request(&self, _number: u64, _method: MergeMethod) -> GitResult<MergeResult> {
+        Err(stub_unsupported())
+    }
+
+    fn create_issue(&self, _draft: &IssueDraft) -> GitResult<Issue> {
+        Err(stub_unsupported())
+    }
+}
+
+fn stub_unsupported() -> GitError {
+    GitError::Unsupported {
+        feature: "测试桩未实现".to_string(),
+    }
+}
+
+#[test]
+fn default_trait_methods_forward_pagination_and_reject_files() -> TestResult {
+    let client = StubClient {
+        last_page: Cell::new(None),
+    };
+    client.list_pull_requests(StateFilter::Open)?;
+    assert_eq!(client.last_page.get(), Some((1, 30)));
+
+    let result: GitResult<Vec<FileChange>> = client.pull_request_files(9);
+    assert_eq!(
+        result.map(|_| ()).map_err(|error| error.kind()),
+        Err(agents_git::GitErrorKind::Unsupported),
+        "默认实现必须明确报「不支持」，不能假装空列表"
+    );
     Ok(())
 }
 

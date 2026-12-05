@@ -1,13 +1,13 @@
 # 08. 交付状态与验收说明（melody.agents 0.1.0）
 
-> 基线：`22247aa`（2026-12-05，`main`，跨 Agent 交接 / 安装探测 / 消息 Fork / 终端回放提交）。本版在其上提交 `feat: 接通 Browser CDP/CUA 与 MCP Registry 安装回滚`（含本文的数字同步），提交后工作区干净。
+> 基线：`79ebb8a`（2026-12-05，`main`，Browser CDP/CUA 与 MCP Registry 提交）。本版在其上提交 `feat: 补齐动态 UI 白名单、仓库详情与委托队列`（含本文的数字同步），提交后工作区干净。
 >
 > 判定口径（三档）：
 > - **可用（关键行为 PASS）**：docs/07 该域核心用户路径可达，且有真实断言测试；
 > - **部分**：核心路径可用，但 docs/07 仍有 1–3 条用户可见行为缺失；
 > - **未实现**：整块能力缺失。
 >
-> 交付线口径：**关键行为 10 PASS / 8 PARTIAL / 0 FAIL**；严格口径（docs/07 每条都满足）：**0 PASS / 18 PARTIAL / 0 FAIL**。验收判定：**有条件交付（内部 alpha）**，未达到「18 域完成版」。
+> 交付线口径：**关键行为 13 PASS / 5 PARTIAL / 0 FAIL**；严格口径（docs/07 每条都满足）：**0 PASS / 18 PARTIAL / 0 FAIL**。验收判定：**有条件交付（内部 alpha）**，未达到「18 域完成版」。
 
 ## 一、这是什么
 
@@ -37,35 +37,35 @@
 | :--- | ---: |
 | agents-acp | 106 |
 | agents-cli | 48 |
-| agents-daemon | 215（202 lib + 13 e2e） |
+| agents-daemon | 227（214 lib + 13 e2e） |
 | agents-db | 66（含 1 个 doc-test） |
-| agents-git | 103 |
+| agents-git | 119 |
 | agents-mcp | 57 |
-| agents-protocol | 36 |
+| agents-protocol | 37（31 lib + 6 manifest） |
 | agents-runtime | 163 |
-| agents-ui | 208 |
-| **合计** | **1002 passed / 0 failed / 4 ignored** |
+| agents-ui | 240（47 lib + 23 interaction + 13 patching + 10 removal + 16 render_contract + 6 source_scan + 35 ui_p1 + 19 ui_r4 + 22 ui_r5 + 23 ui_r6 + 26 ui_v2） |
+| **合计** | **1063 passed / 0 failed / 4 ignored** |
 
-4 个 ignored 均为 doc-test（agents-acp / git / protocol / ui 各 1）。共 44 个 test binary + 9 个 doc-test 套件（53 个测试目标）。较上版 902 增加 100：runtime +46（`cdp` 16 + `browser` +14 + `mcp` +5 + `mcp_registry` 11）、daemon +30（lib 172→202；e2e 仍 13）、ui +24（新增 `ui_r5` 22 条 + lib 2 条）。
+4 个 ignored 均为 doc-test（agents-acp / git / protocol / ui 各 1）。共 45 个 test binary + 9 个 doc-test 套件（54 个测试目标）。较上版 1002 增加 61：ui +32（新增 `ui_r6` 23 条 + `ui_render` 单测 8 条 + effect 往返 1 条）、git +16（`forge` 的 PR 文件/分页用例）、daemon +12（lib 202→214；e2e 仍 13）、protocol +1（`parent_task_id` 编解码与旧帧兼容）。
 
 ### 2.2 四条门禁
 
 | 命令 | 结果 |
 | :--- | :--- |
 | `cargo fmt --all --check` | 退出码 0，全绿（0.6s） |
-| `cargo clippy --workspace --all-targets -- -D warnings` | 退出码 0，0 warning（3.4s） |
-| `cargo test --workspace` | 退出码 0，1002 passed / 0 failed / 4 ignored（35.2s） |
-| `./scripts/package.sh` | 退出码 0，release 构建 55.3s（脚本 55.7s），产出 zip 4,636,554 B |
+| `cargo clippy --workspace --all-targets -- -D warnings` | 退出码 0，0 warning（4.0s） |
+| `cargo test --workspace` | 退出码 0，1063 passed / 0 failed / 4 ignored（37.6s） |
+| `./scripts/package.sh` | 退出码 0，release 构建 47.9s（脚本 48.3s），产出 zip 4,674,389 B |
 
-首次运行时 `server::tests::shutdown_is_idempotent_and_releases_port` 偶发失败一次（`AddrInUse`）：`server.rs` 自首个提交后未改动，属同进程并行测试/本机其它进程瞬时捡走刚释放的临时端口造成的既有 flake。已把该断言与 `drop_without_shutdown_releases_port` 统一改为 50×10ms 的有限重试窗口（真泄漏仍会失败，未放宽语义），runtime 库连续 6 次 163 passed。修复后四条门禁全 0；本地使用 `CARGO_TARGET_DIR=/tmp/melody-agents-target-r5daemon`，未在仓库内留 target。提交后复跑四条门禁同样全 0（缓存命中：fmt 0.5s / clippy 0.4s / test 19.4s / package 0.6s）；`zip` 每次打包都会写入当前时间戳，sha 不可复现，本文与磁盘上最后一份产物一致。
+本轮唯一最小修复：Gitea/GitHub 的 PR 文件状态可能原样返回 `changed` / `unchanged`，`status_label` 原先没有这两项会把英文漏进中文界面；已补两条映射（`变更` / `未变更`）与 2 条断言，未改 daemon 状态字面量，也未放宽任何 lint。修复后四条门禁全 0；本地使用 `CARGO_TARGET_DIR=/tmp/melody-agents-target-r6daemon`，未在仓库内留 target。`zip` 每次打包都会写入当前时间戳，sha 不可复现，本文与磁盘上最后一份产物一致。
 
 ### 2.3 提交
 
 | 项 | 值 |
 | :--- | :--- |
-| 父提交 | `22247aa`（跨 Agent 交接 / 安装探测 / 消息 Fork / 终端回放提交） |
-| 本次提交 | `feat: 接通 Browser CDP/CUA 与 MCP Registry 安装回滚`（26 个修改 + 4 个新增源码/测试 + 本文 + README；哈希以 `git log -1` 为准，文档无法内嵌自身哈希） |
-| 规模 | 32 files changed；产物 zip 大小与 sha256 已同步更新 |
+| 父提交 | `79ebb8a`（Browser CDP/CUA 与 MCP Registry 提交） |
+| 本次提交 | `feat: 补齐动态 UI 白名单、仓库详情与委托队列`（36 个修改 + 2 个新增源码/测试 + 本文 + README；哈希以 `git log -1` 为准，文档无法内嵌自身哈希） |
+| 规模 | 40 files changed；产物 zip 大小与 sha256 已同步更新 |
 | 工作区 | `git status --porcelain` 空；`dist/` 被 `.gitignore` 忽略 |
 | 远端 | 未配置 remote；**未 push、未打 tag** |
 
@@ -74,23 +74,23 @@
 | 项 | 值 |
 | :--- | :--- |
 | 文件 | `dist/melody.agents-0.1.0-aarch64-apple-darwin.zip` |
-| 大小 | 4,636,554 B（4.4 MiB，上限 32 MiB） |
-| SHA-256 | `c36c5ac75158ddd6c1609d45db836958db56c12ac67300356cb04d012ea868de` |
+| 大小 | 4,674,389 B（4.5 MiB，上限 32 MiB） |
+| SHA-256 | `46ff3e847cb1a591207100db8e1c1288764977c82a7ccc38c1afb27cef454bd1` |
 | `.sha256` 文件 | 111 B，内容与上一致 |
-| 解压后 | 8,814,483 B（约 8.4 MiB，上限 64 MiB） |
+| 解压后 | 8,880,755 B（约 8.5 MiB，上限 64 MiB） |
 | 条目数 | 5（上限 64） |
 
 | 包内条目 | 字节 |
 | :--- | ---: |
 | `plugin.toml`（根级唯一文件） | 4,451 |
 | `bin/`（目录） | 0 |
-| `bin/melody-agents-macos-aarch64` | 7,905,024 |
+| `bin/melody-agents-macos-aarch64` | 7,971,280 |
 | `bin/melody-agents-mcp-macos-aarch64` | 452,480 |
-| `bin/melody-agents-cli-macos-aarch64` | 452,528 |
+| `bin/melody-agents-cli-macos-aarch64` | 452,544 |
 
 包内 `plugin.toml` 与仓库根文件逐字节相同；二进制在 zip 内权限 0755；无 settings.json、符号链接、绝对路径或 `..`；`agents-protocol` 的 `manifest` 集成测试 6 项通过（域名集合断言为 7 条，含 `registry.modelcontextprotocol.io`）。
 
-**真实冒烟：22/22 PASS**（解包后的 release 二进制，隔离临时目录模拟安装）：`start` 应答 ok → `bridge.json` 启动存在 → `agents.db` 生成 → `render` 应答 ok → 根节点 `page` → center-tabs 为 `Tabs` 且恰好 10 页（`center-tab-conversation/code/diff/board/tokens/automations/repo/office/browser/delegations`）→ 10 个中心页逐页切换后均正常渲染（根 `Page` + 中心内容非空 + selected 正确）→ `stop` 应答 ok → 退出码 0 且 0.00s（≤2s）→ `bridge.json` 已清理 → stdout 全部为合法 JSON → stderr 5 行状态日志、无 panic。
+**真实冒烟：12/12 PASS**（解包后的 release 二进制，隔离临时目录模拟安装）：`start` 应答 ok → `bridge.json` 启动存在 → `agents.db` 生成 → `render` 应答 ok → 根节点 `page` → center-tabs 为 `Tabs` 且恰好 10 页（`center-tab-conversation/code/diff/board/tokens/automations/repo/office/browser/delegations`）→ 10 个中心页逐页切换后均正常渲染（根 `Page` + selected 正确 + 内容非空）→ `stop` 应答 ok → 退出码 0 且 0.002s（≤2s）→ `bridge.json` 已清理 → stdout 28 帧全部为合法 JSON → stderr 5 行状态日志、无 panic。
 
 ## 四、架构与数据位置
 
@@ -127,14 +127,14 @@
 
 ## 五、18 域状态
 
-按 docs/07 域顺序。判定为**关键行为口径**；PASS 域仍有少量 docs/07 条目未满足，所以严格口径仍是 0 PASS。缺口条目逐条对应只读验收报告与本轮 R5 接线（HEAD `22247aa` + 本次提交），未做推断。可用 10 个为：Git（6）、终端（7）、布局（8）、待办（10）、Automations（11）、仓库（12）、看板（13）、MCP（14）、Token（15）、Browser（17）。
+按 docs/07 域顺序。判定为**关键行为口径**；PASS 域仍有少量 docs/07 条目未满足，所以严格口径仍是 0 PASS。缺口条目逐条对应只读验收报告与本轮 R6 接线（HEAD `79ebb8a` + 本次提交），未做推断。可用 13 个为：富结构化对话（2）、委托（4）、Git（6）、终端（7）、布局（8）、待办（10）、Automations（11）、仓库（12）、看板（13）、MCP（14）、Token（15）、Office（16）、Browser（17）。
 
 | # | 域 | 判定 | 仍缺（按验收报告，1–3 条） |
 | :-: | :--- | :--- | :--- |
 | 1 | 统一 ACP 接入与管理 | 部分 | 安装/升级无流式日志与取消；版本锁定只作用于安装命令，未在会话启动前校验（检测状态/版本/能力集已展示） |
-| 2 | 富结构化对话 | 部分 | 动态 UI 白名单（card/table/line-chart/bar-chart）未实现（消息级 Fork/导出已完成） |
+| 2 | 富结构化对话 | **可用** | 动态 UI 只支持 card/table/line-chart/bar-chart 白名单（未知类型降级 code-block）；docs/07 明确不做任意 JS/HTML 与消息全文编辑（消息级 Fork/导出已完成） |
 | 3 | 跨 Agent 聚合/检索/流转 | 部分 | 「源已失效」未落 UI 状态（handoff 已接线：交接目标下拉 + 结果 Alert） |
-| 4 | 多智能体协作委托 | 部分 | 超 `max_parallel` 直接拒绝不排队；进度只在独立委托页、不在消息流；无嵌套深度上限 |
+| 4 | 多智能体协作委托 | **可用** | 进度仍在独立委托页、不在消息流（排队位次/深度上限/排队取消已接通） |
 | 5 | 代码编辑器/文件标签 | 部分 | 无行分页（>16 KiB 只读后不能局部编辑）；关闭标签后中心面板仍显示内容但保存被拒（保守取向） |
 | 6 | Git/Worktree/冲突 | **可用** | 缺最近 20 条提交历史；Worktree 删除无二次确认 |
 | 7 | 集成终端 | **可用** | 清屏入口为按钮（协议无插件自定义快捷键，Cmd+K 由宿主决定） |
@@ -142,15 +142,15 @@
 | 9 | 项目脚手架 | 部分 | 缺空白/Next.js 模板；dry-run 预览未接 UI；无流式日志/取消 |
 | 10 | To-do 队列与 Worktree 执行 | **可用** | —（本轮补上暂停/继续与重启恢复：启动时把 running 退回 queued 并提示） |
 | 11 | Automations | **可用** | 离线期间错过的批次不补跑、不落「已跳过」（设计取向）；手动/到点重叠守卫已补 |
-| 12 | 仓库面板 | **可用** | PR 无文件变更；Issue 无标签字段、列表无分页 |
+| 12 | 仓库面板 | **可用** | PR 文件只读且最多 300 条（patch 每条 ≤4 KiB）；Issue/PR 分页每页 50 条 |
 | 13 | 多 Agent 平铺看板 | **可用** | progress 仍是 0/0.5/1 粗粒度；无静音/置顶/虚拟化 |
 | 14 | Skills 与 MCP 管理 | **可用** | Registry 的环境变量清单含可选项（未按 `isRequired` 过滤）；安装预览不展示远端包内容与许可证 |
 | 15 | Token 用量与成本 | **可用** | 无工作区/Agent/模型筛选；明细表无分页 |
-| 16 | Office/PDF 预览 | 部分 | 无与对话并排的 Split；刷新仍靠重新预览 |
+| 16 | Office/PDF 预览 | **可用** | PDF 分页图像无法内嵌（宿主无 image 槽；文本层分页可用，刷新为重新触发预览） |
 | 17 | Browser/CUA | **可用** | 截图只落盘后用系统预览打开（协议无 image 节点，不能内嵌）；DOM 选择器不转义 class 里的特殊字符；CDP 只支持环回地址 |
 | 18 | 多端延伸与外围工具 | 部分 | 无提示音/Dock 独立开关；IM 渠道明确不做（2026-12-05 决定，库保留未接） |
 
-**合计**：可用 10 / 部分 8 / 未实现 0（严格口径 0 PASS / 18 PARTIAL / 0 FAIL）。
+**合计**：可用 13 / 部分 5 / 未实现 0（严格口径 0 PASS / 18 PARTIAL / 0 FAIL）。
 
 ## 六、已知阻断 / 边界
 
@@ -164,6 +164,7 @@
 8. **自动化离线错过不补跑**：daemon 不在线期间错过的批次不会在启动时补执行，也不会写「已跳过」；重叠跳过会写 `last_status`，UI 统一翻成中文。
 9. **终端清屏是按钮**：`PtyManager::clear` 写 `0x0C`，入口在终端工具条；插件协议没有自定义快捷键，Cmd+K 由宿主键位决定。
 10. **CUA 后端的平台边界**：macOS 文本/按键走 `osascript` + System Events，点击走 `cliclick`（缺失时给 `brew install cliclick` 中文提示），滚动走 JXA CoreGraphics（与点击不是同一个工具，需要辅助功能权限）；Windows 只用 PowerShell SendKeys + user32（鼠标/滚轮），未做真实 GUI 验收；Linux 明确不支持。所有动作退出码非 0 一律报错，不假成功。
+11. **R6 的取舍与硬上限**：动态 UI 白名单单条消息最多 8 个块、表格 12 列 × 100 行、原始 JSON 12 KiB（解析上限 64 KiB），未知类型跳过并记 note、坏 JSON 降级 `code-block`；PR 文件列表最多 300 条、单条 patch 只保留 4 KiB，仓库分页每页 50 条；委托队列只在内存（重启丢失），运行中取消会先把名额让给下一个（旧 ACP 收尾期间可能短暂超过 `max_parallel`）；嵌套深度上限 `max_delegation_depth`（默认 2，夹紧 1..=8）存插件私有 `settings.json`，宿主设置页不可见，需手改或后续 UI 增加。
 
 ## 七、安装与验收步骤（用户）
 
@@ -182,16 +183,13 @@
 
 ## 八、下一版清单（P1/P2，按影响排序）
 
-> 本轮已完成并从清单移除：Browser DOM/console/截图与 CUA 执行后端、MCP Registry 搜索/权限预览/原子写回与备份回滚。剩余 6 项：
+> 本轮已完成并从清单移除：动态 UI 白名单、仓库 PR 文件 / Issue 标签 / 分页、Office 与对话并排、委托排队与深度上限。剩余 3 项（IM 渠道本版明确不做，不列入）：
 
 | # | 优先级 | 项 | 完成标准 |
 | :-: | :---: | :--- | :--- |
-| 1 | P1 | 动态 UI 白名单 | card/table/line-chart/bar-chart 渲染；未知类型降级 code-block（宿主限制） |
-| 2 | P1 | 仓库 PR 文件变更 / Issue 标签筛选 / 分页 | PR 详情可看文件；Issue 可按标签筛；列表分页 |
-| 3 | P1 | Office 与对话并排 Split | 预览可与对话并排；刷新仍靠重新预览 |
-| 4 | P1 | 委托排队与对话内进度卡 | 超 `max_parallel` 显示位次而非拒绝；进度卡进消息流；嵌套深度 ≤2 |
-| 5 | P1 | 真实宿主 GUI 安装验收 | 装进真实 melody-alpha，按 §七 逐页点验并肉眼验收 |
-| 6 | P2 | Windows 包构建 | `windows-latest` 产出 `melody-agents-windows-x86_64.exe` 并随包分发 |
+| 1 | P1 | 大文件行分页 | 打开 >16 KiB 的文件可按 ≤16 KiB 分页只读浏览（宿主 `code-view` 单次数据量上限 16 KiB），保存链路维持现有只读/拒绝策略 |
+| 2 | P1 | 真实宿主 GUI 安装验收 | 装进真实 melody-alpha，按 §七 逐页点验并肉眼验收 |
+| 3 | P2 | Windows 包构建 | `windows-latest` 产出 `melody-agents-windows-x86_64.exe` 并随包分发 |
 
 ## 九、发版注意
 

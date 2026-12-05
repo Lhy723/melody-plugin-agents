@@ -19,12 +19,13 @@ use crate::forge::http::{
     query, send_json, send_optional_json, HttpMethod, HttpRequest, HttpTransport, UreqTransport,
 };
 use crate::forge::json::{
-    array, flag, labels, nested_text, number, required_number, required_text, text,
+    array, flag, labels, nested_text, number, object, required_number, required_text, text,
 };
 use crate::forge::{
-    validate_draft, validate_page, CheckRun, CheckState, CheckSummary, ForgeClient, ForgeConfig,
-    ForgeKind, Issue, IssueDraft, IssueFilter, ItemState, MergeMethod, MergeResult, PullRequest,
-    StateFilter,
+    truncate_patch, validate_draft, validate_page, validate_pagination, CheckRun, CheckState,
+    CheckSummary, FileChange, ForgeClient, ForgeConfig, ForgeKind, Issue, IssueDraft, IssueFilter,
+    ItemState, MergeMethod, MergeResult, PullRequest, StateFilter, FILE_PAGE_SIZE,
+    MAX_PULL_REQUEST_FILES,
 };
 
 const USER_AGENT: &str = concat!("melody-agents/", env!("CARGO_PKG_VERSION"));
@@ -189,11 +190,17 @@ impl ForgeClient for GiteaClient {
         Ok(issues)
     }
 
-    fn list_pull_requests(&self, state: StateFilter) -> GitResult<Vec<PullRequest>> {
+    fn list_pull_requests_page(
+        &self,
+        state: StateFilter,
+        page: u32,
+        per_page: u32,
+    ) -> GitResult<Vec<PullRequest>> {
+        validate_pagination(page, per_page)?;
         let query = query(&[
             ("state", gitea_state(state).to_string()),
-            ("page", "1".to_string()),
-            ("limit", "100".to_string()),
+            ("page", page.to_string()),
+            ("limit", per_page.to_string()),
         ]);
         let value = self.get(&format!("{}/pulls?{query}", self.repo_root()))?;
         let mut pulls = Vec::new();
@@ -201,6 +208,34 @@ impl ForgeClient for GiteaClient {
             pulls.push(parse_pull_request(item, &self.config)?);
         }
         Ok(pulls)
+    }
+
+    fn pull_request_files(&self, number: u64) -> GitResult<Vec<FileChange>> {
+        let mut files = Vec::new();
+        let mut page = 1u32;
+        loop {
+            let query = query(&[
+                ("limit", FILE_PAGE_SIZE.to_string()),
+                ("page", page.to_string()),
+            ]);
+            let value = self.get(&format!(
+                "{}/pulls/{number}/files?{query}",
+                self.repo_root()
+            ))?;
+            let items = array(&value, "files")?;
+            let received = items.len();
+            for item in items {
+                if files.len() >= MAX_PULL_REQUEST_FILES {
+                    break;
+                }
+                files.push(parse_file_change(item)?);
+            }
+            if received < FILE_PAGE_SIZE as usize || files.len() >= MAX_PULL_REQUEST_FILES {
+                break;
+            }
+            page += 1;
+        }
+        Ok(files)
     }
 
     fn checks(&self, pr_number: u64) -> GitResult<Vec<CheckRun>> {
@@ -316,6 +351,27 @@ fn parse_pull_request(value: &Value, config: &ForgeConfig) -> GitResult<PullRequ
         checks_summary: CheckSummary::default(),
         head_sha: nested_text(value, &["head", "sha"]),
         repo: config.repo_path(),
+    })
+}
+
+fn parse_file_change(value: &Value) -> GitResult<FileChange> {
+    let context = "Gitea pull request file";
+    object(value, context)?;
+    let previous = text(value, "previous_filename");
+    let patch = text(value, "patch");
+    let status = text(value, "status");
+    Ok(FileChange {
+        path: required_text(value, "filename", context)?,
+        old_path: (!previous.is_empty()).then_some(previous),
+        // 老版本 Gitea 的 ChangedFile 没有 `status`，落到最常见的 modified。
+        status: if status.is_empty() {
+            "modified".to_string()
+        } else {
+            status
+        },
+        additions: number(value, "additions").unwrap_or(0),
+        deletions: number(value, "deletions").unwrap_or(0),
+        patch: (!patch.is_empty()).then(|| truncate_patch(patch)),
     })
 }
 

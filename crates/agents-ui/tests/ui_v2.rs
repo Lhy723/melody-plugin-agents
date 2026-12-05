@@ -931,6 +931,8 @@ fn dashboard_tables_stay_within_the_host_limits() {
             percent: 255,
             message: "回执".repeat(400),
             status: "queued".to_string(),
+            depth: 0,
+            queue_position: None,
         })
         .collect();
     view.apply(ViewUpdate::Delegations { items: many });

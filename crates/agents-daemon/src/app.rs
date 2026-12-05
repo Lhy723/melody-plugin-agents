@@ -185,6 +185,7 @@ impl App {
     /// 新建（此时还没有 `start` 帧，设置用默认值）。
     pub fn new(services: Services, publisher: Publisher) -> Self {
         let settings = Settings::default();
+        services.set_max_delegation_depth(settings.max_delegation_depth());
         let ui = AgentsView::new(settings.values().clone(), schema());
         Self {
             authorized_dirs: services.env.authorized_dirs().to_vec(),
@@ -452,6 +453,8 @@ impl App {
         self.settings = Settings::from_host_and_persisted(settings, persisted);
         self.services
             .set_default_agent(self.settings.default_agent());
+        self.services
+            .set_max_delegation_depth(self.settings.max_delegation_depth());
         self.ui = AgentsView::new(self.settings.values().clone(), schema());
         // 把插件私有设置（看板列数）也送进 UI：它不在 Schema 里，`new` 不会读。
         self.ui.apply_settings(self.settings.values().clone());
@@ -566,6 +569,8 @@ impl App {
             Ok(coerced) => {
                 self.services
                     .set_default_agent(self.settings.default_agent());
+                self.services
+                    .set_max_delegation_depth(self.settings.max_delegation_depth());
                 self.ui.apply_settings(self.settings.values().clone());
                 self.persist_settings();
                 self.apply_update(ViewUpdate::SettingSaved {
@@ -1384,6 +1389,8 @@ impl App {
                 self.settings = Settings::from_host_and_persisted(settings, persisted);
                 self.services
                     .set_default_agent(self.settings.default_agent());
+                self.services
+                    .set_max_delegation_depth(self.settings.max_delegation_depth());
                 self.ui.apply_settings(self.settings.values().clone());
                 self.publish(&PluginFrame::ok(request_id));
                 // 宿主改的是「整份设置」：直接整树重发，避免增量补丁里出现

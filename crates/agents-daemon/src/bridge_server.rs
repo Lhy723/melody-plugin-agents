@@ -82,6 +82,8 @@ struct TaskRecord {
     client: Arc<Mutex<Option<AcpClient>>>,
     sinks: Vec<std::sync::mpsc::SyncSender<BridgeFrame>>,
     created_at_ms: i64,
+    /// 嵌套深度（0 = 用户直接发起；父任务链每层 +1）。
+    depth: u8,
 }
 
 impl TaskRecord {
@@ -149,6 +151,7 @@ impl TaskCore {
         model: Option<String>,
         request_id: Option<u64>,
         sink: Option<std::sync::mpsc::SyncSender<BridgeFrame>>,
+        parent_task_id: Option<String>,
     ) -> Result<String, String> {
         if prompt.trim().is_empty() {
             return Err("任务提示词不能为空".to_string());
@@ -197,6 +200,22 @@ impl TaskCore {
             if tasks.contains_key(&task_id) {
                 return Err(format!("task_id `{task_id}` 已存在"));
             }
+            // 深度 = 父任务深度 + 1；找不到父任务时按 0（调用方可能引用了
+            // 一个已经过期/被淘汰的任务 id，不该因此拒绝它）。
+            let depth = parent_task_id
+                .as_deref()
+                .and_then(|parent| {
+                    tasks
+                        .get(parent)
+                        .map(|record| record.depth.saturating_add(1))
+                })
+                .unwrap_or(0);
+            let limit = self.services.max_delegation_depth();
+            if depth > limit {
+                return Err(format!(
+                    "委托深度超限（第 {depth} 层，设置「最大委托深度」为 {limit} 层）：请把任务拆小，或调高该设置"
+                ));
+            }
             tasks.insert(
                 task_id.clone(),
                 TaskRecord {
@@ -211,6 +230,7 @@ impl TaskCore {
                     client: Arc::new(Mutex::new(None)),
                     sinks: sinks.clone(),
                     created_at_ms: Self::now(),
+                    depth,
                 },
             );
         }
@@ -744,6 +764,7 @@ impl TaskService {
         model: Option<String>,
         request_id: Option<u64>,
         sink: Option<std::sync::mpsc::SyncSender<BridgeFrame>>,
+        parent_task_id: Option<String>,
     ) -> Result<String, String> {
         let _ = self.next_id.fetch_add(1, Ordering::SeqCst);
         self.core.submit(
@@ -754,6 +775,7 @@ impl TaskService {
             model,
             request_id,
             sink,
+            parent_task_id,
         )
     }
 
@@ -831,6 +853,8 @@ impl TaskService {
                 client,
                 sinks: Vec::new(),
                 created_at_ms: TaskCore::now(),
+                // UI 直发的委托没有父任务，深度恒为 0。
+                depth: 0,
             },
         );
         Ok(())
@@ -1062,7 +1086,17 @@ impl ServerState for TaskServerState {
         let title = task_title(&request.prompt);
         let id = self
             .core
-            .submit(None, request.prompt, request.agent, None, None, None, None)
+            .submit(
+                None,
+                request.prompt,
+                request.agent,
+                None,
+                None,
+                None,
+                None,
+                // 本地 HTTP `/api/tasks` 没有嵌套委托语义，深度按 0。
+                None,
+            )
             .map_err(RuntimeError::Server)?;
         Ok(ServerTask {
             id,
@@ -1288,6 +1322,7 @@ fn handle_frame(
             agent,
             workspace,
             model,
+            parent_task_id,
         } => {
             let fallback_id = task_id
                 .clone()
@@ -1301,6 +1336,7 @@ fn handle_frame(
                 model,
                 Some(request_id),
                 Some(sink.clone()),
+                parent_task_id,
             ) {
                 Ok(_) => {}
                 Err(error) => {
@@ -1386,5 +1422,85 @@ mod tests {
     fn task_state_ids_are_stable() {
         assert_eq!(TaskState::Running.id(), "running");
         assert_eq!(TaskState::Cancelled.id(), "cancelled");
+    }
+
+    #[tokio::test]
+    async fn submit_rejects_tasks_beyond_the_delegation_depth_limit(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let rig = crate::test_support::TestRig::new()?;
+        rig.services.set_max_delegation_depth(2);
+        let tasks = TaskService::new(rig.services.clone());
+        // 用不存在的 Agent 让后台执行体在拉起进程之前就失败，测试只关心准入。
+        let agent = Some("missing-agent".to_string());
+        let top = tasks.submit(
+            Some("depth-0".to_string()),
+            "顶层".to_string(),
+            agent.clone(),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )?;
+        let child = tasks.submit(
+            Some("depth-1".to_string()),
+            "子任务".to_string(),
+            agent.clone(),
+            None,
+            None,
+            None,
+            None,
+            Some(top.clone()),
+        )?;
+        let grand = tasks.submit(
+            Some("depth-2".to_string()),
+            "孙任务".to_string(),
+            agent.clone(),
+            None,
+            None,
+            None,
+            None,
+            Some(child.clone()),
+        )?;
+        assert_eq!(child, "depth-1");
+        assert_eq!(grand, "depth-2");
+
+        // 第 3 层超过上限 2：必须拒绝且给出中文原因。
+        let too_deep = tasks.submit(
+            Some("depth-3".to_string()),
+            "曾孙任务".to_string(),
+            agent.clone(),
+            None,
+            None,
+            None,
+            None,
+            Some(grand),
+        );
+        match too_deep {
+            Err(error) => {
+                assert!(error.contains("深度超限"), "{error}");
+                assert!(error.contains("第 3 层"), "要说清是第几层：{error}");
+            }
+            Ok(_) => return Err("超过深度上限的任务不该被受理".into()),
+        }
+        assert!(
+            !tasks.snapshot().iter().any(|task| task.id == "depth-3"),
+            "被拒任务不能留在任务表里"
+        );
+
+        // 引用一个不存在的父任务：按 0 层处理，不拒绝。
+        assert!(tasks
+            .submit(
+                Some("orphan".to_string()),
+                "孤儿任务".to_string(),
+                agent,
+                None,
+                None,
+                None,
+                None,
+                Some("missing-parent".to_string()),
+            )
+            .is_ok());
+        Ok(())
     }
 }

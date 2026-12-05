@@ -56,55 +56,87 @@ impl AgentsView {
     }
 
     fn build_delegation_card(&self, index: usize, delegation: &DelegationVm) -> ViewNode {
-        let percent = delegation.percent.min(100);
+        // 排队中的委托不报运行进度：`percent` 还是上一轮的残留值，照抄会让
+        // 用户以为它已经在跑。进度条统一压在 0，等 daemon 推 running 再走。
+        let queued = delegation.queue_position;
+        let percent = if queued.is_some() {
+            0
+        } else {
+            delegation.percent.min(100)
+        };
+        let status_text = match queued {
+            Some(position) => format!("排队中 #{position}"),
+            None => status_label(&delegation.status),
+        };
         let steer = self
             .delegation_steer
             .get(&delegation.task_id)
             .cloned()
             .unwrap_or_default();
+
+        let mut head = vec![
+            badge(status_text, delegation_tone(&delegation.status)),
+            ViewNode::Text {
+                content: crate::text::truncate_chars(&delegation.agent, 40),
+                style: agents_protocol::TextStyle {
+                    size: agents_protocol::TextSize::Sm,
+                    weight: agents_protocol::TextWeight::Medium,
+                    ..agents_protocol::TextStyle::default()
+                },
+            },
+        ];
+        if delegation.depth > 0 {
+            head.push(badge(
+                format!("深度 {}", delegation.depth),
+                ColorToken::Muted,
+            ));
+        }
+        head.push(ViewNode::Spacer);
+        head.push(muted_text(crate::text::truncate_chars(
+            &delegation.task_id,
+            24,
+        )));
+
+        // 排队时没有「正在执行的回合」可插话：Steer 输入换成一行说明，
+        // 取消仍然可用（排队任务也能撤掉）。
+        let actions = if queued.is_some() {
+            hstack_wrap(vec![
+                muted_text("排队中，暂不能追加引导"),
+                ViewNode::Spacer,
+                small_button(&indexed(DELEGATION_CANCEL_PREFIX, index), "取消", Some("x")),
+            ])
+        } else {
+            hstack_wrap(vec![
+                ViewNode::Input {
+                    id: indexed(DELEGATION_STEER_PREFIX, index),
+                    value: steer,
+                    label: None,
+                    placeholder: Some("追加引导".to_string()),
+                    secret: false,
+                },
+                small_button(
+                    &indexed(DELEGATION_STEER_SEND_PREFIX, index),
+                    "引导",
+                    Some("hand"),
+                ),
+                small_button(&indexed(DELEGATION_CANCEL_PREFIX, index), "取消", Some("x")),
+            ])
+        };
+
         boxed(
             &indexed(DELEGATION_ROW_PREFIX, index),
             Spacing::Sm,
             vstack_gap(
                 Spacing::Xs,
                 vec![
-                    hstack(vec![
-                        badge(
-                            status_label(&delegation.status),
-                            delegation_tone(&delegation.status),
-                        ),
-                        ViewNode::Text {
-                            content: crate::text::truncate_chars(&delegation.agent, 40),
-                            style: agents_protocol::TextStyle {
-                                size: agents_protocol::TextSize::Sm,
-                                weight: agents_protocol::TextWeight::Medium,
-                                ..agents_protocol::TextStyle::default()
-                            },
-                        },
-                        ViewNode::Spacer,
-                        muted_text(crate::text::truncate_chars(&delegation.task_id, 24)),
-                    ]),
+                    hstack(head),
                     muted_text(crate::text::truncate_chars(&delegation.prompt, 160)),
                     ViewNode::Progress {
                         value: f32::from(percent) / 100.0,
                         label: Some(format!("{percent}%")),
                     },
                     muted_text(crate::text::truncate_chars(&delegation.message, 120)),
-                    hstack_wrap(vec![
-                        ViewNode::Input {
-                            id: indexed(DELEGATION_STEER_PREFIX, index),
-                            value: steer,
-                            label: None,
-                            placeholder: Some("追加引导".to_string()),
-                            secret: false,
-                        },
-                        small_button(
-                            &indexed(DELEGATION_STEER_SEND_PREFIX, index),
-                            "引导",
-                            Some("hand"),
-                        ),
-                        small_button(&indexed(DELEGATION_CANCEL_PREFIX, index), "取消", Some("x")),
-                    ]),
+                    actions,
                 ],
             ),
         )

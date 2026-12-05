@@ -206,6 +206,15 @@ pub async fn execute(services: &Services, context: &EffectContext, effect: Effec
             connection_id,
             number,
         } => issue_to_todo(services, context, &connection_id, number).await,
+        Effect::RefreshPullRequestFiles {
+            connection_id,
+            number,
+        } => refresh_pull_files(services, &connection_id, number).await,
+        Effect::RefreshRepoPage {
+            connection_id,
+            kind,
+            page,
+        } => refresh_repo_page(services, &connection_id, &kind, page).await,
 
         // ── 标签 ──────────────────────────────────────────────────────
         Effect::SetTag { session_id, tag } => set_tag(services, &session_id, &tag, true).await,
@@ -2706,6 +2715,7 @@ async fn refresh_repo(services: &Services, connection_id: &str) {
                     title: issue.title.clone(),
                     state: item_state_label(issue.state.clone()),
                     assignee: issue.author.clone(),
+                    labels: issue.labels.clone(),
                 })
                 .collect();
             services
@@ -2781,6 +2791,180 @@ fn item_state_label(state: agents_git::forge::ItemState) -> String {
         agents_git::forge::ItemState::Open => "open".to_string(),
         agents_git::forge::ItemState::Closed => "closed".to_string(),
         agents_git::forge::ItemState::Other(value) => value,
+    }
+}
+
+/// Issue → VM（列表刷新与分页共用同一套字段）。
+fn issue_vm(issue: &agents_git::forge::Issue) -> agents_ui::IssueVm {
+    agents_ui::IssueVm {
+        number: issue.number,
+        title: issue.title.clone(),
+        state: item_state_label(issue.state.clone()),
+        assignee: issue.author.clone(),
+        labels: issue.labels.clone(),
+    }
+}
+
+/// 仓库列表每页条数（与 UI 的分页契约一致）。
+const REPO_PAGE_SIZE: u32 = 50;
+
+/// 一个 PR 最多展示的文件数：超过后 UI 的表格也会被截断，不如在 daemon 侧
+/// 收口，避免为了一个超大 PR 把整棵树撑爆。
+const PULL_FILES_LIMIT: usize = 300;
+
+/// 读取一个 PR 的文件变更并推给 UI。
+async fn refresh_pull_files(services: &Services, connection_id: &str, number: u64) {
+    let connection = match load_repo_connection(services, connection_id).await {
+        Ok(connection) => connection,
+        Err(error) => {
+            services.error(error).await;
+            return;
+        }
+    };
+    let result = crate::blocking(move || {
+        let client = forge_client(&connection)?;
+        client
+            .pull_request_files(number)
+            .map_err(|error| error.to_string())
+    })
+    .await;
+    match result {
+        Ok(files) => {
+            let total = files.len();
+            let vms: Vec<agents_ui::FileChangeVm> = files
+                .into_iter()
+                .take(PULL_FILES_LIMIT)
+                // `status` 保留平台原始值（`added` / `modified` / `renamed` …）：
+                // 翻译成中文是 UI 的 `status_label` 的事，daemon 不另造一套词表。
+                .map(|file| agents_ui::FileChangeVm {
+                    path: file.path,
+                    old_path: file.old_path,
+                    status: file.status,
+                    additions: file.additions,
+                    deletions: file.deletions,
+                })
+                .collect();
+            services
+                .update(ViewUpdate::RepoPullFiles { number, files: vms })
+                .await;
+            if total > PULL_FILES_LIMIT {
+                services
+                    .notice(
+                        "info",
+                        "PR 文件过多",
+                        format!("PR #{number} 共 {total} 个文件，只展示前 {PULL_FILES_LIMIT} 个"),
+                    )
+                    .await;
+            }
+        }
+        Err(error) => {
+            services
+                .error(format!("拉取 PR #{number} 的文件列表失败：{error}"))
+                .await;
+        }
+    }
+}
+
+/// 翻到仓库列表的某一页并把「还有没有下一页」告诉 UI。
+async fn refresh_repo_page(services: &Services, connection_id: &str, kind: &str, page: u32) {
+    let kind = kind.trim().to_ascii_lowercase();
+    if kind != "issues" && kind != "pulls" {
+        services
+            .error(format!(
+                "未知的仓库列表类型 `{kind}`（只能是 issues / pulls）"
+            ))
+            .await;
+        return;
+    }
+    let page = page.max(1);
+    let connection = match load_repo_connection(services, connection_id).await {
+        Ok(connection) => connection,
+        Err(error) => {
+            services.error(error).await;
+            return;
+        }
+    };
+    if kind == "issues" {
+        let result = crate::blocking(move || {
+            let client = forge_client(&connection)?;
+            let filter = IssueFilter {
+                page,
+                per_page: REPO_PAGE_SIZE,
+                ..IssueFilter::default()
+            };
+            client
+                .list_issues(&filter)
+                .map_err(|error| error.to_string())
+        })
+        .await;
+        match result {
+            Ok(issues) => {
+                // 平台不返回总数：用「这一页是否满」推断下一页。满页才可能是
+                // 还有更多；不满一定到头（少给一页比让用户点进空页好）。
+                let has_more = issues.len() == REPO_PAGE_SIZE as usize;
+                let vms: Vec<agents_ui::IssueVm> = issues.iter().map(issue_vm).collect();
+                services
+                    .update(ViewUpdate::RepoIssues {
+                        connection_id: connection_id.to_string(),
+                        issues: vms,
+                    })
+                    .await;
+                services
+                    .update(ViewUpdate::RepoPageState {
+                        kind: "issues".to_string(),
+                        page,
+                        has_more,
+                    })
+                    .await;
+            }
+            Err(error) => {
+                services
+                    .error(format!("拉取第 {page} 页 Issue 失败：{error}"))
+                    .await;
+            }
+        }
+    } else {
+        let result = crate::blocking(move || {
+            let client = forge_client(&connection)?;
+            client
+                .list_pull_requests_page(StateFilter::Open, page, REPO_PAGE_SIZE)
+                .map_err(|error| error.to_string())
+        })
+        .await;
+        match result {
+            Ok(pulls) => {
+                let has_more = pulls.len() == REPO_PAGE_SIZE as usize;
+                let vms: Vec<agents_ui::PullVm> = pulls
+                    .iter()
+                    .map(|pull| agents_ui::PullVm {
+                        number: pull.number,
+                        title: pull.title.clone(),
+                        state: item_state_label(pull.state.clone()),
+                        branch: pull.head.clone(),
+                        url: pull.url.clone(),
+                        mergeable: matches!(pull.state, agents_git::forge::ItemState::Open),
+                    })
+                    .collect();
+                services
+                    .update(ViewUpdate::RepoPulls {
+                        connection_id: connection_id.to_string(),
+                        pulls: vms,
+                    })
+                    .await;
+                services
+                    .update(ViewUpdate::RepoPageState {
+                        kind: "pulls".to_string(),
+                        page,
+                        has_more,
+                    })
+                    .await;
+            }
+            Err(error) => {
+                services
+                    .error(format!("拉取第 {page} 页 Pull Request 失败：{error}"))
+                    .await;
+            }
+        }
     }
 }
 
@@ -6811,6 +6995,15 @@ pub fn effect_inventory() -> Vec<Effect> {
             connection_id: "c".to_string(),
             number: 1,
         },
+        Effect::RefreshPullRequestFiles {
+            connection_id: "c".to_string(),
+            number: 1,
+        },
+        Effect::RefreshRepoPage {
+            connection_id: "c".to_string(),
+            kind: "issues".to_string(),
+            page: 2,
+        },
         Effect::SetTag {
             session_id: "s".to_string(),
             tag: "t".to_string(),
@@ -7071,8 +7264,9 @@ mod tests {
         // 系统打开 2 / 自定义 Agent 3 / 备份恢复）+ R4 的 8 个（交接 / 安装 /
         // 升级 / 消息处分叉 / 导出 / 暂停 / 继续 / 清屏）。
         // R5 再加 16 个（浏览器 CDP / 截图 / CUA 11 个 + MCP 注册表 5 个）。
+        // R6 再加 2 个（PR 文件列表 / 仓库分页）。
         // 以源码为真源钉住数量：新增变体时 `execute` 的穷尽 match 会先编译失败。
-        assert_eq!(effect_inventory().len(), 112);
+        assert_eq!(effect_inventory().len(), 114);
     }
 
     #[test]
@@ -7731,6 +7925,11 @@ mod v2_tests {
     }
 
     fn serve(status: u16, body: &'static str) -> TestResult2<TestServer> {
+        serve_owned(status, body.to_string())
+    }
+
+    /// 与 [`serve`] 相同，但响应体可以是运行时拼出来的（分页/大批量夹具用）。
+    fn serve_owned(status: u16, body: String) -> TestResult2<TestServer> {
         let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
         let addr = listener.local_addr()?;
         let handle = std::thread::spawn(move || {
@@ -7840,6 +8039,179 @@ mod v2_tests {
         };
         assert!(ok, "{message}");
         assert!(message.contains("连接成功"), "{message}");
+        Ok(())
+    }
+
+    fn repo_pull_files(updates: &[ViewUpdate]) -> Option<(u64, Vec<agents_ui::FileChangeVm>)> {
+        updates.iter().find_map(|update| match update {
+            ViewUpdate::RepoPullFiles { number, files } => Some((*number, files.clone())),
+            _ => None,
+        })
+    }
+
+    fn repo_page_state(updates: &[ViewUpdate]) -> Option<(String, u32, bool)> {
+        updates.iter().find_map(|update| match update {
+            ViewUpdate::RepoPageState {
+                kind,
+                page,
+                has_more,
+            } => Some((kind.clone(), *page, *has_more)),
+            _ => None,
+        })
+    }
+
+    fn repo_issues(updates: &[ViewUpdate]) -> Option<Vec<agents_ui::IssueVm>> {
+        updates.iter().find_map(|update| match update {
+            ViewUpdate::RepoIssues { issues, .. } => Some(issues.clone()),
+            _ => None,
+        })
+    }
+
+    /// 建一个指向本地假服务器的 GitHub 连接，返回连接 id。
+    async fn seed_repo_connection(rig: &TestRig, base_url: &str) -> TestResult2<String> {
+        create_repo_connection(&rig.services, "github", base_url, "o", "r", "MY_TOKEN").await;
+        let rows = rig.services.repos.repos.list(0, 10)?;
+        match rows.first() {
+            Some(row) => Ok(row.id.clone()),
+            None => Err("仓库连接没有落库".into()),
+        }
+    }
+
+    #[tokio::test]
+    async fn pull_request_files_are_mapped_and_pushed() -> TestResult {
+        let server = serve(
+            200,
+            r#"[
+                {"filename":"src/core.rs","status":"modified","additions":12,"deletions":3,"changes":15,"patch":"@@ -1 +1 @@"},
+                {"filename":"docs/new.md","previous_filename":"docs/old.md","status":"renamed","additions":0,"deletions":0}
+            ]"#,
+        )?;
+        let mut rig = TestRig::new()?;
+        let connection_id = seed_repo_connection(&rig, &server.url).await?;
+        rig.updates();
+
+        refresh_pull_files(&rig.services, &connection_id, 42).await;
+        let updates = rig.updates();
+        let (number, files) =
+            repo_pull_files(&updates).ok_or_else(|| format!("没有 RepoPullFiles：{updates:?}"))?;
+        assert_eq!(number, 42);
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0].path, "src/core.rs");
+        assert_eq!(files[0].status, "modified", "status 保留平台原始值");
+        assert_eq!(files[0].additions, 12);
+        assert_eq!(files[0].deletions, 3);
+        assert_eq!(files[1].old_path.as_deref(), Some("docs/old.md"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pull_request_files_failure_is_chinese() -> TestResult {
+        let server = serve(404, r#"{"message":"Not Found"}"#)?;
+        let mut rig = TestRig::new()?;
+        let connection_id = seed_repo_connection(&rig, &server.url).await?;
+        rig.updates();
+        refresh_pull_files(&rig.services, &connection_id, 7).await;
+        let updates = rig.updates();
+        let text = errors(&updates);
+        assert!(text.contains("文件列表失败"), "{text}");
+        assert!(text.contains('7'), "错误里要带 PR 编号：{text}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn repo_issue_page_maps_labels_and_reports_more() -> TestResult {
+        // 50 条 = 满页 → has_more；labels 必须原样进 VM。
+        let items: Vec<serde_json::Value> = (0..50)
+            .map(|index| {
+                serde_json::json!({
+                    "number": index + 1,
+                    "title": format!("Issue {index}"),
+                    "state": "open",
+                    "user": {"login": "alice"},
+                    "labels": [{"name": "bug"}, {"name": "p1"}],
+                })
+            })
+            .collect();
+        let body = serde_json::to_string(&items)?;
+        let server = serve_owned(200, body)?;
+        let mut rig = TestRig::new()?;
+        let connection_id = seed_repo_connection(&rig, &server.url).await?;
+        rig.updates();
+
+        refresh_repo_page(&rig.services, &connection_id, "issues", 2).await;
+        let updates = rig.updates();
+        let issues = repo_issues(&updates).ok_or("没有 RepoIssues")?;
+        assert_eq!(issues.len(), 50);
+        assert_eq!(issues[0].labels, vec!["bug".to_string(), "p1".to_string()]);
+        let (kind, page, has_more) = repo_page_state(&updates).ok_or("没有 RepoPageState")?;
+        assert_eq!(kind, "issues");
+        assert_eq!(page, 2);
+        assert!(has_more, "满 50 条说明后面还有下一页");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn repo_issue_short_page_reports_no_more() -> TestResult {
+        let server = serve(
+            200,
+            r#"[{"number":1,"title":"唯一一条","state":"open","user":{"login":"a"},"labels":[]}]"#,
+        )?;
+        let mut rig = TestRig::new()?;
+        let connection_id = seed_repo_connection(&rig, &server.url).await?;
+        rig.updates();
+
+        refresh_repo_page(&rig.services, &connection_id, "issues", 1).await;
+        let updates = rig.updates();
+        let issues = repo_issues(&updates).ok_or("没有 RepoIssues")?;
+        assert_eq!(issues.len(), 1);
+        let (_, page, has_more) = repo_page_state(&updates).ok_or("没有 RepoPageState")?;
+        assert_eq!(page, 1);
+        assert!(!has_more, "不满一页就是最后一页");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn repo_pull_page_maps_branch_and_url() -> TestResult {
+        let server = serve(
+            200,
+            r#"[
+                {"number":5,"title":"新特性","state":"open","head":{"ref":"feat/x","sha":"abc"},"base":{"ref":"main"},"html_url":"https://example.com/pull/5"},
+                {"number":6,"title":"修 bug","state":"closed","head":{"ref":"fix/y","sha":"def"},"base":{"ref":"main"},"html_url":"https://example.com/pull/6"}
+            ]"#,
+        )?;
+        let mut rig = TestRig::new()?;
+        let connection_id = seed_repo_connection(&rig, &server.url).await?;
+        rig.updates();
+
+        refresh_repo_page(&rig.services, &connection_id, "pulls", 1).await;
+        let updates = rig.updates();
+        let pulls: Vec<agents_ui::PullVm> = updates
+            .iter()
+            .find_map(|update| match update {
+                ViewUpdate::RepoPulls { pulls, .. } => Some(pulls.clone()),
+                _ => None,
+            })
+            .ok_or("没有 RepoPulls")?;
+        assert_eq!(pulls.len(), 2);
+        assert_eq!(pulls[0].number, 5);
+        assert_eq!(pulls[0].branch, "feat/x");
+        assert_eq!(pulls[0].url, "https://example.com/pull/5");
+        assert_eq!(pulls[1].state, "closed");
+        let (kind, page, has_more) = repo_page_state(&updates).ok_or("没有 RepoPageState")?;
+        assert_eq!(kind, "pulls");
+        assert_eq!(page, 1);
+        assert!(!has_more);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn repo_page_rejects_unknown_kind() -> TestResult {
+        let mut rig = TestRig::new()?;
+        refresh_repo_page(&rig.services, "missing", "commits", 1).await;
+        let updates = rig.updates();
+        let text = errors(&updates);
+        assert!(text.contains("未知的仓库列表类型"), "{text}");
+        assert!(text.contains("issues / pulls"), "{text}");
         Ok(())
     }
 
@@ -9652,19 +10024,21 @@ mod p1_tests {
     // ── 并发委托上限（与设置里的 max_parallel 一致） ──────────────────
 
     #[tokio::test]
-    async fn delegation_limit_matches_the_max_parallel_setting() -> TestResult {
+    async fn delegation_limit_queues_instead_of_rejecting() -> TestResult {
         let mut rig = TestRig::new()?;
         let workspace = rig.add_workspace_blocking("w", rig.authorized.path())?;
-        // 造两条「运行中」的委托占满名额。
+        // 造两条「运行中」的委托占满名额（register 会同时占用并发名额）。
         for index in 0..2 {
             let record = crate::delegations::Record {
-                task_id: format!("delegation-{index}"),
+                // 手工 id 不占用分配器的序号：新委托仍从 delegation-1 开始。
+                task_id: format!("busy-{index}"),
                 agent: "Claude Code".to_string(),
                 agent_id: "claude-code".to_string(),
                 prompt: "占位".to_string(),
                 percent: 10,
                 message: "运行中".to_string(),
                 status: "running".to_string(),
+                depth: 0,
                 cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 client: std::sync::Arc::new(std::sync::Mutex::new(None)),
                 created_at: agents_db::now_ms(),
@@ -9672,6 +10046,7 @@ mod p1_tests {
             rig.services.delegations.register(record)?;
         }
         assert_eq!(rig.services.delegations.active_count(), 2);
+        assert_eq!(rig.services.delegations.running_count(), 2);
 
         crate::delegations::start(
             &rig.services,
@@ -9684,11 +10059,156 @@ mod p1_tests {
         .await;
         let updates = rig.updates();
         assert!(
-            errors(&updates).contains("并发委托已达上限"),
-            "超并发要明确拒绝：{}",
+            !errors(&updates).contains("并发委托已达上限"),
+            "超并发应该排队而不是拒绝：{}",
             errors(&updates)
         );
-        assert_eq!(rig.services.delegations.len(), 2, "被拒的委托不该入表");
+        // 第三条已入表、状态 queued、位次 1。
+        let vm = rig
+            .services
+            .delegations
+            .snapshot()
+            .into_iter()
+            .find(|vm| vm.task_id == "delegation-1")
+            .ok_or("排队中的委托必须入表")?;
+        assert_eq!(vm.queue_position, Some(1), "排队位次从 1 起");
+        assert_eq!(vm.status, "queued");
+        assert_eq!(rig.services.delegations.len(), 3);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn queued_delegation_can_be_cancelled() -> TestResult {
+        let rig = TestRig::new()?;
+        let workspace = rig.add_workspace_blocking("w", rig.authorized.path())?;
+        // 占满名额。
+        let record = crate::delegations::Record {
+            task_id: "delegation-running".to_string(),
+            agent: "Claude Code".to_string(),
+            agent_id: "claude-code".to_string(),
+            prompt: "占位".to_string(),
+            percent: 10,
+            message: "运行中".to_string(),
+            status: "running".to_string(),
+            depth: 0,
+            cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            client: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            created_at: agents_db::now_ms(),
+        };
+        rig.services.delegations.register(record)?;
+        crate::delegations::start(
+            &rig.services,
+            &rig.services.delegations,
+            "排队一".to_string(),
+            rig.services.default_agent(),
+            workspace.id.clone(),
+            1,
+        )
+        .await;
+        // 第一条被占满的任务 id 是 delegation-1（delegation-running 是手工造的）。
+        crate::delegations::cancel(&rig.services, &rig.services.delegations, "delegation-1").await;
+        let vm = rig
+            .services
+            .delegations
+            .snapshot()
+            .into_iter()
+            .find(|vm| vm.task_id == "delegation-1")
+            .ok_or("任务必须还在表里")?;
+        assert_eq!(vm.status, "cancelled", "排队中的取消要落终态");
+        assert_eq!(vm.queue_position, None, "取消后不再排队");
+        assert_eq!(rig.services.delegations.running_count(), 1, "名额不变");
+        Ok(())
+    }
+
+    /// 假 ACP Agent（fixture 是 bash + python3，只在 unix 上有意义）。
+    #[cfg(unix)]
+    fn fake_delegation_agent() -> agents_db::CustomAgent {
+        let command = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join("fake-acp-agent.sh");
+        let mut agent =
+            agents_db::CustomAgent::new("Fake ACP", command.to_string_lossy().to_string());
+        agent.id = "fake".to_string();
+        agent
+    }
+
+    /// 并发上限 = 1 时两单必须一前一后跑完：第二单先排队，第一单结束后自动启动。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn delegation_queue_runs_the_next_task_after_completion() -> TestResult {
+        let rig = TestRig::with_custom_agent(fake_delegation_agent())?;
+        let workspace = rig.add_workspace_blocking("w", rig.authorized.path())?;
+        let services = rig.services.clone();
+        let table = rig.services.delegations.clone();
+        let first = {
+            let services = services.clone();
+            let table = table.clone();
+            let workspace_id = workspace.id.clone();
+            tokio::spawn(async move {
+                crate::delegations::start(
+                    &services,
+                    &table,
+                    "[slow] 第一单".to_string(),
+                    "fake".to_string(),
+                    workspace_id,
+                    1,
+                )
+                .await;
+            })
+        };
+        // 等第一单真正进入 running（ACP 已拉起、prompt 已发出）。
+        let mut started = false;
+        for _ in 0..200 {
+            if table
+                .snapshot()
+                .iter()
+                .any(|vm| vm.task_id == "delegation-1" && vm.status == "running")
+            {
+                started = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(started, "第一单没有启动：{:?}", table.snapshot());
+
+        // 第二单：并发上限 1，只能排队。
+        crate::delegations::start(
+            &services,
+            &table,
+            "第二单".to_string(),
+            "fake".to_string(),
+            workspace.id.clone(),
+            1,
+        )
+        .await;
+        let queued = table
+            .snapshot()
+            .into_iter()
+            .find(|vm| vm.task_id == "delegation-2")
+            .ok_or("第二单没有入表")?;
+        assert_eq!(queued.queue_position, Some(1), "第二单应排在第一位");
+        assert_eq!(queued.status, "queued");
+
+        // 第一单的执行体会就地拉起第二单；等第一个 start 返回即两单都结束。
+        tokio::time::timeout(std::time::Duration::from_secs(40), first).await??;
+        let mut finished = false;
+        for _ in 0..200 {
+            let snapshot = table.snapshot();
+            let first_done = snapshot
+                .iter()
+                .any(|vm| vm.task_id == "delegation-1" && vm.status == "done");
+            let second_done = snapshot
+                .iter()
+                .any(|vm| vm.task_id == "delegation-2" && vm.status == "done");
+            if first_done && second_done {
+                finished = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(finished, "两单没有依次完成：{:?}", table.snapshot());
+        assert_eq!(table.running_count(), 0, "全部结束后不应再占并发名额");
         Ok(())
     }
 

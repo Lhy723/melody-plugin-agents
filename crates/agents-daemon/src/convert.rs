@@ -76,6 +76,9 @@ pub fn message_vm(row: &Message, author: &str) -> MessageVm {
         inline_diff: first_inline_diff(row.inline_diffs_json.as_deref()),
         input_tokens: row.input_tokens.max(0) as u64,
         output_tokens: row.output_tokens.max(0) as u64,
+        // 消息内的动态 UI 由上游 Agent 生成并落库；daemon 只做透传。白名单解析
+        // 与降级在 `agents-ui::ui_render` 里，绝不在这里执行任何东西。
+        ui_render: row.ui_render_json.clone(),
     }
 }
 
@@ -597,6 +600,22 @@ mod tests {
         assert!(message.content.contains("工具卡"), "工具卡截断也要说明");
         let diff = message.inline_diff.unwrap_or_default();
         assert!(diff.len() <= crate::app::MESSAGE_THINKING_LIMIT + 64);
+    }
+
+    #[test]
+    fn message_vm_passes_the_ui_render_json_through() {
+        let mut row = Message::new("s1", MessageRole::Assistant, "看这个");
+        row.ui_render_json = Some(r#"{"blocks":[{"type":"card","title":"构建"}]}"#.to_string());
+        let vm = message_vm(&row, "Claude");
+        assert_eq!(
+            vm.ui_render.as_deref(),
+            Some(r#"{"blocks":[{"type":"card","title":"构建"}]}"#),
+            "daemon 只透传原始 JSON，解析与降级在 UI"
+        );
+
+        // 没有动态 UI 的消息保持 None（不能让 UI 看到空串）。
+        row.ui_render_json = None;
+        assert!(message_vm(&row, "Claude").ui_render.is_none());
     }
 
     #[test]

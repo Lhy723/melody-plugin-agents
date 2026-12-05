@@ -75,6 +75,7 @@ impl TestRig {
             ),
             authorized: Arc::new(RwLock::new(vec![authorized.path().to_path_buf()])),
             default_agent: Arc::new(RwLock::new("claude-code".to_string())),
+            max_delegation_depth: Arc::new(std::sync::atomic::AtomicU8::new(2)),
             db,
             repos,
             registry,

@@ -39,6 +39,14 @@ pub const KEY_TERMINAL_SHELL: &str = "terminal_shell";
 /// `$CONFIG_DIR/settings.json`，并在启动时注入回设置快照。
 pub const KEY_BOARD_COLUMNS: &str = "board_columns";
 
+/// 插件私有设置键：委托嵌套深度上限。
+///
+/// 与 [`KEY_BOARD_COLUMNS`] 一样**不在** `plugin.toml` 的 `[[settings]]` 里：
+/// 宿主设置页没有这一项，值来自 `settings.json`；缺失时按默认 2 层、夹紧到
+/// 1..=8。委托深度只影响桥接入口（有 `parent_task_id` 的任务），UI 直发的
+/// 委托永远是第 0 层。
+pub const KEY_MAX_DELEGATION_DEPTH: &str = "max_delegation_depth";
+
 /// 插件持久化的设置文件名。
 pub const SETTINGS_FILE: &str = "settings.json";
 
@@ -388,6 +396,15 @@ impl Settings {
         value.clamp(1.0, 16.0).round() as usize
     }
 
+    /// 委托嵌套深度上限（1..=8，默认 2）。
+    ///
+    /// 插件私有设置，不在宿主 Schema 里；没有持久化值时按 2 层。上限的作用是
+    /// 防止「一个委托再委托」指数级拉起子进程。
+    pub fn max_delegation_depth(&self) -> u8 {
+        let value = self.number(KEY_MAX_DELEGATION_DEPTH, 2.0);
+        value.clamp(1.0, 8.0).round() as u8
+    }
+
     /// 是否启用本地服务。
     pub fn enable_local_server(&self) -> bool {
         self.boolean(KEY_ENABLE_LOCAL_SERVER, false)
@@ -535,9 +552,12 @@ mod tests {
         let mut values = SettingsValues::new();
         values.insert(KEY_MAX_PARALLEL, SettingValue::Number(999.0));
         values.insert(KEY_LOCAL_SERVER_PORT, SettingValue::Number(1.0));
+        // 插件私有设置：不在 Schema 里，也要按同一套夹紧规则处理。
+        values.insert(KEY_MAX_DELEGATION_DEPTH, SettingValue::Number(999.0));
         let settings = Settings::from_values(values);
         assert_eq!(settings.max_parallel(), 16);
         assert_eq!(settings.local_server_port(), 1024);
+        assert_eq!(settings.max_delegation_depth(), 8, "深度上限是 1..=8");
     }
 
     #[test]
@@ -545,6 +565,7 @@ mod tests {
         let settings = Settings::default();
         assert_eq!(settings.default_agent(), "claude-code");
         assert_eq!(settings.max_parallel(), 4);
+        assert_eq!(settings.max_delegation_depth(), 2, "默认允许一层嵌套");
         assert!(!settings.enable_local_server());
         assert_eq!(settings.local_server_port(), 8790);
         assert!(settings.enable_notifications());

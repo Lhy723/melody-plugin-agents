@@ -19,12 +19,13 @@ use serde_json::{json, Value};
 use crate::error::{GitError, GitResult};
 use crate::forge::http::{send_json, HttpMethod, HttpRequest, HttpTransport, UreqTransport};
 use crate::forge::json::{
-    array, flag, labels, nested_flag, nested_text, number, required_number, required_text, text,
+    array, flag, labels, nested_flag, nested_text, number, object, required_number, required_text,
+    text,
 };
 use crate::forge::{
-    validate_draft, validate_page, CheckRun, CheckState, CheckSummary, ForgeClient, ForgeConfig,
-    ForgeKind, Issue, IssueDraft, IssueFilter, ItemState, MergeMethod, MergeResult, PullRequest,
-    StateFilter,
+    truncate_patch, validate_draft, validate_page, validate_pagination, CheckRun, CheckState,
+    CheckSummary, FileChange, ForgeClient, ForgeConfig, ForgeKind, Issue, IssueDraft, IssueFilter,
+    ItemState, MergeMethod, MergeResult, PullRequest, StateFilter,
 };
 
 const USER_AGENT: &str = concat!("melody-agents/", env!("CARGO_PKG_VERSION"));
@@ -146,11 +147,17 @@ impl ForgeClient for GitLabClient {
         Ok(issues)
     }
 
-    fn list_pull_requests(&self, state: StateFilter) -> GitResult<Vec<PullRequest>> {
+    fn list_pull_requests_page(
+        &self,
+        state: StateFilter,
+        page: u32,
+        per_page: u32,
+    ) -> GitResult<Vec<PullRequest>> {
+        validate_pagination(page, per_page)?;
         let query = crate::forge::http::query(&[
             ("state", gitlab_merge_state(state).to_string()),
-            ("page", "1".to_string()),
-            ("per_page", "100".to_string()),
+            ("page", page.to_string()),
+            ("per_page", per_page.to_string()),
             ("order_by", "updated_at".to_string()),
         ]);
         let value = self.get(&format!(
@@ -163,6 +170,25 @@ impl ForgeClient for GitLabClient {
             pulls.push(parse_merge_request(item, &self.config)?);
         }
         Ok(pulls)
+    }
+
+    fn pull_request_files(&self, number: u64) -> GitResult<Vec<FileChange>> {
+        // GitLab 的 `/changes` 一次返回全部改动，没有分页参数；大 MR 可能带 `overflow`
+        // 标记，此时平台本身也只给部分 diff，原样返回，不假装完整。
+        let value = self.get(&format!(
+            "/projects/{}/merge_requests/{number}/changes",
+            self.project()
+        ))?;
+        // 响应是 `{changes: [...]}` 的包装对象，不是裸数组；缺字段算解析失败，
+        // 不能静默变成空列表（那会被 UI 误解成「没改文件」）。
+        let changes = value.get("changes").ok_or_else(|| GitError::Decode {
+            context: "GitLab merge request changes".to_string(),
+            detail: "缺少字段 `changes`".to_string(),
+        })?;
+        array(changes, "GitLab merge request changes")?
+            .iter()
+            .map(parse_file_change)
+            .collect()
     }
 
     fn checks(&self, pr_number: u64) -> GitResult<Vec<CheckRun>> {
@@ -297,6 +323,41 @@ fn parse_merge_request(value: &Value, config: &ForgeConfig) -> GitResult<PullReq
         checks_summary: summary_from_pipeline(&pipeline_status),
         head_sha: text(value, "sha"),
         repo: config.repo_path(),
+    })
+}
+
+fn parse_file_change(value: &Value) -> GitResult<FileChange> {
+    let context = "GitLab merge request change";
+    object(value, context)?;
+    let new_path = text(value, "new_path");
+    let old_path = text(value, "old_path");
+    let renamed = flag(value, "renamed_file");
+    // GitLab 不给 `status`，只给三个布尔；优先级与平台语义一致：新增/删除优先，
+    // 其次才是重命名（一个文件不会同时是新增和重命名）。
+    let status = if flag(value, "new_file") {
+        "added"
+    } else if flag(value, "deleted_file") {
+        "removed"
+    } else if renamed {
+        "renamed"
+    } else {
+        "modified"
+    };
+    let path = if new_path.is_empty() {
+        old_path.clone()
+    } else {
+        new_path
+    };
+    let diff = text(value, "diff");
+    // 未重命名时 GitLab 的 `old_path` 与 `new_path` 相同，不该上报成「旧路径」。
+    let old_path = (renamed && !old_path.is_empty() && old_path != path).then_some(old_path);
+    Ok(FileChange {
+        path,
+        old_path,
+        status: status.to_string(),
+        additions: number(value, "additions").unwrap_or(0),
+        deletions: number(value, "deletions").unwrap_or(0),
+        patch: (!diff.is_empty()).then(|| truncate_patch(diff)),
     })
 }
 

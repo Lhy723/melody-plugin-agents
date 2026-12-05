@@ -171,6 +171,7 @@ pub fn assistant_message(id: &str) -> MessageVm {
         ),
         input_tokens: 1200,
         output_tokens: 340,
+        ui_render: None,
     }
 }
 
@@ -245,12 +246,14 @@ pub fn issues() -> Vec<IssueVm> {
             title: "登录页白屏".to_string(),
             state: "open".to_string(),
             assignee: "lhy".to_string(),
+            labels: vec!["缺陷".to_string()],
         },
         IssueVm {
             number: 8,
             title: "补充集成测试".to_string(),
             state: "closed".to_string(),
             assignee: "alma".to_string(),
+            labels: vec!["测试".to_string(), "缺陷".to_string()],
         },
     ]
 }
@@ -386,6 +389,8 @@ pub fn delegations() -> Vec<DelegationVm> {
         percent: 40,
         message: "正在读取 src/session.rs".to_string(),
         status: "running".to_string(),
+        depth: 1,
+        queue_position: None,
     }]
 }
 

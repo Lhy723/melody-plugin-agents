@@ -92,6 +92,8 @@ async fn run() -> i32 {
         env,
         authorized: Arc::new(RwLock::new(authorized_seed)),
         default_agent: Arc::new(RwLock::new(default_agent_seed)),
+        // 真正的值在 `start` 帧后由 App 写入；这里的 2 只是启动窗口的默认。
+        max_delegation_depth: Arc::new(std::sync::atomic::AtomicU8::new(2)),
         db,
         repos,
         registry: Arc::new(registry),

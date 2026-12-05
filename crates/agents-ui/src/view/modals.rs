@@ -61,7 +61,54 @@ impl AgentsView {
         if self.mcp_rollback_confirm {
             modals.push(self.build_mcp_rollback_modal());
         }
+        if self.pr_files.is_some() {
+            modals.push(self.build_pr_files_modal());
+        }
         modals
+    }
+
+    /// 拉取请求文件变更：路径 / 状态 / 增删行数，空态与失败态各有说明。
+    pub(crate) fn build_pr_files_modal(&self) -> ViewNode {
+        let Some(state) = &self.pr_files else {
+            // 只有面板存在时才会进树；这里返回占位而不是一个 `#0` 的空模态，
+            // 免得「关闭」与迟到回执同帧时把面板又画回来。
+            return ViewNode::Spacer;
+        };
+        let (number, loading, error, files) = (
+            state.number,
+            state.loading,
+            state.error.clone(),
+            state.files.clone(),
+        );
+        let mut children: Vec<ViewNode> = Vec::new();
+        if loading {
+            children.push(muted_text("正在读取文件变更…"));
+            children.push(ViewNode::Skeleton {
+                width: None,
+                height: 18.0,
+                radius: agents_protocol::RadiusToken::Sm,
+            });
+        } else if let Some(error) = error {
+            children.push(alert("读取失败", Some(error), ColorToken::Danger));
+        } else if files.is_empty() {
+            children.push(empty("没有文件变更", "这个拉取请求没有改动任何文件"));
+        } else {
+            children.push(muted_text(format!("共 {} 个文件", files.len())));
+            children.push(pr_files_table(&files));
+            if files.len() > MAX_TABLE_ROWS {
+                children.push(alert(
+                    "文件过多，已截断",
+                    Some(format!("只展示前 {MAX_TABLE_ROWS} 个文件。")),
+                    ColorToken::Warning,
+                ));
+            }
+        }
+        ViewNode::Modal {
+            id: MODAL_PR_FILES.to_string(),
+            open: true,
+            title: format!("拉取请求 #{number} 的文件"),
+            child: Box::new(vstack_gap(Spacing::Sm, children)),
+        }
     }
 
     /// MCP Server 安装预览：先把目标路径、覆盖风险与权限摊开，再让用户确认。
@@ -457,4 +504,35 @@ impl AgentsView {
             )),
         }
     }
+}
+
+/// 文件变更表：路径 / 状态 / 增 / 删。
+fn pr_files_table(files: &[FileChangeVm]) -> ViewNode {
+    let headers = vec![
+        "路径".to_string(),
+        "状态".to_string(),
+        "+".to_string(),
+        "−".to_string(),
+    ];
+    let rows: Vec<Vec<String>> = files
+        .iter()
+        .take(MAX_TABLE_ROWS)
+        .map(|file| {
+            let path = match &file.old_path {
+                Some(old) if !old.trim().is_empty() && old != &file.path => format!(
+                    "{} → {}",
+                    crate::text::truncate_chars(old, 60),
+                    crate::text::truncate_chars(&file.path, 60)
+                ),
+                _ => crate::text::truncate_chars(&file.path, 120),
+            };
+            vec![
+                path,
+                status_label(&file.status),
+                file.additions.to_string(),
+                file.deletions.to_string(),
+            ]
+        })
+        .collect();
+    ViewNode::Table { headers, rows }
 }

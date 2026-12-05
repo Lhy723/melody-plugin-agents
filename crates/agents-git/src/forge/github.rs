@@ -22,9 +22,10 @@ use crate::forge::json::{
     text,
 };
 use crate::forge::{
-    validate_draft, validate_page, CheckRun, CheckState, CheckSummary, ForgeClient, ForgeConfig,
-    ForgeKind, Issue, IssueDraft, IssueFilter, ItemState, MergeMethod, MergeResult, PullRequest,
-    StateFilter,
+    truncate_patch, validate_draft, validate_page, validate_pagination, CheckRun, CheckState,
+    CheckSummary, FileChange, ForgeClient, ForgeConfig, ForgeKind, Issue, IssueDraft, IssueFilter,
+    ItemState, MergeMethod, MergeResult, PullRequest, StateFilter, FILE_PAGE_SIZE,
+    MAX_PULL_REQUEST_FILES,
 };
 
 /// `User-Agent`：GitHub 对无 UA 的请求直接 403。
@@ -184,11 +185,17 @@ impl ForgeClient for GitHubClient {
         Ok(issues)
     }
 
-    fn list_pull_requests(&self, state: StateFilter) -> GitResult<Vec<PullRequest>> {
+    fn list_pull_requests_page(
+        &self,
+        state: StateFilter,
+        page: u32,
+        per_page: u32,
+    ) -> GitResult<Vec<PullRequest>> {
+        validate_pagination(page, per_page)?;
         let query = crate::forge::http::query(&[
             ("state", github_state(state).to_string()),
-            ("per_page", "100".to_string()),
-            ("page", "1".to_string()),
+            ("per_page", per_page.to_string()),
+            ("page", page.to_string()),
         ]);
         let value = self.get(&format!("{}/pulls?{query}", self.repo_root()))?;
         let items = array(&value, "pulls")?;
@@ -197,6 +204,35 @@ impl ForgeClient for GitHubClient {
             pulls.push(parse_pull_request(item, &self.config)?);
         }
         Ok(pulls)
+    }
+
+    fn pull_request_files(&self, number: u64) -> GitResult<Vec<FileChange>> {
+        let mut files = Vec::new();
+        let mut page = 1u32;
+        loop {
+            let query = crate::forge::http::query(&[
+                ("per_page", FILE_PAGE_SIZE.to_string()),
+                ("page", page.to_string()),
+            ]);
+            let value = self.get(&format!(
+                "{}/pulls/{number}/files?{query}",
+                self.repo_root()
+            ))?;
+            let items = array(&value, "files")?;
+            let received = items.len();
+            for item in items {
+                if files.len() >= MAX_PULL_REQUEST_FILES {
+                    break;
+                }
+                files.push(parse_file_change(item)?);
+            }
+            // 不足一页说明已经到底；到 300 条上限后也不再翻页（GitHub 最多只给到这里）。
+            if received < FILE_PAGE_SIZE as usize || files.len() >= MAX_PULL_REQUEST_FILES {
+                break;
+            }
+            page += 1;
+        }
+        Ok(files)
     }
 
     fn checks(&self, pr_number: u64) -> GitResult<Vec<CheckRun>> {
@@ -303,6 +339,22 @@ fn parse_pull_request(value: &Value, config: &ForgeConfig) -> GitResult<PullRequ
         checks_summary: CheckSummary::default(),
         head_sha: nested_text(value, &["head", "sha"]),
         repo: config.repo_path(),
+    })
+}
+
+fn parse_file_change(value: &Value) -> GitResult<FileChange> {
+    let context = "GitHub pull request file";
+    object(value, context)?;
+    // 只有重命名/复制时才有 `previous_filename`；其余情况缺失或为空都按「没有旧路径」。
+    let previous = text(value, "previous_filename");
+    let patch = text(value, "patch");
+    Ok(FileChange {
+        path: required_text(value, "filename", context)?,
+        old_path: (!previous.is_empty()).then_some(previous),
+        status: text(value, "status"),
+        additions: number(value, "additions").unwrap_or(0),
+        deletions: number(value, "deletions").unwrap_or(0),
+        patch: (!patch.is_empty()).then(|| truncate_patch(patch)),
     })
 }
 

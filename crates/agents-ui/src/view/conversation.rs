@@ -50,47 +50,70 @@ impl AgentsView {
         let Some(delegation) = self.active_delegation() else {
             return ViewNode::Spacer;
         };
-        let percent = delegation.percent.min(100);
+        // 排队中的条只报位次，不报进度：`percent` 是上一轮残留值，照抄会
+        // 让人以为它已经在跑。
+        let queued = delegation.queue_position;
+        let percent = if queued.is_some() {
+            0
+        } else {
+            delegation.percent.min(100)
+        };
+        let status_text = match queued {
+            Some(position) => format!("排队中 #{position}"),
+            None => status_label(&delegation.status),
+        };
         let steer = self
             .delegation_steer
             .get(&delegation.task_id)
             .cloned()
             .unwrap_or_default();
+        let steer_row = if queued.is_some() {
+            hstack_wrap(vec![muted_text("排队中，暂不能追加引导")])
+        } else {
+            hstack_wrap(vec![
+                ViewNode::Input {
+                    id: CONV_DELEGATION_STEER.to_string(),
+                    value: steer,
+                    label: None,
+                    placeholder: Some("追加引导".to_string()),
+                    secret: false,
+                },
+                small_button(CONV_DELEGATION_STEER_SEND, "引导", Some("hand")),
+            ])
+        };
+        let mut head = vec![
+            badge(status_text, ColorToken::Primary),
+            ViewNode::Text {
+                content: format!(
+                    "委托给 {}",
+                    crate::text::truncate_chars(&delegation.agent, 40)
+                ),
+                style: TextStyle {
+                    size: TextSize::Sm,
+                    weight: TextWeight::Medium,
+                    ..TextStyle::default()
+                },
+            },
+        ];
+        if delegation.depth > 0 {
+            head.push(badge(
+                format!("深度 {}", delegation.depth),
+                ColorToken::Muted,
+            ));
+        }
+        head.push(ViewNode::Spacer);
+        head.push(muted_text(format!("{percent}%")));
+        head.push(small_button(CONV_DELEGATION_CANCEL, "取消", Some("x")));
         let body = vstack_gap(
             Spacing::Xs,
             vec![
-                hstack_wrap(vec![
-                    badge(status_label(&delegation.status), ColorToken::Primary),
-                    ViewNode::Text {
-                        content: format!(
-                            "委托给 {}",
-                            crate::text::truncate_chars(&delegation.agent, 40)
-                        ),
-                        style: TextStyle {
-                            size: TextSize::Sm,
-                            weight: TextWeight::Medium,
-                            ..TextStyle::default()
-                        },
-                    },
-                    ViewNode::Spacer,
-                    muted_text(format!("{percent}%")),
-                    small_button(CONV_DELEGATION_CANCEL, "取消", Some("x")),
-                ]),
+                hstack_wrap(head),
                 ViewNode::Progress {
                     value: f32::from(percent) / 100.0,
                     label: Some(crate::text::format_percent(f32::from(percent) / 100.0)),
                 },
                 muted_text(crate::text::truncate_chars(&delegation.message, 120)),
-                hstack_wrap(vec![
-                    ViewNode::Input {
-                        id: CONV_DELEGATION_STEER.to_string(),
-                        value: steer,
-                        label: None,
-                        placeholder: Some("追加引导".to_string()),
-                        secret: false,
-                    },
-                    small_button(CONV_DELEGATION_STEER_SEND, "引导", Some("hand")),
-                ]),
+                steer_row,
             ],
         );
         // 只给一个淡淡的底，暗示它是「浮在上面的一层」而不是对话流的一部分。
@@ -319,6 +342,14 @@ impl AgentsView {
             id: ids.markdown.clone(),
             props: markdown_props(&message.content),
         });
+
+        // 动态 UI 块夹在正文与思考/工具之间：先读文字，再看结构化摘要，
+        // 最后才是折叠起来的执行细节。
+        if let Some(raw) = &message.ui_render {
+            if let Some(node) = crate::ui_render::render(raw, ids.stem()) {
+                body.push(node);
+            }
+        }
 
         if !message.thinking.trim().is_empty() {
             let expanded = self.accordion_open(&ids.thinking_accordion, "thinking");

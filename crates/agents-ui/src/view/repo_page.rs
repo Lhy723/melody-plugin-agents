@@ -285,20 +285,73 @@ impl AgentsView {
         let issues = self.visible_issues();
         let pulls = self.visible_pulls();
         children.push(divider());
-        children.push(text("议题"));
+        children.push(hstack_wrap(vec![
+            self.repo_label_select(REPO_PAGE_LABEL_FILTER),
+            muted_text(format!("议题 {} 条", issues.len())),
+        ]));
         if issues.is_empty() {
             children.push(muted_text("暂无议题"));
         } else {
             children.push(repo_issue_table(&issues));
         }
+        children.push(self.repo_pagination("issues"));
         children.push(text("拉取请求"));
         if pulls.is_empty() {
             children.push(muted_text("暂无拉取请求"));
         } else {
-            children.push(repo_pull_table(&pulls));
+            children.push(repo_pull_rows(&pulls, REPO_PULL_FILES_PREFIX));
         }
+        children.push(self.repo_pagination("pulls"));
 
         vstack_gap(Spacing::Sm, children)
+    }
+
+    /// 议题标签筛选下拉：第一项「全部」，其余是已加载议题里出现过的标签。
+    pub(crate) fn repo_label_select(&self, id: &str) -> ViewNode {
+        let mut options = vec![option(DEFAULT_REPO_FILTER, "全部标签")];
+        // 宿主最多 64 项：给「全部」留一格。
+        options.extend(
+            self.repo_issue_labels()
+                .iter()
+                .take(63)
+                .map(|label| option(label, crate::text::truncate_chars(label, 24))),
+        );
+        // 选中的标签可能已经被新数据刷掉：渲染时回落到「全部」，与状态机
+        // 里的 reconcile 双保险。
+        let selected = if options
+            .iter()
+            .any(|option| option.value == self.repo_label_filter)
+        {
+            self.repo_label_filter.clone()
+        } else {
+            DEFAULT_REPO_FILTER.to_string()
+        };
+        select(id, None, options, &selected)
+    }
+
+    /// 列表分页：`has_more` 只能推出「下一页存在」，所以页数按 `page + 1`
+    /// 展示；加载中换成一行说明（宿主 `Pagination` 没有禁用态，渲染出来就
+    /// 一定能点，必须整块换掉）。
+    pub(crate) fn repo_pagination(&self, kind: &str) -> ViewNode {
+        let id = match kind {
+            "issues" => REPO_ISSUES_PAGE,
+            _ => REPO_PULLS_PAGE,
+        };
+        let state = self.repo_pages.get(kind).cloned().unwrap_or_default();
+        let page = state.page.max(1);
+        if self.repo_page_loading.contains(kind) {
+            return muted_text(format!("正在加载第 {page} 页…"));
+        }
+        let page_count = if state.has_more {
+            page.saturating_add(1)
+        } else {
+            page
+        };
+        ViewNode::Pagination {
+            id: id.to_string(),
+            page,
+            page_count: page_count.max(1),
+        }
     }
 }
 
@@ -349,26 +402,52 @@ fn repo_issue_table(issues: &[IssueVm]) -> ViewNode {
     ViewNode::Table { headers, rows }
 }
 
-fn repo_pull_table(pulls: &[PullVm]) -> ViewNode {
-    let headers = vec![
-        "编号".to_string(),
-        "标题".to_string(),
-        "状态".to_string(),
-        "分支".to_string(),
-    ];
-    let rows: Vec<Vec<String>> = pulls
-        .iter()
-        .take(MAX_TABLE_ROWS)
-        .map(|pull| {
-            vec![
-                format!("#{}", pull.number),
-                crate::text::truncate_chars(&pull.title, 120),
-                status_label(&pull.state),
-                crate::text::truncate_chars(&pull.branch, 32),
-            ]
-        })
-        .collect();
-    ViewNode::Table { headers, rows }
+/// PR 行：编号 / 标题 / 状态 / 分支 / 「文件」按钮。
+///
+/// 用行列表而不是 `Table`，因为宿主的表格没有行内操作位 —— 而「看这个 PR 改了
+/// 哪些文件」正是列表里最常用的动作。
+pub(crate) fn repo_pull_rows(pulls: &[PullVm], prefix: &str) -> ViewNode {
+    if pulls.is_empty() {
+        return muted_text("暂无拉取请求");
+    }
+    let mut rows: Vec<ViewNode> = Vec::with_capacity(pulls.len().min(MAX_TABLE_ROWS) + 1);
+    rows.push(muted_text("编号 · 标题 · 状态 · 分支"));
+    for pull in pulls.iter().take(MAX_TABLE_ROWS) {
+        rows.push(hstack_wrap(vec![
+            ViewNode::Text {
+                content: format!("#{}", pull.number),
+                style: agents_protocol::TextStyle {
+                    size: agents_protocol::TextSize::Sm,
+                    weight: agents_protocol::TextWeight::Medium,
+                    ..agents_protocol::TextStyle::default()
+                },
+            },
+            ViewNode::Text {
+                content: crate::text::truncate_chars(&pull.title, 80),
+                style: agents_protocol::TextStyle::default(),
+            },
+            badge(status_label(&pull.state), repo_status_tone(&pull.state)),
+            muted_text(crate::text::truncate_chars(&pull.branch, 32)),
+            ViewNode::Spacer,
+            ViewNode::Button {
+                id: format!("{prefix}{}", pull.number),
+                label: "文件".to_string(),
+                style: ButtonStyle::Ghost,
+                disabled: false,
+                icon: Some("file-diff".to_string()),
+                tooltip: Some("查看这个拉取请求的文件变更".to_string()),
+                loading: false,
+                size: ControlSize::Sm,
+            },
+        ]));
+    }
+    if pulls.len() > MAX_TABLE_ROWS {
+        rows.push(muted_text(format!(
+            "另有 {} 个拉取请求未展示",
+            pulls.len() - MAX_TABLE_ROWS
+        )));
+    }
+    vstack_gap(Spacing::Xs, rows)
 }
 
 fn repo_status_tone(status: &str) -> ColorToken {

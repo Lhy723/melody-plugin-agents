@@ -11,7 +11,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use agents_acp::{PromptOutcome, SessionEvent};
@@ -201,6 +201,8 @@ pub struct Services {
     pub authorized: Arc<RwLock<Vec<PathBuf>>>,
     /// 当前默认 Agent（`start` / `settings_changed` 时由主循环更新；桥接任务用）。
     pub default_agent: Arc<RwLock<String>>,
+    /// 委托嵌套深度上限（`start` / `settings_changed` 时由主循环更新；桥接任务用）。
+    pub max_delegation_depth: Arc<AtomicU8>,
     /// 数据库。
     pub db: Db,
     /// 仓储集合。
@@ -320,6 +322,17 @@ impl Services {
         if let Ok(mut guard) = self.default_agent.write() {
             *guard = agent.into();
         }
+    }
+
+    /// 委托嵌套深度上限（1..=8，默认 2）。
+    pub fn max_delegation_depth(&self) -> u8 {
+        self.max_delegation_depth.load(Ordering::SeqCst).clamp(1, 8)
+    }
+
+    /// 更新委托嵌套深度上限（设置变更时由主循环调用）。
+    pub fn set_max_delegation_depth(&self, depth: u8) {
+        self.max_delegation_depth
+            .store(depth.clamp(1, 8), Ordering::SeqCst);
     }
 
     /// 读取某个会话的 worktree。

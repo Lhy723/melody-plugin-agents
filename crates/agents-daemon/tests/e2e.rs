@@ -1161,6 +1161,8 @@ fn bridge_submit_reports_progress_and_completion() -> TestResult {
         agent: Some("fake".to_string()),
         workspace: None,
         model: None,
+        // 顶层任务没有父任务（深度 0）。
+        parent_task_id: None,
     })?;
 
     // 立刻收到「已受理」。
@@ -1208,6 +1210,8 @@ fn bridge_submit_reports_progress_and_completion() -> TestResult {
         agent: Some("fake".to_string()),
         workspace: None,
         model: None,
+        // 顶层任务没有父任务（深度 0）。
+        parent_task_id: None,
     })?;
     let accepted = client.recv(Instant::now() + Duration::from_secs(15))?;
     assert!(
@@ -1387,6 +1391,8 @@ fn bridge_steer_task_reports_progress() -> TestResult {
         agent: Some("fake".to_string()),
         workspace: None,
         model: None,
+        // 顶层任务没有父任务（深度 0）。
+        parent_task_id: None,
     })?;
 
     // 等到「正在执行」：说明回合已经跑起来，steer 才会走 Queued/Delivered。

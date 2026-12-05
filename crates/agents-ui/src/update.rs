@@ -213,6 +213,25 @@ pub enum ViewUpdate {
         /// 拉取请求列表。
         pulls: Vec<PullVm>,
     },
+    /// 一个拉取请求的文件变更（按编号覆盖当前打开的文件面板）。
+    RepoPullFiles {
+        /// 拉取请求编号。
+        number: u64,
+        /// 文件列表。
+        files: Vec<crate::model::FileChangeVm>,
+    },
+    /// 仓库列表翻页结果。
+    ///
+    /// `has_more` 为真表示这一页之后还有内容；UI 只用它推 `Pagination` 的
+    /// 页数，不维护总数。
+    RepoPageState {
+        /// 列表类型（`issues` / `pulls`）。
+        kind: String,
+        /// 当前页（从 1 开始）。
+        page: u32,
+        /// 是否还有下一页。
+        has_more: bool,
+    },
     /// CI 检查结果。
     ChecksUpdated {
         /// 仓库连接 id。

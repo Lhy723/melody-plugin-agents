@@ -41,6 +41,7 @@ pub(crate) mod ids;
 pub mod model;
 pub mod setting;
 pub(crate) mod text;
+pub(crate) mod ui_render;
 pub mod update;
 mod view;
 

@@ -1,8 +1,9 @@
 //! 代码托管平台客户端（GitHub / GitLab / Gitea / Forgejo）。
 //!
-//! 仓库面板要做的事只有五件：列 Issue、列 PR、看 CI Checks、合并 PR、建 Issue，外加
-//! 「Issue 一键转待办」。四家平台把这五件事拆成了四套 REST 方言，因此这里用
-//! [`ForgeClient`] 收口：**面板层只认这一套类型**，方言差异全部压在各家实现里。
+//! 仓库面板要做的事只有六件：列 Issue、列 PR、看 PR 改了哪些文件、看 CI Checks、
+//! 合并 PR、建 Issue，外加「Issue 一键转待办」。四家平台把这六件事拆成了四套 REST
+//! 方言，因此这里用 [`ForgeClient`] 收口：**面板层只认这一套类型**，方言差异全部压在
+//! 各家实现里。
 //!
 //! 安全约束（`docs/07` 3.12 的硬要求）：
 //!
@@ -316,6 +317,27 @@ pub struct PullRequest {
     pub repo: String,
 }
 
+/// Pull Request 里改动的一个文件。
+///
+/// 四家平台的字段名不同（GitHub `filename` / GitLab `new_path` / Gitea `filename`），
+/// 但语义一致；`status` 统一成 `added` / `removed` / `modified` / `renamed` 四种
+/// （GitHub 还可能原样返回 `copied` / `changed` 等少见值，保留原文便于排障）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileChange {
+    /// 当前路径（重命名后是新路径）。
+    pub path: String,
+    /// 重命名前的路径；未重命名时为 `None`。
+    pub old_path: Option<String>,
+    /// 变更类型：`added` / `removed` / `modified` / `renamed`（平台少见值原样保留）。
+    pub status: String,
+    /// 新增行数（平台不提供时为 0）。
+    pub additions: u64,
+    /// 删除行数（平台不提供时为 0）。
+    pub deletions: u64,
+    /// 补丁文本；二进制文件或平台省略时为 `None`。**最多 4 KiB**，超出部分被截断。
+    pub patch: Option<String>,
+}
+
 /// 一条 CI 检查。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckRun {
@@ -460,9 +482,23 @@ pub fn to_todo(issue: &Issue) -> TodoDraft {
     }
 }
 
+/// 默认每页条数（与 [`IssueFilter::default`] 保持一致）。
+pub const DEFAULT_PER_PAGE: u32 = 30;
+
+/// PR 文件列表的单次分页条数（GitHub / Gitea 的上限都是 100）。
+pub const FILE_PAGE_SIZE: u32 = 100;
+
+/// PR 文件列表的最大条数：GitHub 的 `/files` 最多只让翻到 300 条，其余平台对齐同一上限，
+/// 避免面板被超大 PR 拖垮。
+pub const MAX_PULL_REQUEST_FILES: usize = 300;
+
+/// 单条 `patch` 保留的字节上限（4 KiB）。超出部分直接丢弃，不追加省略标记 ——
+/// 标记同样要占字节，会让「不超过 4 KiB」这条约束变得含糊。
+pub const MAX_PATCH_BYTES: usize = 4 * 1024;
+
 /// 四家平台的统一接口。
 ///
-/// 实现者只需关心「怎么把自家 JSON 变成这五个返回值」，超时、错误分类、令牌头部
+/// 实现者只需关心「怎么把自家 JSON 变成这几个返回值」，超时、错误分类、令牌头部
 /// 都在 [`http`] 与各家实现里收口。
 pub trait ForgeClient {
     /// 平台标识。
@@ -471,8 +507,32 @@ pub trait ForgeClient {
     /// 列 Issue。
     fn list_issues(&self, filter: &IssueFilter) -> GitResult<Vec<Issue>>;
 
-    /// 列 Pull Request / Merge Request。
-    fn list_pull_requests(&self, state: StateFilter) -> GitResult<Vec<PullRequest>>;
+    /// 列 Pull Request / Merge Request（第一页，每页 [`DEFAULT_PER_PAGE`] 条）。
+    ///
+    /// 默认转发到 [`ForgeClient::list_pull_requests_page`]，保留这个签名是为了
+    /// 不打断既有调用方。
+    fn list_pull_requests(&self, state: StateFilter) -> GitResult<Vec<PullRequest>> {
+        self.list_pull_requests_page(state, 1, DEFAULT_PER_PAGE)
+    }
+
+    /// 分页列 Pull Request / Merge Request。
+    fn list_pull_requests_page(
+        &self,
+        state: StateFilter,
+        page: u32,
+        per_page: u32,
+    ) -> GitResult<Vec<PullRequest>>;
+
+    /// 列某个 PR 改动的文件。
+    ///
+    /// 默认返回 [`GitError::Unsupported`]：新增平台若没实现，UI 应显示「当前平台不支持」
+    /// 而不是一个空列表 —— 空列表会被误解成「这个 PR 没改文件」。
+    fn pull_request_files(&self, number: u64) -> GitResult<Vec<FileChange>> {
+        let _ = number;
+        Err(GitError::Unsupported {
+            feature: "当前平台不支持查看 Pull Request 文件列表".to_string(),
+        })
+    }
 
     /// 列某个 PR 的 CI 检查。
     fn checks(&self, number: u64) -> GitResult<Vec<CheckRun>>;
@@ -484,15 +544,32 @@ pub trait ForgeClient {
     fn create_issue(&self, draft: &IssueDraft) -> GitResult<Issue>;
 }
 
-/// 各平台共用的页面参数校验。
-pub(crate) fn validate_page(filter: &IssueFilter) -> GitResult<()> {
-    if filter.page == 0 {
+/// 分页参数校验（Issue 与 PR 共用）。
+pub(crate) fn validate_pagination(page: u32, per_page: u32) -> GitResult<()> {
+    if page == 0 {
         return Err(GitError::invalid("页码从 1 开始"));
     }
-    if filter.per_page == 0 || filter.per_page > 100 {
+    if per_page == 0 || per_page > 100 {
         return Err(GitError::invalid("每页条数必须在 1..=100 之间"));
     }
     Ok(())
+}
+
+/// 各平台共用的页面参数校验。
+pub(crate) fn validate_page(filter: &IssueFilter) -> GitResult<()> {
+    validate_pagination(filter.page, filter.per_page)
+}
+
+/// 把补丁截到 [`MAX_PATCH_BYTES`] 字节以内，且不切断 UTF-8 字符。
+pub(crate) fn truncate_patch(patch: String) -> String {
+    if patch.len() <= MAX_PATCH_BYTES {
+        return patch;
+    }
+    let mut cut = MAX_PATCH_BYTES;
+    while cut > 0 && !patch.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    patch.get(..cut).unwrap_or_default().to_string()
 }
 
 /// 各平台共用的 Issue 草稿校验。

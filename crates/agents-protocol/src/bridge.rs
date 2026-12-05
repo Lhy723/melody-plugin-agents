@@ -67,6 +67,12 @@ pub enum BridgeFrame {
         /// 覆盖默认模型。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
+        /// 父任务 id（嵌套委托时由调用方带上）。
+        ///
+        /// daemon 用它算深度（parent.depth + 1），并按设置 `max_delegation_depth`
+        /// 拒绝过深的调用；找不到父任务时按 0 层处理。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_task_id: Option<String>,
     },
     /// 查询任务状态；`task_id` 缺省表示列出全部任务。
     QueryStatus {
@@ -164,6 +170,7 @@ impl BridgeFrame {
             agent: None,
             workspace: None,
             model: None,
+            parent_task_id: None,
         }
     }
 
@@ -304,13 +311,19 @@ impl BridgeFrame {
     pub fn validate(&self) -> Result<(), ProtocolError> {
         match self {
             Self::SubmitTask {
-                prompt, task_id, ..
+                prompt,
+                task_id,
+                parent_task_id,
+                ..
             } => {
                 if prompt.trim().is_empty() {
                     return Err(ProtocolError::EmptyField { field: "prompt" });
                 }
                 if let Some(task_id) = task_id {
                     check_non_empty("task_id", task_id)?;
+                }
+                if let Some(parent) = parent_task_id {
+                    check_non_empty("parent_task_id", parent)?;
                 }
                 Ok(())
             }
@@ -546,6 +559,53 @@ mod tests {
             assert!(!line.contains('\n'));
             assert_eq!(BridgeFrame::decode(&line)?, frame);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn submit_task_carries_parent_for_nested_delegation() -> Result<(), ProtocolError> {
+        let frame = BridgeFrame::SubmitTask {
+            request_id: 11,
+            task_id: Some("task-child".to_string()),
+            prompt: "子任务".to_string(),
+            agent: None,
+            workspace: None,
+            model: None,
+            parent_task_id: Some("task-parent".to_string()),
+        };
+        let line = frame.encode()?;
+        assert!(
+            line.contains("parent_task_id"),
+            "父任务 id 必须上线：{line}"
+        );
+        assert_eq!(BridgeFrame::decode(&line)?, frame);
+
+        // 旧客户端不带该字段：解码成功且按「没有父任务」处理。
+        let legacy =
+            BridgeFrame::decode(r#"{"type":"submit_task","request_id":1,"prompt":"旧版"}"#)?;
+        match legacy {
+            BridgeFrame::SubmitTask { parent_task_id, .. } => {
+                assert!(parent_task_id.is_none(), "缺省应为 None");
+            }
+            other => panic!("应解码为 SubmitTask，实际：{other:?}"),
+        }
+
+        // 空白父任务 id 是坏数据，不静默当成 None。
+        let blank = BridgeFrame::SubmitTask {
+            request_id: 12,
+            task_id: None,
+            prompt: "子任务".to_string(),
+            agent: None,
+            workspace: None,
+            model: None,
+            parent_task_id: Some("   ".to_string()),
+        };
+        assert!(matches!(
+            blank.validate(),
+            Err(ProtocolError::EmptyField {
+                field: "parent_task_id"
+            })
+        ));
         Ok(())
     }
 

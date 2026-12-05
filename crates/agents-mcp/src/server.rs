@@ -224,6 +224,7 @@ impl<B: TaskBackend> McpServer<B> {
             agent: optional_string(arguments, "agent")?,
             workspace: optional_string(arguments, "workspace")?,
             model: optional_string(arguments, "model")?,
+            parent_task_id: optional_string(arguments, "parent_task_id")?,
         };
         // MCP 没有服务端主动推送：阻塞收集进度，最后把末尾若干条拼进文本。
         match self.backend.delegate(
@@ -373,6 +374,10 @@ fn tool_definitions() -> Value {
                     "model": {
                         "type": "string",
                         "description": "覆盖该 Agent 的默认模型 id"
+                    },
+                    "parent_task_id": {
+                        "type": "string",
+                        "description": "父任务 id。嵌套委托时传入当前任务的 id，daemon 据此计算委托深度并挡住超过上限的调用；没有父任务时省略"
                     }
                 },
                 "required": ["prompt"],
@@ -895,6 +900,18 @@ mod tests {
         }
         // 文档里的可选 list_workspaces 因桥接 v1 没有对应帧而删除，这里钉住现状。
         assert!(!names.contains(&"list_workspaces"));
+        // 嵌套委托的父任务 id 是可选参数，必须出现在 delegate_task 的 schema 里。
+        let delegate = tools
+            .iter()
+            .find(|tool| tool["name"] == "delegate_task")
+            .cloned()
+            .unwrap_or(Value::Null);
+        assert!(
+            delegate["inputSchema"]["properties"]
+                .get("parent_task_id")
+                .is_some(),
+            "delegate_task 缺 parent_task_id：{delegate}"
+        );
     }
 
     #[test]
@@ -911,7 +928,11 @@ mod tests {
             }],
         ));
         let server = McpServer::new(backend);
-        let reply = call(&server, "delegate_task", json!({"prompt": "修一个 bug"}));
+        let reply = call(
+            &server,
+            "delegate_task",
+            json!({"prompt": "修一个 bug", "parent_task_id": "parent-7"}),
+        );
         assert_eq!(reply["id"], 1);
         assert_eq!(reply["result"]["isError"], false);
         let text = reply["result"]["content"][0]["text"]
@@ -925,6 +946,11 @@ mod tests {
         let requests = server.backend().seen_requests.borrow();
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].prompt, "修一个 bug");
+        assert_eq!(
+            requests[0].parent_task_id.as_deref(),
+            Some("parent-7"),
+            "parent_task_id 必须原样透传给桥接层"
+        );
     }
 
     #[test]

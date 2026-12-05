@@ -180,6 +180,38 @@ struct RepoTestResult {
     message: String,
 }
 
+/// 仓库列表某一类（议题 / 拉取请求）的分页游标。
+///
+/// 只记「现在第几页、还有没有下一页」：总数由 daemon 判断，UI 不猜也不缓存
+/// 跨页结果，免得两边的页边界漂移。
+#[derive(Debug, Clone)]
+struct RepoPageVm {
+    page: u32,
+    has_more: bool,
+}
+
+impl Default for RepoPageVm {
+    fn default() -> Self {
+        Self {
+            page: 1,
+            has_more: false,
+        }
+    }
+}
+
+/// 拉取请求文件面板的状态。
+#[derive(Debug, Clone, Default)]
+struct PrFilesState {
+    /// 打开的是哪个 PR。
+    number: u64,
+    /// 是否正在读取。
+    loading: bool,
+    /// 文件列表（daemon 回推后才填）。
+    files: Vec<FileChangeVm>,
+    /// 读取失败的原因（中文）。
+    error: Option<String>,
+}
+
 /// 委托模态的草稿。
 #[derive(Debug, Default)]
 struct DelegationDraft {
@@ -695,6 +727,14 @@ pub struct AgentsView {
     pull_select: Option<u64>,
     repo_filter_state: String,
     repo_filter_query: String,
+    /// 议题标签筛选（`all` 表示不过滤）。
+    repo_label_filter: String,
+    /// 议题 / 拉取请求各自的分页游标（键为 `issues` / `pulls`）。
+    repo_pages: BTreeMap<String, RepoPageVm>,
+    /// 正在翻页的列表（值为 `issues` / `pulls`）。
+    repo_page_loading: BTreeSet<String>,
+    /// 拉取请求文件面板（`Some` 时弹模态）。
+    pr_files: Option<PrFilesState>,
     branches: Vec<BranchVm>,
     branch_current: String,
     branch_selected: String,
@@ -905,6 +945,10 @@ impl AgentsView {
             pull_select: None,
             repo_filter_state: DEFAULT_REPO_FILTER.to_string(),
             repo_filter_query: String::new(),
+            repo_label_filter: DEFAULT_REPO_FILTER.to_string(),
+            repo_pages: BTreeMap::new(),
+            repo_page_loading: BTreeSet::new(),
+            pr_files: None,
             branches: Vec::new(),
             branch_current: String::new(),
             branch_selected: String::new(),
@@ -1331,11 +1375,11 @@ impl AgentsView {
             UiEvent::ListItemSelected { id, item_id } => {
                 self.on_list_select(&id, &item_id, &mut effects)
             }
-            // 以下事件当前没有对应控件（面包屑 / 分页 / 复选 / 画布点击），
-            // 显式忽略而不是 `_ => {}`：宿主以后加事件时编译器会提醒这里要补。
+            UiEvent::PageChanged { id, page } => self.on_page_changed(&id, page, &mut effects),
+            // 以下事件当前没有对应控件（面包屑 / 复选 / 画布点击），显式忽略
+            // 而不是 `_ => {}`：宿主以后加事件时编译器会提醒这里要补。
             UiEvent::CheckboxChanged { .. }
             | UiEvent::BreadcrumbClick { .. }
-            | UiEvent::PageChanged { .. }
             | UiEvent::CanvasClick { .. } => {}
         }
         effects
@@ -1777,6 +1821,18 @@ impl AgentsView {
                     effects.push(Effect::PreviewOffice { path });
                 }
             }
+            OFFICE_REFRESH => {
+                // 与按钮禁用条件同一套取值：预览里的路径优先，其次输入框。
+                let path = self
+                    .office
+                    .as_ref()
+                    .map(|preview| preview.path.clone())
+                    .filter(|path| !path.trim().is_empty())
+                    .unwrap_or_else(|| self.office_path.trim().to_string());
+                if !path.trim().is_empty() {
+                    effects.push(Effect::PreviewOffice { path });
+                }
+            }
             SIDEBAR_NEW_PROJECT => {
                 self.scaffold = ScaffoldDraft {
                     open: true,
@@ -2063,6 +2119,17 @@ impl AgentsView {
 
     /// 前缀型按钮：列表行内的「运行 / 合并 / 取消 / 卸载」等。
     fn on_prefixed_button(&mut self, id: &str, effects: &mut Vec<Effect>) {
+        // 仓库页与右抽屉各有一份 PR 行：两处前缀不同（同屏不撞 id），
+        // 但回传的都是同一个意图。
+        if let Some(rest) = id
+            .strip_prefix(REPO_PULL_FILES_PREFIX)
+            .or_else(|| id.strip_prefix(RIGHT_PULL_FILES_PREFIX))
+        {
+            if let Ok(number) = rest.parse::<u64>() {
+                self.open_pr_files(number, effects);
+            }
+            return;
+        }
         if let Some(rest) = id.strip_prefix(MCP_REGISTRY_INSTALL_PREFIX) {
             let index = parse_index(rest);
             // 不可安装的条目按钮本身是禁用的；这里再挡一次过期事件，别让
@@ -2628,6 +2695,11 @@ impl AgentsView {
                 self.sync_issue_select();
                 self.sync_pull_select();
             }
+            REPO_LABEL_FILTER | REPO_PAGE_LABEL_FILTER => {
+                // 标签只作用于议题：下拉选完要把「转待办」的选中项重算一遍。
+                self.repo_label_filter = value.to_string();
+                self.sync_issue_select();
+            }
             REPO_BRANCH_SELECT => self.branch_selected = value.to_string(),
             REPO_MERGE_METHOD => self.merge_method = value.to_string(),
             BOARD_COLUMNS_SELECT => {
@@ -2801,6 +2873,7 @@ impl AgentsView {
             }
             MODAL_MCP_INSTALL_PREVIEW => self.mcp_install_preview = None,
             MODAL_MCP_ROLLBACK => self.mcp_rollback_confirm = false,
+            MODAL_PR_FILES => self.pr_files = None,
             _ => {}
         }
     }
@@ -2841,6 +2914,52 @@ impl AgentsView {
             }
             _ => None,
         }
+    }
+
+    /// 仓库列表翻页：先把本地游标推到目标页，再发意图；加载态用一整个
+    /// 「正在加载」行替掉分页（宿主 `Pagination` 没有禁用态）。
+    fn on_page_changed(&mut self, id: &str, page: u32, effects: &mut Vec<Effect>) {
+        let kind = if id == REPO_ISSUES_PAGE {
+            "issues"
+        } else if id == REPO_PULLS_PAGE {
+            "pulls"
+        } else {
+            return;
+        };
+        if page == 0 {
+            return;
+        }
+        if self.repo_page_loading.contains(kind) {
+            return;
+        }
+        let Some(connection_id) = self.repo_connection.clone() else {
+            return;
+        };
+        let state = self.repo_pages.entry(kind.to_string()).or_default();
+        state.page = page;
+        self.repo_page_loading.insert(kind.to_string());
+        effects.push(Effect::RefreshRepoPage {
+            connection_id,
+            kind: kind.to_string(),
+            page,
+        });
+    }
+
+    /// 打开某个拉取请求的文件面板：先进入加载态，回执到了再填表。
+    fn open_pr_files(&mut self, number: u64, effects: &mut Vec<Effect>) {
+        let Some(connection_id) = self.repo_connection.clone() else {
+            return;
+        };
+        self.pr_files = Some(PrFilesState {
+            number,
+            loading: true,
+            files: Vec::new(),
+            error: None,
+        });
+        effects.push(Effect::RefreshPullRequestFiles {
+            connection_id,
+            number,
+        });
     }
 
     fn on_widget(
@@ -3313,11 +3432,20 @@ impl AgentsView {
             } => {
                 self.repo_connection = Some(connection_id);
                 self.issues = issues;
+                // 标签筛选是纯客户端的：新数据里已经没有选中标签时回落到「全部」。
+                self.reconcile_repo_label();
                 self.sync_issue_select();
                 if self.was_rendered(REPO_BODY) {
                     let body = self.build_repo_body();
                     ops.push(ViewPatchOp::ReplaceNode {
                         id: REPO_BODY.to_string(),
+                        node: body,
+                    });
+                }
+                if self.was_rendered(REPO_PAGE_BODY) {
+                    let body = self.build_repo_page_body();
+                    ops.push(ViewPatchOp::ReplaceNode {
+                        id: REPO_PAGE_BODY.to_string(),
                         node: body,
                     });
                 }
@@ -3335,6 +3463,53 @@ impl AgentsView {
                         id: REPO_BODY.to_string(),
                         node: body,
                     });
+                }
+            }
+            ViewUpdate::RepoPullFiles { number, files } => {
+                if let Some(state) = self.pr_files.as_mut() {
+                    // 用户可能在回执到达前就关掉 / 换了一个 PR：编号对不上
+                    // 的迟到数据不能覆盖面板。
+                    if state.number == number {
+                        state.files = files;
+                        state.loading = false;
+                        state.error = None;
+                    }
+                }
+                // 面板已经关掉时不要再把它画回去：`was_rendered` 看的是上一帧
+                // 的快照，关掉与迟到回执同帧到达时它仍然是 true。
+                if self.pr_files.is_some() && self.was_rendered(MODAL_PR_FILES) {
+                    let modal = self.build_pr_files_modal();
+                    ops.push(ViewPatchOp::ReplaceNode {
+                        id: MODAL_PR_FILES.to_string(),
+                        node: modal,
+                    });
+                }
+            }
+            ViewUpdate::RepoPageState {
+                kind,
+                page,
+                has_more,
+            } => {
+                let kind_key = kind.trim().to_ascii_lowercase();
+                if kind_key == "issues" || kind_key == "pulls" {
+                    let state = self.repo_pages.entry(kind_key.clone()).or_default();
+                    state.page = page.max(1);
+                    state.has_more = has_more;
+                    self.repo_page_loading.remove(&kind_key);
+                    if self.was_rendered(REPO_PAGE_BODY) {
+                        let body = self.build_repo_page_body();
+                        ops.push(ViewPatchOp::ReplaceNode {
+                            id: REPO_PAGE_BODY.to_string(),
+                            node: body,
+                        });
+                    }
+                    if self.was_rendered(REPO_BODY) {
+                        let body = self.build_repo_body();
+                        ops.push(ViewPatchOp::ReplaceNode {
+                            id: REPO_BODY.to_string(),
+                            node: body,
+                        });
+                    }
                 }
             }
             ViewUpdate::ChecksUpdated {
@@ -3788,6 +3963,31 @@ impl AgentsView {
                     self.file_loading = false;
                     self.replace_code_panes(&mut ops);
                 }
+                // 拉取请求文件 / 列表翻页失败同样不能停在加载态：错误进面板，
+                // 分页还原成可点击（否则用户被卡在「正在加载」上）。
+                if let Some(state) = self.pr_files.as_mut() {
+                    if state.loading {
+                        state.loading = false;
+                        state.error = Some(message.clone());
+                        if self.was_rendered(MODAL_PR_FILES) {
+                            let modal = self.build_pr_files_modal();
+                            ops.push(ViewPatchOp::ReplaceNode {
+                                id: MODAL_PR_FILES.to_string(),
+                                node: modal,
+                            });
+                        }
+                    }
+                }
+                if !self.repo_page_loading.is_empty() {
+                    self.repo_page_loading.clear();
+                    if self.was_rendered(REPO_PAGE_BODY) {
+                        let body = self.build_repo_page_body();
+                        ops.push(ViewPatchOp::ReplaceNode {
+                            id: REPO_PAGE_BODY.to_string(),
+                            node: body,
+                        });
+                    }
+                }
                 self.last_error = Some(message.clone());
                 self.notices.push(NoticeVm {
                     level: NoticeLevel::Danger,
@@ -4184,9 +4384,48 @@ impl AgentsView {
     fn visible_issues(&self) -> Vec<IssueVm> {
         self.issues
             .iter()
+            .filter(|issue| self.issue_label_matches(issue))
             .filter(|issue| self.filter_matches(&issue.state, &[&issue.title, &issue.assignee]))
             .cloned()
             .collect()
+    }
+
+    /// 议题是否命中标签筛选。PR 没有标签字段，这条只作用于议题。
+    fn issue_label_matches(&self, issue: &IssueVm) -> bool {
+        let wanted = self.repo_label_filter.trim();
+        if wanted.is_empty() || wanted.eq_ignore_ascii_case("all") {
+            return true;
+        }
+        issue.labels.iter().any(|label| label == wanted)
+    }
+
+    /// 已加载议题的标签去重列表（「全部」之后按字典序）。
+    fn repo_issue_labels(&self) -> Vec<String> {
+        let mut labels: BTreeSet<String> = BTreeSet::new();
+        for issue in &self.issues {
+            for label in &issue.labels {
+                let label = label.trim();
+                if !label.is_empty() {
+                    labels.insert(label.to_string());
+                }
+            }
+        }
+        labels.into_iter().collect()
+    }
+
+    /// 选中的标签如果在新数据里消失了，回落到「全部」；否则用户会停在
+    /// 一个永远为空的筛选上，还以为接口没返回数据。
+    fn reconcile_repo_label(&mut self) {
+        if self.repo_label_filter.trim().eq_ignore_ascii_case("all") {
+            return;
+        }
+        if !self
+            .repo_issue_labels()
+            .iter()
+            .any(|label| label == &self.repo_label_filter)
+        {
+            self.repo_label_filter = DEFAULT_REPO_FILTER.to_string();
+        }
     }
 
     fn visible_pulls(&self) -> Vec<PullVm> {
@@ -4240,6 +4479,11 @@ impl AgentsView {
     /// 完整列表仍在「委托」标签页里。
     fn active_delegation(&self) -> Option<&DelegationVm> {
         self.delegations.iter().find(|delegation| {
+            // 有排队位次的一律算「活动」：哪怕状态词是 provider 自己的说法，
+            // 用户也需要在对话页看到「我的任务排在第几」。
+            if delegation.queue_position.is_some() {
+                return true;
+            }
             let status = delegation.status.trim().to_ascii_lowercase();
             status == "running" || status == "queued" || status == "pending"
         })
@@ -4621,6 +4865,17 @@ fn trim_message(message: &mut MessageVm) {
     );
     for call in &mut message.tool_calls {
         call.summary = crate::text::truncate_chars(&call.summary, TOOL_SUMMARY_CHARS);
+    }
+    // 动态 UI 原文再大也不会被解析：渲染侧只在 64 KiB 内尝试 parse，超出的
+    // 直接按 `code-block` 降级。这里先截一刀，避免一条坏消息把整棵树撑大。
+    if let Some(raw) = message.ui_render.as_mut() {
+        if raw.len() > crate::ui_render::MAX_DYNAMIC_RAW_BYTES {
+            *raw = crate::text::truncate_bytes(
+                raw,
+                crate::ui_render::MAX_DYNAMIC_RAW_BYTES,
+                "\n…（动态块原文过长，已截断）",
+            );
+        }
     }
 }
 

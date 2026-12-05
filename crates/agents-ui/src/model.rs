@@ -253,6 +253,12 @@ pub struct MessageVm {
     /// 输出 token。
     #[serde(default)]
     pub output_tokens: u64,
+    /// 消息内动态 UI 的原始 JSON（`{"blocks":[...]}`，由 daemon 生成）。
+    ///
+    /// UI 只认白名单里的四种块；解析失败 / 未知类型都在 `ui_render` 模块里
+    /// 降级并给出中文说明，绝不把原始 JSON 当 HTML/JS 执行。
+    #[serde(default)]
+    pub ui_render: Option<String>,
 }
 
 /// 权限审批的一个选项。
@@ -432,6 +438,9 @@ pub struct IssueVm {
     /// 负责人。
     #[serde(default)]
     pub assignee: String,
+    /// 标签（用于客户端筛选；标签文案来自平台，本身不翻译）。
+    #[serde(default)]
+    pub labels: Vec<String>,
 }
 
 /// 拉取请求（PR / MR）。
@@ -454,6 +463,29 @@ pub struct PullVm {
     /// 是否可合并。
     #[serde(default)]
     pub mergeable: bool,
+}
+
+/// 一个拉取请求里的单个文件变更。
+///
+/// `status` 是平台原始值（`added` / `modified` / `removed` / `renamed` …），
+/// 展示前过 [`status_label`] 的同表翻译；`old_path` 只在重命名时出现。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileChangeVm {
+    /// 新路径。
+    #[serde(default)]
+    pub path: String,
+    /// 旧路径（重命名时由平台给出）。
+    #[serde(default)]
+    pub old_path: Option<String>,
+    /// 变更类型（平台原始值）。
+    #[serde(default)]
+    pub status: String,
+    /// 新增行数。
+    #[serde(default)]
+    pub additions: u64,
+    /// 删除行数。
+    #[serde(default)]
+    pub deletions: u64,
 }
 
 /// 一次 CI 检查。
@@ -1024,6 +1056,12 @@ pub struct DelegationVm {
     /// 状态（`queued` / `running` / `done` / `failed` …，展示前过 [`status_label`]）。
     #[serde(default)]
     pub status: String,
+    /// 嵌套深度（0 = 主会话直接委托；上限 2 层，防止指数级拉起）。
+    #[serde(default)]
+    pub depth: u8,
+    /// 超出并发上限时的排队位次（1 起步；`None` 表示没在排队）。
+    #[serde(default)]
+    pub queue_position: Option<u32>,
 }
 
 /// 把 daemon 送来的英文状态词翻成中文。
@@ -1057,6 +1095,15 @@ pub fn status_label(raw: &str) -> String {
         "running" => "运行中",
         "review" => "待审查",
         "done" => "已完成",
+        "added" => "新增",
+        "modified" => "修改",
+        "removed" | "deleted" => "删除",
+        "renamed" => "重命名",
+        "copied" => "复制",
+        // GitHub / Gitea 的 PR 文件状态里还有这两种（纯内容或模式变更），
+        // 平台原样返回，必须在展示层翻成中文。
+        "changed" => "变更",
+        "unchanged" => "未变更",
         "cancelled" | "canceled" => "已取消",
         "unknown" | "" => "未知",
         _ => return key.to_string(),
@@ -1429,6 +1476,8 @@ mod tests {
             ("done", "已完成"),
             ("failed", "失败"),
             ("cancelled", "已取消"),
+            ("changed", "变更"),
+            ("unchanged", "未变更"),
             ("unknown", "未知"),
         ] {
             assert_eq!(status_label(raw), expected, "状态 {raw} 的文案");

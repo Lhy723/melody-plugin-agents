@@ -145,6 +145,7 @@ fn submit_frame_shape_and_completion() -> Result<(), Box<dyn std::error::Error>>
         agent: Some("claude-code".to_string()),
         workspace: Some("/tmp/ws".to_string()),
         model: Some("gpt-5".to_string()),
+        parent_task_id: Some("parent-1".to_string()),
     };
     let report = backend.delegate(request, Duration::from_secs(5), &mut |_line| {})?;
     let received = daemon.request()?;
@@ -155,6 +156,10 @@ fn submit_frame_shape_and_completion() -> Result<(), Box<dyn std::error::Error>>
     assert_eq!(received["agent"], "claude-code");
     assert_eq!(received["workspace"], "/tmp/ws");
     assert_eq!(received["model"], "gpt-5");
+    assert_eq!(
+        received["parent_task_id"], "parent-1",
+        "嵌套委托的父任务 id 必须出现在 submit_task 帧里"
+    );
     assert!(received["request_id"].is_u64());
     assert!(received["task_id"]
         .as_str()

@@ -177,6 +177,20 @@ pub(crate) const REPO_BRANCH_DELETE: &str = "repo-branch-delete";
 pub(crate) const REPO_FILTER_STATE: &str = "repo-filter-state";
 /// 右抽屉仓库面板：议题 / 拉取请求关键词筛选。
 pub(crate) const REPO_FILTER_QUERY: &str = "repo-filter-query";
+/// 右抽屉仓库面板：议题标签筛选。
+pub(crate) const REPO_LABEL_FILTER: &str = "repo-filter-label";
+/// 仓库页：议题标签筛选（与右抽屉共用同一份状态，id 不同以免同屏撞车）。
+pub(crate) const REPO_PAGE_LABEL_FILTER: &str = "repo-page-label";
+/// 仓库页：PR 行内「文件」按钮前缀（后接拉取请求编号）。
+pub(crate) const REPO_PULL_FILES_PREFIX: &str = "repo-pr-files-";
+/// 右抽屉仓库面板：PR 行内「文件」按钮前缀（后接拉取请求编号）。
+pub(crate) const RIGHT_PULL_FILES_PREFIX: &str = "right-pr-files-";
+/// 模态：拉取请求文件变更。
+pub(crate) const MODAL_PR_FILES: &str = "modal-pr-files";
+/// 仓库页：议题分页。
+pub(crate) const REPO_ISSUES_PAGE: &str = "repo-issues-page";
+/// 仓库页：拉取请求分页。
+pub(crate) const REPO_PULLS_PAGE: &str = "repo-pulls-page";
 /// 模态：合并拉取请求确认。
 pub(crate) const MODAL_MERGE_PR: &str = "modal-merge-pr";
 /// 模态：合并方式下拉。
@@ -235,6 +249,12 @@ pub(crate) const AGENT_PRESET_INSTALL_PREFIX: &str = "agent-preset-install-";
 pub(crate) const OFFICE_SHEET: &str = "office-sheet";
 /// 预览页：用系统应用打开。
 pub(crate) const OFFICE_OPEN_SYSTEM: &str = "office-open-system";
+/// 预览页：重新解析当前文件。
+pub(crate) const OFFICE_REFRESH: &str = "office-refresh";
+/// 预览页：对话与预览的并排分栏。
+pub(crate) const OFFICE_SPLIT: &str = "office-split";
+/// 预览页：左栏的最近消息列表。
+pub(crate) const OFFICE_MESSAGES: &str = "office-messages";
 
 /// 看板页：列数下拉。
 pub(crate) const BOARD_COLUMNS_SELECT: &str = "board-columns-select";

@@ -586,6 +586,25 @@ pub enum Effect {
         /// 连接 id。
         id: String,
     },
+    /// 读取一个拉取请求的文件变更（daemon 回推 [`crate::ViewUpdate::RepoPullFiles`]）。
+    RefreshPullRequestFiles {
+        /// 仓库连接 id。
+        connection_id: String,
+        /// 拉取请求编号。
+        number: u64,
+    },
+    /// 翻到仓库列表的某一页（`kind` 为 `issues` / `pulls`）。
+    ///
+    /// daemon 回推 [`crate::ViewUpdate::RepoPageState`] 告诉 UI 这一页之后还有没有
+    /// 下一页；UI 不自己猜总数，也不缓存跨页结果。
+    RefreshRepoPage {
+        /// 仓库连接 id。
+        connection_id: String,
+        /// 列表类型（`issues` / `pulls`）。
+        kind: String,
+        /// 目标页码（从 1 开始）。
+        page: u32,
+    },
     /// 加载当前会话更早的一页消息。
     LoadEarlierMessages {
         /// 会话 id。
@@ -747,6 +766,31 @@ mod tests {
             },
             Effect::McpRollbackLatest,
             Effect::McpRefreshBackups,
+        ];
+        for effect in effects {
+            let encoded = match serde_json::to_string(&effect) {
+                Ok(encoded) => encoded,
+                Err(error) => panic!("Effect 必须可序列化：{error}"),
+            };
+            let decoded: Result<Effect, _> = serde_json::from_str(&encoded);
+            assert_eq!(decoded.ok(), Some(effect));
+        }
+    }
+
+    #[test]
+    fn repo_paging_effects_round_trip_through_json() {
+        // daemon 侧按同一份字段名反序列化：`kind` / `page` 一改就是跨进程的
+        // 静默失配，所以两个新意图都在这里钉死往返。
+        let effects = vec![
+            Effect::RefreshPullRequestFiles {
+                connection_id: "conn-1".to_string(),
+                number: 42,
+            },
+            Effect::RefreshRepoPage {
+                connection_id: "conn-1".to_string(),
+                kind: "issues".to_string(),
+                page: 3,
+            },
         ];
         for effect in effects {
             let encoded = match serde_json::to_string(&effect) {

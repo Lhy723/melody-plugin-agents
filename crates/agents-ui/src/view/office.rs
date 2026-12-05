@@ -9,6 +9,9 @@ use agents_protocol::{ColorToken, Spacing, ViewNode};
 
 use super::*;
 
+/// 左栏展示最近多少条消息（再多就比预览本身还占地方了）。
+const OFFICE_MESSAGE_LIMIT: usize = 20;
+
 /// 一次预览的展示状态。
 #[derive(Debug, Clone, Default)]
 pub(crate) struct OfficePreviewState {
@@ -31,21 +34,18 @@ pub(crate) struct OfficePreviewState {
 }
 
 impl AgentsView {
-    /// 预览页根节点。
+    /// 预览页根节点：左侧对话、右侧预览，一边看文档一边看 Agent 的说明。
     pub(crate) fn build_office_page(&self) -> ViewNode {
         let can_preview = !self.office_path.trim().is_empty();
-        let sheets = self
+        // 「刷新」对的是当前已经解析过的文件；还没预览过时才回落到输入框。
+        let refresh_path = self
             .office
             .as_ref()
-            .map(|preview| preview.sheets.clone())
-            .unwrap_or_default();
-        let active_sheet = self
-            .office
-            .as_ref()
-            .map(|preview| preview.active_sheet.clone())
-            .unwrap_or_default();
-
-        let mut controls = vec![
+            .map(|preview| preview.path.clone())
+            .filter(|path| !path.trim().is_empty())
+            .unwrap_or_else(|| self.office_path.trim().to_string());
+        let can_refresh = !refresh_path.trim().is_empty();
+        let top = hstack_wrap(vec![
             ViewNode::Input {
                 id: OFFICE_PATH.to_string(),
                 value: self.office_path.clone(),
@@ -63,7 +63,33 @@ impl AgentsView {
                 loading: false,
                 size: agents_protocol::ControlSize::Sm,
             },
-        ];
+            ViewNode::Button {
+                id: OFFICE_REFRESH.to_string(),
+                label: "刷新".to_string(),
+                style: agents_protocol::ButtonStyle::Ghost,
+                disabled: !can_refresh,
+                icon: Some("refresh-cw".to_string()),
+                tooltip: Some(if can_refresh {
+                    "重新解析当前文件（内容可能已被外部修改）".to_string()
+                } else {
+                    "先选一个文件或输入路径".to_string()
+                }),
+                loading: false,
+                size: agents_protocol::ControlSize::Sm,
+            },
+        ]);
+
+        let mut right: Vec<ViewNode> = Vec::new();
+        let sheets = self
+            .office
+            .as_ref()
+            .map(|preview| preview.sheets.clone())
+            .unwrap_or_default();
+        let active_sheet = self
+            .office
+            .as_ref()
+            .map(|preview| preview.active_sheet.clone())
+            .unwrap_or_default();
         // 只有多份内容时才出现「工作表」下拉：只有一个 sheet 的文档摆一个
         // 只有一个选项的下拉，只是多一处要点的控件。
         if sheets.len() > 1 {
@@ -83,27 +109,114 @@ impl AgentsView {
                 })
                 .collect();
             if options.len() > 1 {
-                controls.push(select(OFFICE_SHEET, Some("工作表"), options, &active_sheet));
+                right.push(select(OFFICE_SHEET, Some("工作表"), options, &active_sheet));
             }
         }
-        let path_hint = self
-            .office
-            .as_ref()
-            .map(|preview| preview.path.clone())
-            .unwrap_or_default();
-        controls.push(ViewNode::Button {
-            id: OFFICE_OPEN_SYSTEM.to_string(),
-            label: "用系统应用打开".to_string(),
-            style: agents_protocol::ButtonStyle::Ghost,
-            // 解析器打不开的格式（透视表、宏）最终还是要交给原生应用。
-            disabled: path_hint.trim().is_empty() && !can_preview,
-            icon: Some("external-link".to_string()),
-            tooltip: Some("交给系统默认应用，插件不再解析".to_string()),
-            loading: false,
-            size: agents_protocol::ControlSize::Sm,
-        });
+        right.push(hstack_wrap(vec![
+            ViewNode::Button {
+                id: OFFICE_OPEN_SYSTEM.to_string(),
+                label: "用系统应用打开".to_string(),
+                style: agents_protocol::ButtonStyle::Ghost,
+                // 解析器打不开的格式（透视表、宏）最终还是要交给原生应用。
+                disabled: refresh_path.trim().is_empty(),
+                icon: Some("external-link".to_string()),
+                tooltip: Some("交给系统默认应用，插件不再解析".to_string()),
+                loading: false,
+                size: agents_protocol::ControlSize::Sm,
+            },
+            ViewNode::Spacer,
+        ]));
+        right.push(self.build_office_body());
 
-        vstack(vec![hstack_wrap(controls), self.build_office_body()])
+        ViewNode::VStack {
+            gap: agents_protocol::Spacing::Sm,
+            align: agents_protocol::StackAlign::Stretch,
+            justify: agents_protocol::StackJustify::Start,
+            children: vec![
+                top,
+                ViewNode::Split {
+                    id: Some(OFFICE_SPLIT.to_string()),
+                    direction: agents_protocol::SplitDirection::Horizontal,
+                    // 并排只为「一边看一边读」，比例固定 55%，不提供拖拽 ——
+                    // 拖拽只对持久化布局有意义，这里没有可存的列。
+                    resizable: false,
+                    first: Box::new(self.build_office_messages()),
+                    second: Box::new(vstack_gap(agents_protocol::Spacing::Xs, right)),
+                    ratio: 0.55,
+                },
+            ],
+        }
+    }
+
+    /// 左栏：当前会话最近 20 条消息的只读紧凑列表。
+    pub(crate) fn build_office_messages(&self) -> ViewNode {
+        let body = match self.active_session.clone() {
+            None => empty(
+                "未选择会话",
+                "选中一个会话后，这里显示它最近的消息，方便对照预览",
+            ),
+            Some(session_id) => {
+                let messages = self
+                    .messages
+                    .get(&session_id)
+                    .map(|messages| messages.as_slice())
+                    .unwrap_or(&[]);
+                if messages.is_empty() {
+                    empty("还没有消息", "当前会话的最近消息会显示在这里")
+                } else {
+                    let recent: Vec<&MessageVm> =
+                        messages.iter().rev().take(OFFICE_MESSAGE_LIMIT).collect();
+                    let mut children = vec![hstack(vec![
+                        text("最近消息"),
+                        ViewNode::Spacer,
+                        muted_text(format!("{} 条", recent.len())),
+                    ])];
+                    for message in recent.into_iter().rev() {
+                        let author = if message.author.trim().is_empty() {
+                            message.role.label().to_string()
+                        } else {
+                            message.author.clone()
+                        };
+                        let content = if message.content.trim().is_empty() {
+                            message.thinking.clone()
+                        } else {
+                            message.content.clone()
+                        };
+                        children.push(plain_box(
+                            agents_protocol::Spacing::Xs,
+                            vstack_gap(
+                                agents_protocol::Spacing::Xs,
+                                vec![
+                                    hstack(vec![
+                                        badge(
+                                            message.role.label(),
+                                            match message.role {
+                                                MessageRole::User => ColorToken::Primary,
+                                                MessageRole::Assistant => ColorToken::Success,
+                                                _ => ColorToken::Muted,
+                                            },
+                                        ),
+                                        ViewNode::Text {
+                                            content: crate::text::truncate_chars(&author, 24),
+                                            style: agents_protocol::TextStyle {
+                                                size: agents_protocol::TextSize::Sm,
+                                                weight: agents_protocol::TextWeight::Medium,
+                                                ..agents_protocol::TextStyle::default()
+                                            },
+                                        },
+                                        ViewNode::Spacer,
+                                        muted_text(message.time_label.clone()),
+                                    ]),
+                                    muted_text(crate::text::truncate_chars(&content, 140)),
+                                ],
+                            ),
+                        ));
+                    }
+                    vstack_gap(agents_protocol::Spacing::Xs, children)
+                }
+            }
+        };
+        boxed(OFFICE_MESSAGES, agents_protocol::Spacing::Sm, body)
     }
 
     /// 预览主体（带 id 的容器，补丁整块替换它）。

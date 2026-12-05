@@ -5,6 +5,7 @@
 
 use agents_protocol::{ColorToken, Spacing, ViewNode};
 
+use super::repo_page::repo_pull_rows;
 use super::*;
 
 impl AgentsView {
@@ -63,21 +64,27 @@ impl AgentsView {
             // 筛选是客户端行为：列表本来就在内存里，再请求一次既慢又会闪。
             let issues = self.visible_issues();
             let pulls = self.visible_pulls();
-            let mut children: Vec<ViewNode> = vec![hstack_wrap(vec![
-                select(
-                    REPO_FILTER_STATE,
-                    None,
-                    repo_filter_options(),
-                    &self.repo_filter_state,
-                ),
-                ViewNode::Input {
-                    id: REPO_FILTER_QUERY.to_string(),
-                    value: self.repo_filter_query.clone(),
-                    label: None,
-                    placeholder: Some("筛选标题 / 分支".to_string()),
-                    secret: false,
-                },
-            ])];
+            let mut children: Vec<ViewNode> = vec![
+                hstack_wrap(vec![
+                    select(
+                        REPO_FILTER_STATE,
+                        None,
+                        repo_filter_options(),
+                        &self.repo_filter_state,
+                    ),
+                    ViewNode::Input {
+                        id: REPO_FILTER_QUERY.to_string(),
+                        value: self.repo_filter_query.clone(),
+                        label: None,
+                        placeholder: Some("筛选标题 / 分支".to_string()),
+                        secret: false,
+                    },
+                ]),
+                hstack_wrap(vec![
+                    self.repo_label_select(REPO_LABEL_FILTER),
+                    muted_text(format!("议题 {} 条", self.issues.len())),
+                ]),
+            ];
 
             children.push(hstack_wrap(vec![
                 text("议题"),
@@ -111,7 +118,7 @@ impl AgentsView {
                 small_button(REPO_MERGE_PR, "合并", Some("git-merge")),
                 small_button(REPO_OPEN_PR, "打开", Some("external-link")),
             ]));
-            children.push(pull_table(&pulls));
+            children.push(repo_pull_rows(&pulls, RIGHT_PULL_FILES_PREFIX));
             children.push(divider());
 
             children.push(text("检查"));
@@ -192,28 +199,6 @@ fn issue_table(issues: &[IssueVm]) -> ViewNode {
         })
         .collect();
     table(headers, rows, "暂无议题")
-}
-
-fn pull_table(pulls: &[PullVm]) -> ViewNode {
-    let headers = vec![
-        "编号".to_string(),
-        "标题".to_string(),
-        "状态".to_string(),
-        "分支".to_string(),
-    ];
-    let rows: Vec<Vec<String>> = pulls
-        .iter()
-        .take(200)
-        .map(|pull| {
-            vec![
-                format!("#{}", pull.number),
-                crate::text::truncate_chars(&pull.title, 120),
-                status_label(&pull.state),
-                crate::text::truncate_chars(&pull.branch, 32),
-            ]
-        })
-        .collect();
-    table(headers, rows, "暂无拉取请求")
 }
 
 /// 宿主 `Table` 不接受空表头，但接受「零数据行」；空数据时退化成一行说明，

@@ -281,6 +281,8 @@ pub struct DelegateRequest {
     pub workspace: Option<String>,
     /// 覆盖默认模型。
     pub model: Option<String>,
+    /// 父任务 id（CLI 直接发起的任务没有父任务，恒为 `None`）。
+    pub parent_task_id: Option<String>,
 }
 
 /// 一条进度。
@@ -446,6 +448,7 @@ impl TaskBackend for SocketBackend {
             agent: request.agent,
             workspace: request.workspace,
             model: request.model,
+            parent_task_id: request.parent_task_id,
         })?;
 
         let deadline = Deadline::new(timeout);
