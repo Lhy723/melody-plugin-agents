@@ -1,0 +1,28 @@
+[package]
+name = "agents-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+description = "melody.agents 伴生命令行工具：把任务提交给 agents-daemon，支持管道输入与 NDJSON 事件流"
+publish = false
+
+[lib]
+name = "agents_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "melody-agents-cli"
+path = "src/main.rs"
+
+[dependencies]
+# 跨进程客户端只依赖协议 crate：不链接 agents-runtime / agents-daemon，
+# 免得把 daemon 的体积与生命周期拖进一个短命进程（docs/06 §一）。
+agents-protocol = { path = "../agents-protocol" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true

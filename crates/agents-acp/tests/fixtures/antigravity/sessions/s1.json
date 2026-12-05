@@ -1,0 +1,11 @@
+{
+  "title": "重构 ACP 客户端",
+  "messages": [
+    { "role": "user", "content": "把 cancel 的强杀补上", "timestamp": "2026-01-01T10:00:00Z" },
+    {
+      "role": "assistant",
+      "content": [{ "type": "text", "text": "好，我加一个宽限任务。" }],
+      "timestamp": "2026-01-01T10:00:01Z"
+    }
+  ]
+}

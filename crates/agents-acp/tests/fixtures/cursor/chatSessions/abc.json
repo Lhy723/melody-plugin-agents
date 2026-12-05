@@ -1,0 +1,14 @@
+{
+  "version": 3,
+  "requesterUsername": "lhy",
+  "requests": [
+    {
+      "message": { "text": "帮我改个 bug", "timestamp": 1767261600000 },
+      "response": [{ "value": "先看复现步骤。" }, { "value": "改好了。" }]
+    },
+    {
+      "message": { "text": "谢谢", "timestamp": 1767261605000 },
+      "response": [{ "value": "不客气。" }]
+    }
+  ]
+}

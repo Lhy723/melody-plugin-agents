@@ -1,0 +1,28 @@
+[package]
+name = "agents-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+description = "melody.agents 伴生 stdio MCP Server：经本地桥接把任务委托给 agents-daemon"
+publish = false
+
+[lib]
+name = "agents_mcp"
+path = "src/lib.rs"
+
+[[bin]]
+name = "melody-agents-mcp"
+path = "src/main.rs"
+
+[dependencies]
+# 与 agents-cli 一样只依赖协议 crate：MCP Server 由外部 MCP 客户端按需拉起，
+# 是个短命进程，不能把 daemon 的运行时拖进来（docs/06 §一）。
+agents-protocol = { path = "../agents-protocol" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true

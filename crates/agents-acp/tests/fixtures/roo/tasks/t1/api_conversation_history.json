@@ -1,0 +1,15 @@
+[
+  {
+    "role": "user",
+    "content": [{ "type": "text", "text": "这段代码为什么慢" }],
+    "ts": 1767261600000
+  },
+  {
+    "role": "assistant",
+    "content": [
+      { "type": "thinking", "thinking": "先看循环" },
+      { "type": "text", "text": "因为每次都重新分配 Vec。" }
+    ],
+    "ts": 1767261601000
+  }
+]

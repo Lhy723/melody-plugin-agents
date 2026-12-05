@@ -1,0 +1,24 @@
+{
+  "sessionId": "qwen-1",
+  "startTime": "2026-01-01T11:00:00.000Z",
+  "messages": [
+    {
+      "type": "user",
+      "content": "给这个函数加注释",
+      "timestamp": "2026-01-01T11:00:01.000Z"
+    },
+    {
+      "type": "model",
+      "content": "加好了。",
+      "toolCalls": [
+        {
+          "id": "q1",
+          "name": "edit_file",
+          "args": { "path": "src/lib.rs" },
+          "status": "success"
+        }
+      ],
+      "timestamp": "2026-01-01T11:00:02.000Z"
+    }
+  ]
+}

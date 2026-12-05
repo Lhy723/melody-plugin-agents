@@ -1,0 +1,7 @@
+{
+  "id": "msg_1",
+  "sessionID": "ses_1",
+  "role": "user",
+  "time": { "created": 1767261600000 },
+  "summary": { "title": "看看目录结构" }
+}

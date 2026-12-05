@@ -1,0 +1,7 @@
+{"timestamp":"2026-01-01T10:00:00.000Z","type":"session_meta","payload":{"id":"codex-1","cwd":"/tmp/demo","cli_version":"0.20.0"}}
+{"timestamp":"2026-01-01T10:00:01.000Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"跑一下测试"}]}}
+{"timestamp":"2026-01-01T10:00:02.000Z","type":"response_item","payload":{"type":"reasoning","summary":[{"type":"summary_text","text":"先 cargo test"}]}}
+{"timestamp":"2026-01-01T10:00:03.000Z","type":"response_item","payload":{"type":"function_call","name":"shell","arguments":"{\"command\":[\"cargo\",\"test\"]}","call_id":"call_1"}}
+{"timestamp":"2026-01-01T10:00:04.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"call_1","output":"test result: ok. 3 passed"}}
+{"timestamp":"2026-01-01T10:00:05.000Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"全绿了。"}]}}
+{"timestamp":"2026-01-01T10:00:06.000Z","type":"event_msg","payload":{"type":"agent_message","message":"全绿了。"}}

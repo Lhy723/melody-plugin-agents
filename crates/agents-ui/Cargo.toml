@@ -1,0 +1,25 @@
+[package]
+name = "agents-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+description = "melody.agents 的三栏工作台状态机：ViewNode 树构造、增量补丁与用户意图 Effect"
+publish = false
+
+[lib]
+name = "agents_ui"
+path = "src/lib.rs"
+
+[dependencies]
+# 唯一允许的内部依赖：UI 只认识协议类型（`ViewNode` / `UiEvent` / `ViewPatchOp` /
+# `SettingsValues` / `ColorToken`），不认识 db / acp / git，也不认识 tokio。
+# 「UI 可单测、可回放」全靠这一条：状态机没有 I/O，副作用一律以 `Effect` 出站。
+agents-protocol = { path = "../agents-protocol" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true

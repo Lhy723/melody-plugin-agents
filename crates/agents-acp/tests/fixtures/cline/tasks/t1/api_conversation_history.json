@@ -1,0 +1,30 @@
+[
+  {
+    "role": "user",
+    "content": [{ "type": "text", "text": "加一个按钮" }],
+    "ts": 1767261600000
+  },
+  {
+    "role": "assistant",
+    "content": [
+      { "type": "text", "text": "我改一下 App。" },
+      {
+        "type": "tool_use",
+        "id": "toolu_1",
+        "name": "str_replace_editor",
+        "input": { "path": "src/App.tsx" }
+      }
+    ],
+    "ts": 1767261601000
+  },
+  {
+    "role": "user",
+    "content": [{ "type": "tool_result", "tool_use_id": "toolu_1", "content": "done" }],
+    "ts": 1767261602000
+  },
+  {
+    "role": "assistant",
+    "content": [{ "type": "text", "text": "改完了。" }],
+    "ts": 1767261603000
+  }
+]

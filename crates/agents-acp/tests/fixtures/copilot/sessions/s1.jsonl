@@ -1,0 +1,4 @@
+{"role":"user","content":"帮我加个测试","timestamp":"2026-01-01T10:00:00Z"}
+{"role":"assistant","content":"好的。","tool_calls":[{"id":"c1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"src/lib.rs\"}"}}],"timestamp":"2026-01-01T10:00:01Z"}
+{"role":"tool","tool_call_id":"c1","content":"fn main() {}","timestamp":"2026-01-01T10:00:02Z"}
+{"type":"metadata","note":"unknown-block-is-ignored"}

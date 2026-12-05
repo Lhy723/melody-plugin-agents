@@ -1,0 +1,32 @@
+[package]
+name = "agents-db"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+description = "melody.agents 的存储层：SQLite（WAL + FTS5）终态 Schema、原子迁移与仓储"
+publish = false
+
+[lib]
+name = "agents_db"
+path = "src/lib.rs"
+
+[dependencies]
+# `bundled`：把 SQLite 静态编进来，插件包随 sidecar 分发，不依赖用户机器上的 sqlite3
+#   版本（也保证 FTS5 一定存在：libsqlite3-sys 的 bundled 构建带 -DSQLITE_ENABLE_FTS5）。
+# `backup`：`Db::backup_to` 用在线备份 API 产出自洽的副本（而不是 cp 一个带 -wal 的文件）。
+# `functions`：注册 `agents_cjk_split` 标量函数，供 FTS 触发器在 SQL 里做中文切分。
+rusqlite = { version = "0.43", features = ["bundled", "backup", "functions"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+# 集成测试里校验模型 → JSON 的字段名/枚举字面量。
+serde_json = { workspace = true }
+tempfile = "3"
+
+[lints]
+workspace = true

@@ -1,0 +1,369 @@
+//! 用户意图（`Effect`）。
+//!
+//! 状态机**只**产出 `Effect`：不读文件、不发网络、不起进程、不取时间。daemon 拿到
+//! 这些值之后才去调 `agents-db` / `agents-acp` / `agents-git` / `agents-runtime`，
+//! 再把结果以 [`crate::ViewUpdate`] 推回来。
+//!
+//! 这条单向链路是「UI 可单测、可回放」的全部原因：给同一个初始状态 + 同一串
+//! 事件，永远得到同一串 `Effect`，不需要任何环境。
+
+use serde::{Deserialize, Serialize};
+
+/// 一次用户意图。
+///
+/// 变体名即语义，字段只放 daemon 真正需要的信息（id、路径、文本），不放 GPUI
+/// 对象，也不放「UI 自己怎么想」。需要回填的可见状态一律走
+/// [`crate::ViewUpdate`]。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Effect {
+    /// 新建工作区（用户在模态里填了名称与根目录）。
+    CreateWorkspace {
+        /// 展示名称。
+        name: String,
+        /// 仓库根目录绝对路径。
+        root_path: String,
+    },
+    /// 从工作区列表移除（不删磁盘文件）。
+    RemoveWorkspace {
+        /// 工作区 id。
+        id: String,
+    },
+    /// 切换当前工作区。
+    SelectWorkspace {
+        /// 工作区 id。
+        id: String,
+    },
+    /// 在指定工作区里新建会话。
+    CreateSession {
+        /// 目标工作区。
+        workspace_id: String,
+        /// 目标 Agent。
+        agent_id: String,
+    },
+    /// 切换当前会话。
+    SelectSession {
+        /// 会话 id。
+        id: String,
+    },
+    /// 关闭会话（结束进程并归档，不删消息）。
+    CloseSession {
+        /// 会话 id。
+        id: String,
+    },
+    /// 从当前会话分叉出一个新会话。
+    ForkSession {
+        /// 源会话 id。
+        id: String,
+    },
+    /// 发送一轮提示词。
+    SendPrompt {
+        /// 会话 id。
+        session_id: String,
+        /// 正文。
+        text: String,
+        /// 附件标识。
+        attachments: Vec<String>,
+        /// 模型。
+        model: String,
+        /// 推理强度。
+        reasoning: String,
+        /// 模式。
+        mode: String,
+    },
+    /// 在运行中追加一段引导（不打断当前回合）。
+    Steer {
+        /// 会话 id。
+        session_id: String,
+        /// 追加文本。
+        text: String,
+    },
+    /// 中止当前回合。
+    CancelTurn {
+        /// 会话 id。
+        session_id: String,
+    },
+    /// 批准一条权限请求。
+    ApprovePermission {
+        /// 会话 id。
+        session_id: String,
+        /// 请求 id。
+        request_id: String,
+        /// 选中的决策 id。
+        option_id: String,
+    },
+    /// 拒绝一条权限请求。
+    RejectPermission {
+        /// 会话 id。
+        session_id: String,
+        /// 请求 id。
+        request_id: String,
+    },
+    /// 查询 `@` / `/` 提及候选。
+    QueryMentions {
+        /// 触发字符（`@` 或 `/`）。
+        trigger: String,
+        /// 触发字符之后的查询串。
+        query: String,
+    },
+    /// 在当前会话里检索消息。
+    SearchMessages {
+        /// 查询串。
+        query: String,
+    },
+    /// 跨会话 / 跨工作区检索。
+    SearchAll {
+        /// 查询串。
+        query: String,
+    },
+    /// 打开文件（读入编辑器与 `code-view`）。
+    OpenFile {
+        /// 文件路径。
+        path: String,
+    },
+    /// 保存文件。
+    SaveFile {
+        /// 文件路径。
+        path: String,
+        /// 完整内容。
+        content: String,
+    },
+    /// 用系统 Quick Look 预览文件。
+    OpenQuickLook {
+        /// 文件路径。
+        path: String,
+    },
+    /// 用系统浏览器打开链接。
+    OpenInBrowser {
+        /// 完整 URL。
+        url: String,
+    },
+    /// 暂存一个文件。
+    GitStage {
+        /// 文件路径。
+        path: String,
+    },
+    /// 取消暂存一个文件。
+    GitUnstage {
+        /// 文件路径。
+        path: String,
+    },
+    /// 用给定提交信息提交已暂存改动。
+    GitCommit {
+        /// 提交信息。
+        message: String,
+    },
+    /// 重新读取某个文件的差异。
+    GitDiff {
+        /// 文件路径。
+        path: String,
+    },
+    /// 裁决一个冲突块。
+    ResolveHunk {
+        /// 文件路径。
+        path: String,
+        /// 冲突块下标。
+        hunk_index: usize,
+        /// 选择（`ours` / `theirs` / `both`）。
+        choice: String,
+    },
+    /// 为会话创建 worktree。
+    CreateWorktree {
+        /// 会话 id。
+        session_id: String,
+    },
+    /// 删除 worktree 目录。
+    RemoveWorktree {
+        /// worktree 路径。
+        path: String,
+    },
+    /// 创建一条待办。
+    CreateTodo {
+        /// 所属工作区。
+        workspace_id: String,
+        /// 标题。
+        title: String,
+        /// 提示词。
+        prompt: String,
+        /// 目标 Agent。
+        agent_id: String,
+    },
+    /// 运行待办（建 worktree 并起会话）。
+    RunTodo {
+        /// 待办 id。
+        id: String,
+    },
+    /// 合并待办的 worktree。
+    MergeTodo {
+        /// 待办 id。
+        id: String,
+    },
+    /// 取消待办。
+    CancelTodo {
+        /// 待办 id。
+        id: String,
+    },
+    /// 刷新仓库面板（议题 / 拉取请求 / 检查）。
+    RefreshRepo {
+        /// 仓库连接 id。
+        connection_id: String,
+    },
+    /// 新建议题。
+    CreateIssue {
+        /// 仓库连接 id。
+        connection_id: String,
+        /// 标题。
+        title: String,
+        /// 正文。
+        body: String,
+    },
+    /// 合并拉取请求。
+    MergePullRequest {
+        /// 仓库连接 id。
+        connection_id: String,
+        /// 拉取请求编号。
+        number: u64,
+    },
+    /// 把议题转成待办。
+    IssueToTodo {
+        /// 仓库连接 id。
+        connection_id: String,
+        /// 议题编号。
+        number: u64,
+    },
+    /// 给会话打标签。
+    SetTag {
+        /// 会话 id。
+        session_id: String,
+        /// 标签。
+        tag: String,
+    },
+    /// 移除会话标签。
+    RemoveTag {
+        /// 会话 id。
+        session_id: String,
+        /// 标签。
+        tag: String,
+    },
+    /// 新建一个 PTY 终端（pane id 由 daemon 分配并回推）。
+    NewTerminal,
+    /// 关闭一个终端。
+    CloseTerminal {
+        /// 局部 pane id。
+        pane_id: String,
+    },
+    /// 向终端写入字节。
+    ///
+    /// 正常输入走宿主的 `terminal_input` 帧，不经过 UI；这个变体留给「粘贴到
+    /// 指定 pane」这类由插件发起的写入。
+    TerminalInput {
+        /// 局部 pane id。
+        pane_id: String,
+        /// 原始字节。
+        bytes: Vec<u8>,
+    },
+    /// 调整终端尺寸。
+    TerminalResize {
+        /// 局部 pane id。
+        pane_id: String,
+        /// 列数。
+        cols: u16,
+        /// 行数。
+        rows: u16,
+    },
+    /// 保存一个设置项。
+    SaveSetting {
+        /// 设置键。
+        key: String,
+        /// 新值。
+        value: agents_protocol::SettingValue,
+    },
+    /// 开关本地 HTTP 服务。
+    ToggleLocalServer {
+        /// 是否启用。
+        enabled: bool,
+    },
+    /// 立即备份。
+    BackupNow {
+        /// 目标目录。
+        path: String,
+    },
+    /// 立即同步某个配置。
+    SyncNow {
+        /// 同步配置 id。
+        config_id: String,
+    },
+    /// 开关一条自动化。
+    ToggleAutomation {
+        /// 自动化 id。
+        id: String,
+    },
+    /// 为某个 Agent 安装技能。
+    InstallSkill {
+        /// 目标 Agent。
+        agent_id: String,
+        /// 技能名。
+        name: String,
+    },
+    /// 卸载技能。
+    RemoveSkill {
+        /// 技能 id。
+        id: String,
+    },
+    /// 开关技能。
+    ToggleSkill {
+        /// 技能 id。
+        id: String,
+    },
+    /// 新增 MCP Server（`spec` 为 JSON 文本，由 daemon 校验并落库）。
+    AddMcpServer {
+        /// 规格文本。
+        spec: String,
+    },
+    /// 移除 MCP Server。
+    RemoveMcpServer {
+        /// id。
+        id: String,
+    },
+    /// 开关 MCP Server。
+    ToggleMcpServer {
+        /// id。
+        id: String,
+    },
+    /// 打开设置。
+    OpenSettings,
+    /// 关闭设置。
+    CloseSettings,
+    /// 请求刷新某个数据域（`workspaces` / `sessions` / `diff` / `board` …）。
+    Refresh {
+        /// 数据域名。
+        what: String,
+    },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn effects_round_trip_through_json() {
+        let effect = Effect::SendPrompt {
+            session_id: "s1".to_string(),
+            text: "你好".to_string(),
+            attachments: vec!["file:a.md".to_string()],
+            model: "default".to_string(),
+            reasoning: "high".to_string(),
+            mode: "agent".to_string(),
+        };
+        let encoded = serde_json::to_string(&effect);
+        assert!(encoded.is_ok(), "Effect 必须可序列化");
+        let decoded: Result<Effect, _> = serde_json::from_str(&encoded.unwrap_or_default());
+        assert_eq!(decoded.ok(), Some(effect));
+    }
+
+    #[test]
+    fn new_terminal_is_a_unit_variant() {
+        let encoded = serde_json::to_string(&Effect::NewTerminal);
+        assert_eq!(encoded.ok().as_deref(), Some(r#"{"type":"new_terminal"}"#));
+    }
+}

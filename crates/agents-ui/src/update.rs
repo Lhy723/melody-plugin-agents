@@ -1,0 +1,280 @@
+//! 数据注入（`ViewUpdate`）。
+//!
+//! daemon 是唯一的数据源：数据库读、ACP 流、Git 结果、PTY 事件全部在 daemon 侧
+//! 翻译成这里的变体，再交给状态机。状态机收到后只做两件事：更新内存里的 VM、
+//! 产出能用的局部补丁（或声明「这次必须整树重发」）。
+//!
+//! 为什么不用 `&mut` 直接改：UI 与 daemon 之间隔着进程边界（NDJSON），未来的回放
+//! 工具与录制回放测试也依赖「一串可序列化的 Update」这个形态。
+
+use serde::{Deserialize, Serialize};
+
+use agents_protocol::SettingValue;
+
+use crate::model::ViewSelectOption;
+
+use crate::model::{
+    AutomationVm, BoardCardVm, CheckVm, DiffVm, FileNodeVm, IssueVm, McpServerVm, MessageVm,
+    NoticeVm, OpenFileVm, PermissionVm, PullVm, SearchHitVm, SessionVm, SkillVm, TerminalPaneVm,
+    TodoVm, TokenSummaryVm, ToolCallVm, UsageToday, WorkspaceVm,
+};
+
+/// 一次数据注入。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ViewUpdate {
+    /// 工作区列表整体替换。
+    Workspaces {
+        /// 新列表。
+        workspaces: Vec<WorkspaceVm>,
+    },
+    /// 移除一个工作区。
+    WorkspaceRemoved {
+        /// 工作区 id。
+        id: String,
+    },
+    /// 会话列表整体替换。
+    Sessions {
+        /// 新列表。
+        sessions: Vec<SessionVm>,
+    },
+    /// 移除一个会话。
+    SessionRemoved {
+        /// 会话 id。
+        id: String,
+    },
+    /// 某个会话的消息整体替换（打开会话、翻页、重试）。
+    Messages {
+        /// 会话 id。
+        session_id: String,
+        /// 全量消息。
+        messages: Vec<MessageVm>,
+    },
+    /// 追加一条新消息。
+    MessageAppended {
+        /// 会话 id。
+        session_id: String,
+        /// 新消息。
+        message: MessageVm,
+    },
+    /// 正文增量（流式 Markdown）。
+    ContentDelta {
+        /// 会话 id。
+        session_id: String,
+        /// 消息 id。
+        message_id: String,
+        /// 追加文本。
+        delta: String,
+    },
+    /// 思考增量。
+    ThoughtDelta {
+        /// 会话 id。
+        session_id: String,
+        /// 消息 id。
+        message_id: String,
+        /// 追加文本。
+        delta: String,
+    },
+    /// 一条工具调用开始。
+    ToolCallStarted {
+        /// 会话 id。
+        session_id: String,
+        /// 消息 id。
+        message_id: String,
+        /// 工具调用。
+        call: ToolCallVm,
+    },
+    /// 一条工具调用状态/输出更新（按 `call.id` 覆盖）。
+    ToolCallUpdated {
+        /// 会话 id。
+        session_id: String,
+        /// 消息 id。
+        message_id: String,
+        /// 工具调用。
+        call: ToolCallVm,
+    },
+    /// 新的权限请求。
+    PermissionRequested {
+        /// 请求内容。
+        request: PermissionVm,
+    },
+    /// 权限请求已解决（用户点了选项，或 Agent 撤回）。
+    PermissionResolved {
+        /// 请求 id。
+        request_id: String,
+    },
+    /// 一个回合结束。
+    TurnFinished {
+        /// 会话 id。
+        session_id: String,
+    },
+    /// 今日用量刷新。
+    UsageUpdated {
+        /// 新用量。
+        today: UsageToday,
+    },
+    /// 终端输出（UI 只做「有新输出」标记，字节流由 daemon 直接走 `terminal_output` 帧）。
+    TerminalOutput {
+        /// 局部 pane id。
+        pane_id: String,
+        /// 字节数（不保留内容）。
+        bytes: u64,
+    },
+    /// 新终端就绪（pane id 由 daemon 分配）。
+    TerminalOpened {
+        /// 终端。
+        pane: TerminalPaneVm,
+    },
+    /// 终端关闭。
+    TerminalClosed {
+        /// 局部 pane id。
+        pane_id: String,
+    },
+    /// `@` 提及候选刷新。
+    Mentions {
+        /// 候选列表。
+        suggestions: Vec<ViewSelectOption>,
+    },
+    /// 检索结果。
+    SearchResults {
+        /// 命中列表。
+        hits: Vec<SearchHitVm>,
+    },
+    /// 文件树整体替换。
+    FileTree {
+        /// 根节点。
+        nodes: Vec<FileNodeVm>,
+    },
+    /// 文件内容到达。
+    FileContent {
+        /// 文件。
+        file: OpenFileVm,
+    },
+    /// 文件已保存。
+    FileSaved {
+        /// 路径。
+        path: String,
+    },
+    /// 差异更新。
+    DiffUpdated {
+        /// 差异。
+        diff: DiffVm,
+    },
+    /// 仓库议题。
+    RepoIssues {
+        /// 仓库连接 id。
+        connection_id: String,
+        /// 议题列表。
+        issues: Vec<IssueVm>,
+    },
+    /// 仓库拉取请求。
+    RepoPulls {
+        /// 仓库连接 id。
+        connection_id: String,
+        /// 拉取请求列表。
+        pulls: Vec<PullVm>,
+    },
+    /// CI 检查结果。
+    ChecksUpdated {
+        /// 仓库连接 id。
+        connection_id: String,
+        /// 检查列表。
+        checks: Vec<CheckVm>,
+    },
+    /// 待办列表。
+    Todos {
+        /// 待办列表。
+        todos: Vec<TodoVm>,
+    },
+    /// 看板快照。
+    BoardSnapshot {
+        /// 卡片列表。
+        cards: Vec<BoardCardVm>,
+    },
+    /// Token 统计。
+    TokenSummary {
+        /// 统计快照。
+        summary: TokenSummaryVm,
+    },
+    /// 技能列表。
+    Skills {
+        /// 技能列表。
+        skills: Vec<SkillVm>,
+    },
+    /// MCP Server 列表。
+    McpServers {
+        /// 服务列表。
+        servers: Vec<McpServerVm>,
+    },
+    /// 自动化列表。
+    Automations {
+        /// 自动化列表。
+        automations: Vec<AutomationVm>,
+    },
+    /// 同步目标列表（WebDAV / 备份位置）。
+    SyncConfigs {
+        /// 可选目标。
+        configs: Vec<ViewSelectOption>,
+    },
+    /// 站内通知。
+    Notifications {
+        /// 通知列表（追加）。
+        notices: Vec<NoticeVm>,
+    },
+    /// 出错。
+    Error {
+        /// 中文错误文案。
+        message: String,
+    },
+    /// Agent 注册表刷新（覆盖 composer 的 Agent 下拉）。
+    Agents {
+        /// 可选 Agent。
+        agents: Vec<ViewSelectOption>,
+    },
+    /// 模型列表刷新（覆盖 composer 的模型下拉）。
+    Models {
+        /// 可选模型。
+        models: Vec<ViewSelectOption>,
+    },
+    /// 设置快照刷新（等价于 [`crate::AgentsView::apply_settings`]，但走数据通道）。
+    Settings {
+        /// 新设置值。
+        values: agents_protocol::SettingsValues,
+    },
+    /// 单个设置项回写成功（清掉草稿里的脏标记）。
+    SettingSaved {
+        /// 设置键。
+        key: String,
+        /// 落盘后的值。
+        value: SettingValue,
+    },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn updates_round_trip_through_json() {
+        let update = ViewUpdate::ContentDelta {
+            session_id: "s1".to_string(),
+            message_id: "m1".to_string(),
+            delta: "你好".to_string(),
+        };
+        let encoded = serde_json::to_string(&update);
+        assert!(encoded.is_ok());
+        let decoded: Result<ViewUpdate, _> = serde_json::from_str(&encoded.unwrap_or_default());
+        assert_eq!(decoded.ok(), Some(update));
+    }
+
+    #[test]
+    fn error_update_uses_the_error_tag() {
+        let encoded = serde_json::to_string(&ViewUpdate::Error {
+            message: "读取失败".to_string(),
+        });
+        assert_eq!(
+            encoded.ok().as_deref(),
+            Some(r#"{"type":"error","message":"读取失败"}"#)
+        );
+    }
+}

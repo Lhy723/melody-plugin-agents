@@ -1,0 +1,33 @@
+[package]
+name = "agents-git"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+description = "melody.agents 的 Git / 仓库面板底座：状态与提交、Worktree 隔离、Diff 解析、冲突块写回、GitHub / GitLab / Gitea / Forgejo 客户端"
+publish = false
+
+[lib]
+name = "agents_git"
+path = "src/lib.rs"
+
+[dependencies]
+# 根 `Cargo.toml` 不归本 crate 所有，因此只在 `crates/agents-git` 里用到的两个外部
+# 依赖在这里直接写版本：它们不参与其他 crate 的构建，放进 workspace 清单只会多出
+# 一处需要同步的版本号。
+#
+# `ureq` 选 3.x（阻塞 + 纯 Rust rustls，默认特性即 `rustls` + `gzip`）：Forge 客户端
+# 只需要「发一个请求、读一段 JSON」，不需要异步运行时；而 sidecar 里已经有 PTY、
+# ACP 子进程等多条线程，再拖一个 tokio 进来只会白白增重。
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+ureq = "3"
+urlencoding = "2"
+
+[dev-dependencies]
+# 临时 Git 仓库与临时文件：只用于测试，不进产物。
+tempfile = "3"
+
+[lints]
+workspace = true

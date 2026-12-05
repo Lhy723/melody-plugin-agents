@@ -1,0 +1,49 @@
+[package]
+name = "agents-acp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+description = "melody.agents 的 Agent 接入层：ACP stdio JSON-RPC 客户端、20+ 内置 Agent 预设、20+ 本地会话历史解析器与跨 Agent 交接"
+publish = false
+
+[lib]
+name = "agents_acp"
+path = "src/lib.rs"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+# 只开真正用到的 feature：进程（Agent 子进程）、IO（逐行 NDJSON）、同步原语
+# （oneshot / mpsc / watch / Notify）、定时器（取消宽限期）、宏（select!）、文件
+# （会话目录与外部 transcript 复制）。不开 `full`，避免把 net/signal 拖进来。
+tokio = { version = "1.44", features = [
+    "rt",
+    "rt-multi-thread",
+    "process",
+    "io-util",
+    "sync",
+    "time",
+    "macros",
+    "fs",
+] }
+
+# 进程组回收：`killpg` 是 `libc` 的 `unsafe` 函数，而本工作区红线是零 `unsafe`，
+# 所以走 nix 的安全封装。只在 unix 编译，Windows 用 `taskkill /T /F`。
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.30", features = ["signal"] }
+
+[features]
+# 测试脚手架（Mock ACP Agent、内存双工）。默认关闭，生产路径不引用。
+testing = []
+
+[dev-dependencies]
+# 集成测试需要 `testing` feature；cargo 允许对自身包写 dev-dependency 来给
+# 测试目标额外开 feature（正常依赖图里不会出现自环）。
+agents-acp = { path = ".", features = ["testing"] }
+tokio = { version = "1.44", features = ["rt-multi-thread", "macros", "time", "sync"] }
+
+[lints]
+workspace = true

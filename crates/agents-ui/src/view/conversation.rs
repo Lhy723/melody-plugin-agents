@@ -1,0 +1,433 @@
+//! 对话页：消息流 + 权限审批 + 输入区。
+//!
+//! 消息流用 `VirtualList(stick_to_bottom = true)`：宿主只挂载可视窗口内的子节点，
+//! 2000 条消息也不会把渲染器顶爆。每条消息里的正文与思考是 `markdown-preview`
+//! Widget（有 id，可被 `set_widget_props` 增量替换），工具调用与内联差异各有
+//! 自己的槽位 —— 这样流式推流只需要重画一个 Widget，而不是整棵消息树。
+
+use agents_protocol::{
+    ButtonStyle, ColorToken, ControlSize, RadiusToken, Spacing, TextSize, TextStyle, TextWeight,
+    ViewNode,
+};
+
+use super::*;
+
+/// 单条消息最多展开多少张工具卡（其余折叠成一行说明）。
+const MAX_TOOL_CARDS: usize = 12;
+
+impl AgentsView {
+    /// 对话页根节点。
+    pub(crate) fn build_conversation(&self) -> ViewNode {
+        vstack(vec![
+            self.build_conversation_toolbar(),
+            self.build_message_area(),
+            self.build_approval_panel(),
+            self.build_composer(),
+        ])
+    }
+
+    /// 会话工具条：标题、状态、Fork / 关闭 / worktree、标签。
+    fn build_conversation_toolbar(&self) -> ViewNode {
+        let session = self.active_session_vm();
+        let (title, status) = match session {
+            Some(session) => (
+                if session.title.trim().is_empty() {
+                    "新会话".to_string()
+                } else {
+                    session.title.clone()
+                },
+                session.status,
+            ),
+            None => ("未选择会话".to_string(), SessionStatus::Idle),
+        };
+
+        let mut header = vec![
+            badge(status.label(), status_tone(status)),
+            text(title),
+            ViewNode::Spacer,
+        ];
+        if session.is_some() {
+            header.push(small_button(CONV_FORK, "分叉", Some("git-branch")));
+            header.push(small_button(CONV_WORKTREE, "工作树", Some("folder-plus")));
+            header.push(small_button(CONV_CLOSE, "关闭", Some("x")));
+        }
+
+        let mut tag_row = vec![ViewNode::Input {
+            id: CONV_TAG_INPUT.to_string(),
+            value: self.tag_input.clone(),
+            label: None,
+            placeholder: Some("新标签".to_string()),
+            secret: false,
+        }];
+        tag_row.push(small_button(CONV_TAG_ADD, "加标签", None));
+        for (index, tag) in self.active_session_tags().iter().enumerate() {
+            tag_row.push(badge(tag.clone(), ColorToken::Muted));
+            tag_row.push(icon_button(
+                &indexed(CONV_TAG_REMOVE_PREFIX, index),
+                "x",
+                &format!("移除标签 {tag}"),
+            ));
+        }
+
+        boxed(
+            CONV_TOOLBAR,
+            Spacing::None,
+            vstack_gap(Spacing::Xs, vec![hstack(header), hstack_wrap(tag_row)]),
+        )
+    }
+
+    /// 消息区：加载态 / 空态 / 虚拟列表。
+    fn build_message_area(&self) -> ViewNode {
+        let Some(session_id) = self.active_session.clone() else {
+            return empty("未选择会话", "在左侧会话树里选一个，或点「会话」新建");
+        };
+        let messages = self.messages.get(&session_id);
+        let count = messages.map(|messages| messages.len()).unwrap_or(0);
+
+        if count == 0 {
+            if self.messages_loading {
+                return vstack_gap(
+                    Spacing::Sm,
+                    vec![
+                        ViewNode::Skeleton {
+                            width: None,
+                            height: 18.0,
+                            radius: RadiusToken::Sm,
+                        },
+                        ViewNode::Skeleton {
+                            width: None,
+                            height: 18.0,
+                            radius: RadiusToken::Sm,
+                        },
+                        ViewNode::Skeleton {
+                            width: Some(240.0),
+                            height: 18.0,
+                            radius: RadiusToken::Sm,
+                        },
+                    ],
+                );
+            }
+            return empty("还没有消息", "在下面输入框里描述任务，回车发送");
+        }
+
+        let mut children = Vec::with_capacity(count);
+        for index in 0..count {
+            if let Some(node) = self.build_message_node(&session_id, index) {
+                children.push(node);
+            }
+        }
+        ViewNode::VirtualList {
+            id: MESSAGES.to_string(),
+            stick_to_bottom: true,
+            children,
+        }
+    }
+
+    /// 单条消息节点（按索引取，方便「追加一条」时用下标构造）。
+    pub(crate) fn build_message_node(&self, session_id: &str, index: usize) -> Option<ViewNode> {
+        let message = self.messages.get(session_id)?.get(index)?;
+        let key = (session_id.to_string(), message.id.clone());
+        let ids = self.message_nodes.get(&key)?;
+        Some(self.render_message(message, ids))
+    }
+
+    fn render_message(&self, message: &MessageVm, ids: &MessageNodeIds) -> ViewNode {
+        let author = if message.author.trim().is_empty() {
+            message.role.label().to_string()
+        } else {
+            message.author.clone()
+        };
+
+        let mut body: Vec<ViewNode> = Vec::new();
+        body.push(hstack(vec![
+            ViewNode::Avatar {
+                name: author.clone(),
+                size: 26.0,
+            },
+            ViewNode::Text {
+                content: author,
+                style: TextStyle {
+                    size: TextSize::Sm,
+                    weight: TextWeight::Medium,
+                    ..TextStyle::default()
+                },
+            },
+            ViewNode::Spacer,
+            muted_text(message.time_label.clone()),
+        ]));
+
+        body.push(ViewNode::Widget {
+            kind: "markdown-preview".to_string(),
+            id: ids.markdown.clone(),
+            props: markdown_props(&message.content),
+        });
+
+        if !message.thinking.trim().is_empty() {
+            let expanded = self.accordion_open(&ids.thinking_accordion, "thinking");
+            body.push(ViewNode::Accordion {
+                id: ids.thinking_accordion.clone(),
+                items: vec![accordion_item(
+                    "thinking",
+                    "思考过程",
+                    expanded,
+                    ViewNode::Widget {
+                        kind: "markdown-preview".to_string(),
+                        id: ids.thinking.clone(),
+                        props: markdown_props(&message.thinking),
+                    },
+                )],
+            });
+        }
+
+        if !message.tool_calls.is_empty() {
+            body.push(self.build_tool_accordion_for(message, ids));
+        }
+
+        if let Some(diff) = &message.inline_diff {
+            if !diff.trim().is_empty() {
+                let truncated = crate::text::truncate_bytes(
+                    diff,
+                    DIFF_PROP_LIMIT,
+                    crate::text::DIFF_TRUNCATION_NOTICE,
+                );
+                body.push(ViewNode::Widget {
+                    kind: "diff-view".to_string(),
+                    id: ids.diff(),
+                    props: serde_json::json!({
+                        "diff": truncated,
+                        "path": message.id,
+                        "mode": "unified",
+                    }),
+                });
+            }
+        }
+
+        boxed(&ids.node(), Spacing::Sm, vstack_gap(Spacing::Sm, body))
+    }
+
+    /// 工具调用折叠面板（单条目，内部最多 12 张卡）。
+    fn build_tool_accordion_for(&self, message: &MessageVm, ids: &MessageNodeIds) -> ViewNode {
+        let expanded = self.accordion_open(&ids.tool_accordion, "tools");
+        let shown = message.tool_calls.len().min(MAX_TOOL_CARDS);
+        let mut cards: Vec<ViewNode> = Vec::with_capacity(shown + 1);
+        for call in message.tool_calls.iter().take(shown) {
+            cards.push(plain_box(
+                Spacing::Sm,
+                vstack_gap(
+                    Spacing::Xs,
+                    vec![
+                        hstack(vec![
+                            badge(call.status.label(), tool_tone(call.status)),
+                            ViewNode::Text {
+                                content: crate::text::truncate_chars(&call.name, 64),
+                                style: TextStyle {
+                                    size: TextSize::Sm,
+                                    weight: TextWeight::Medium,
+                                    ..TextStyle::default()
+                                },
+                            },
+                            ViewNode::Spacer,
+                            muted_text(call.elapsed_label.clone()),
+                        ]),
+                        muted_text(crate::text::truncate_chars(&call.summary, 400)),
+                    ],
+                ),
+            ));
+        }
+        let hidden = message.tool_calls.len().saturating_sub(shown);
+        if hidden > 0 {
+            cards.push(muted_text(format!("另有 {hidden} 条工具调用未展开")));
+        }
+        ViewNode::Accordion {
+            id: ids.tool_accordion.clone(),
+            items: vec![accordion_item(
+                "tools",
+                &format!("工具调用（{}）", message.tool_calls.len()),
+                expanded,
+                vstack_gap(Spacing::Xs, cards),
+            )],
+        }
+    }
+
+    /// 按「消息 + 条目」重建工具面板（补丁用）。
+    pub(crate) fn build_tool_accordion(&self, session_id: &str, message_id: &str) -> ViewNode {
+        let key = (session_id.to_string(), message_id.to_string());
+        let message = self
+            .messages
+            .get(session_id)
+            .and_then(|messages| messages.iter().find(|message| message.id == message_id));
+        match (message, self.message_nodes.get(&key)) {
+            (Some(message), Some(ids)) => self.build_tool_accordion_for(message, ids),
+            _ => empty("工具调用", "已结束"),
+        }
+    }
+
+    fn accordion_open(&self, accordion_id: &str, item_id: &str) -> bool {
+        self.expanded_accordions
+            .contains(&format!("{accordion_id}/{item_id}"))
+    }
+
+    /// 权限审批占位：始终存在，便于整块替换。
+    pub(crate) fn build_approval_panel(&self) -> ViewNode {
+        let body = match &self.approval {
+            Some(approval) => alert(
+                format!("待审批：{}", approval.title),
+                Some(format!(
+                    "{}\n在弹窗中选择允许或拒绝后，本提示会自动消失。",
+                    approval.detail
+                )),
+                ColorToken::Warning,
+            ),
+            None => ViewNode::Spacer,
+        };
+        boxed(CONV_APPROVAL, Spacing::None, body)
+    }
+
+    /// 输入区（附件芯片 + MentionInput + 四个下拉 + 动作按钮）。
+    pub(crate) fn build_composer(&self) -> ViewNode {
+        let busy = self
+            .active_session
+            .as_ref()
+            .map(|session| self.busy.contains(session))
+            .unwrap_or(false);
+
+        let mut children: Vec<ViewNode> = Vec::new();
+
+        if !self.composer.attachments.is_empty() {
+            let mut chips = Vec::new();
+            for index in 0..self.composer.attachments.len() {
+                let label = self
+                    .composer
+                    .attachments
+                    .get(index)
+                    .cloned()
+                    .unwrap_or_default();
+                chips.push(badge(
+                    crate::text::truncate_chars(&label, 40),
+                    ColorToken::Primary,
+                ));
+                chips.push(icon_button(
+                    &indexed(COMPOSER_ATTACHMENT_PREFIX, index),
+                    "x",
+                    &format!("移除附件 {label}"),
+                ));
+            }
+            children.push(hstack_wrap(chips));
+        }
+
+        children.push(self.build_mention_input());
+
+        let mut controls = vec![
+            self.build_agent_select(),
+            self.build_model_select(),
+            select(
+                COMPOSER_REASONING,
+                None,
+                reasoning_options(),
+                &self.composer.reasoning,
+            ),
+            select(COMPOSER_MODE, None, mode_options(), &self.composer.mode),
+            ViewNode::Spacer,
+        ];
+        if busy {
+            controls.push(ViewNode::Button {
+                id: COMPOSER_STEER.to_string(),
+                label: "引导".to_string(),
+                style: ButtonStyle::Secondary,
+                disabled: !self.composer.has_text(),
+                icon: Some("hand".to_string()),
+                tooltip: Some("在不打断当前回合的前提下追加一段引导".to_string()),
+                loading: false,
+                size: ControlSize::Sm,
+            });
+            controls.push(ViewNode::Button {
+                id: COMPOSER_CANCEL.to_string(),
+                label: "中止".to_string(),
+                style: ButtonStyle::Danger,
+                disabled: false,
+                icon: Some("square".to_string()),
+                tooltip: Some("中止当前回合".to_string()),
+                loading: false,
+                size: ControlSize::Sm,
+            });
+        } else {
+            controls.push(ViewNode::Button {
+                id: COMPOSER_SEND.to_string(),
+                label: "发送".to_string(),
+                style: ButtonStyle::Primary,
+                disabled: !self.composer.has_text(),
+                icon: Some("send".to_string()),
+                tooltip: Some("回车发送；Shift+回车换行".to_string()),
+                loading: false,
+                size: ControlSize::Sm,
+            });
+        }
+        children.push(hstack_wrap(controls));
+
+        boxed(
+            COMPOSER_REGION,
+            Spacing::Sm,
+            vstack_gap(Spacing::Sm, children),
+        )
+    }
+
+    /// 提及输入框（补丁会整块替换它，用来更新候选列表）。
+    pub(crate) fn build_mention_input(&self) -> ViewNode {
+        let busy = self
+            .active_session
+            .as_ref()
+            .map(|session| self.busy.contains(session))
+            .unwrap_or(false);
+        ViewNode::MentionInput {
+            id: COMPOSER.to_string(),
+            value: self.composer.draft.clone(),
+            placeholder: Some("描述任务，@ 提及 Agent/文件/会话，/ 触发快捷命令".to_string()),
+            attachments: self.composer.attachments.clone(),
+            suggestions: self.mentions.clone(),
+            submit_on_enter: true,
+            busy,
+        }
+    }
+
+    pub(crate) fn build_agent_select(&self) -> ViewNode {
+        select(
+            COMPOSER_AGENT,
+            None,
+            self.agents.clone(),
+            &self.composer.agent,
+        )
+    }
+
+    pub(crate) fn build_model_select(&self) -> ViewNode {
+        select(
+            COMPOSER_MODEL,
+            None,
+            self.models.clone(),
+            &self.composer.model,
+        )
+    }
+
+    fn active_session_vm(&self) -> Option<&SessionVm> {
+        self.active_session
+            .as_ref()
+            .and_then(|id| self.sessions.iter().find(|session| &session.id == id))
+    }
+}
+
+fn status_tone(status: SessionStatus) -> ColorToken {
+    match status {
+        SessionStatus::Idle => ColorToken::Muted,
+        SessionStatus::Running => ColorToken::Primary,
+        SessionStatus::WaitingApproval => ColorToken::Warning,
+        SessionStatus::Error => ColorToken::Danger,
+    }
+}
+
+fn tool_tone(status: ToolCallStatus) -> ColorToken {
+    match status {
+        ToolCallStatus::Running => ColorToken::Primary,
+        ToolCallStatus::Success => ColorToken::Success,
+        ToolCallStatus::Failed => ColorToken::Danger,
+        ToolCallStatus::Rejected => ColorToken::Warning,
+    }
+}

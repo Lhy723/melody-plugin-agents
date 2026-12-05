@@ -1,0 +1,604 @@
+//! 交互契约：每一个可点控件都必须产出**语义正确**的 `Effect`。
+//!
+//! 这里不渲染宿主，只验证「事件 → 意图」这一段：状态机收到 `UiEvent` 后应该让
+//! daemon 去做什么。副作用有没有真的发生，不属于 UI 的职责。
+
+mod common;
+
+use agents_ui::{Effect, SettingValue, UiEvent, ViewNode, ViewUpdate};
+
+use common::*;
+
+fn click(id: &str) -> UiEvent {
+    UiEvent::ButtonClick { id: id.to_string() }
+}
+
+fn select(id: &str, value: &str) -> UiEvent {
+    UiEvent::SelectChanged {
+        id: id.to_string(),
+        value: value.to_string(),
+    }
+}
+
+fn input(id: &str, value: &str) -> UiEvent {
+    UiEvent::InputChanged {
+        id: id.to_string(),
+        value: value.to_string(),
+    }
+}
+
+#[test]
+fn new_session_uses_the_active_workspace_and_agent() {
+    let mut view = fixture();
+    let effects = view.handle(click("sidebar-new-session"));
+    assert_eq!(
+        effects,
+        vec![Effect::CreateSession {
+            workspace_id: "w1".to_string(),
+            agent_id: "claude-code".to_string(),
+        }]
+    );
+}
+
+#[test]
+fn clicking_a_session_in_the_tree_selects_it() {
+    let mut view = fixture();
+    let tree = view.render();
+    let node = some(find(&tree, "sidebar-session-tree"), "会话树");
+    let ViewNode::Tree { nodes, .. } = node else {
+        panic!("会话列表必须是 Tree");
+    };
+    let target = nodes[0]
+        .children
+        .iter()
+        .find(|child| child.label.contains("补充单元测试"))
+        .map(|child| child.id.clone());
+    let target = some(target, "s2 的树节点");
+
+    let effects = view.handle(UiEvent::TreeNodeSelected {
+        id: "sidebar-session-tree".to_string(),
+        node_id: target,
+    });
+    assert_eq!(
+        effects,
+        vec![Effect::SelectSession {
+            id: "s2".to_string()
+        }]
+    );
+    assert_eq!(view.active_session_id(), Some("s2"));
+    // 切换会话后，输入区的 Agent 跟着切到该会话的 Agent。
+    assert_eq!(view.composer().agent, "codex");
+}
+
+#[test]
+fn tab_selection_only_changes_local_state() {
+    let mut view = fixture();
+    let effects = view.handle(UiEvent::TabSelected {
+        id: "center-tabs".to_string(),
+        tab_id: "center-tab-board".to_string(),
+    });
+    assert!(effects.is_empty());
+    let tree = view.render();
+    assert!(find(&tree, "board-load").is_some(), "切到看板后应渲染看板");
+}
+
+#[test]
+fn send_button_emits_send_prompt_with_composer_settings() {
+    let mut view = fixture();
+    view.handle(input("composer", "帮我把超时改成 30 秒"));
+    let effects = view.handle(click("composer-send"));
+    assert_eq!(
+        effects,
+        vec![Effect::SendPrompt {
+            session_id: "s1".to_string(),
+            text: "帮我把超时改成 30 秒".to_string(),
+            attachments: Vec::new(),
+            model: "default".to_string(),
+            reasoning: "medium".to_string(),
+            mode: "agent".to_string(),
+        }]
+    );
+    // 发送后进入「忙碌」：按钮从「发送」变成「引导 / 中止」。
+    let tree = view.render();
+    assert!(find(&tree, "composer-send").is_none());
+    assert!(find(&tree, "composer-steer").is_some());
+    assert!(find(&tree, "composer-cancel").is_some());
+}
+
+#[test]
+fn submitting_the_composer_sends_the_typed_text() {
+    let mut view = fixture();
+    let effects = view.handle(UiEvent::ComposerSubmitted {
+        id: "composer".to_string(),
+        value: "看看 CI 为什么红".to_string(),
+    });
+    match effects.as_slice() {
+        [Effect::SendPrompt {
+            session_id, text, ..
+        }] => {
+            assert_eq!(session_id, "s1");
+            assert_eq!(text, "看看 CI 为什么红");
+        }
+        other => panic!("应产生 SendPrompt，实际：{other:?}"),
+    }
+}
+
+#[test]
+fn while_busy_sending_steers_and_cancel_aborts() {
+    let mut view = fixture();
+    view.handle(input("composer", "第一轮"));
+    let first = view.handle(click("composer-send"));
+    assert!(matches!(first.as_slice(), [Effect::SendPrompt { .. }]));
+
+    view.handle(input("composer", "顺便看下内存"));
+    let steered = view.handle(click("composer-send"));
+    assert_eq!(
+        steered,
+        vec![Effect::Steer {
+            session_id: "s1".to_string(),
+            text: "顺便看下内存".to_string(),
+        }]
+    );
+
+    let cancelled = view.handle(click("composer-cancel"));
+    assert_eq!(
+        cancelled,
+        vec![Effect::CancelTurn {
+            session_id: "s1".to_string()
+        }]
+    );
+}
+
+#[test]
+fn approval_options_map_to_permission_effects() {
+    let mut view = fixture();
+    view.apply(ViewUpdate::PermissionRequested {
+        request: permission(),
+    });
+
+    let tree = view.render();
+    must(tree.validate());
+    assert!(find(&tree, "modal-approval").is_some());
+
+    // 第二个选项（下标 1）走「总是允许」。
+    let effects = view.handle(click("approval-option-1"));
+    assert_eq!(
+        effects,
+        vec![Effect::ApprovePermission {
+            session_id: "s1".to_string(),
+            request_id: "req-1".to_string(),
+            option_id: "allow-always".to_string(),
+        }]
+    );
+
+    let mut view = fixture();
+    view.apply(ViewUpdate::PermissionRequested {
+        request: permission(),
+    });
+    let effects = view.handle(click("approval-reject"));
+    assert_eq!(
+        effects,
+        vec![Effect::RejectPermission {
+            session_id: "s1".to_string(),
+            request_id: "req-1".to_string(),
+        }]
+    );
+}
+
+#[test]
+fn mention_query_and_selection_stay_consistent() {
+    let mut view = fixture();
+    let effects = view.handle(UiEvent::MentionQuery {
+        id: "composer".to_string(),
+        trigger: "@".to_string(),
+        query: "ma".to_string(),
+    });
+    assert_eq!(
+        effects,
+        vec![Effect::QueryMentions {
+            trigger: "@".to_string(),
+            query: "ma".to_string(),
+        }]
+    );
+
+    let effects = view.handle(UiEvent::MentionSelected {
+        id: "composer".to_string(),
+        value: "@main.rs".to_string(),
+    });
+    assert!(effects.is_empty(), "选中提及项只是改本地文本");
+
+    // 渲染出来的 MentionInput 值必须与状态一致（不能出现「选中了但输入框还是旧值」）。
+    view.handle(input("composer", "@main.rs"));
+    let tree = view.render();
+    let input_node = some(find(&tree, "composer"), "输入框");
+    let ViewNode::MentionInput {
+        value,
+        submit_on_enter,
+        ..
+    } = input_node
+    else {
+        panic!("composer 必须是 MentionInput");
+    };
+    assert_eq!(value, "@main.rs");
+    assert!(*submit_on_enter);
+}
+
+#[test]
+fn workspace_select_switches_workspace() {
+    let mut view = fixture();
+    let effects = view.handle(select("sidebar-workspace-select", "w2"));
+    assert_eq!(
+        effects,
+        vec![Effect::SelectWorkspace {
+            id: "w2".to_string()
+        }]
+    );
+    let tree = view.render();
+    must(tree.validate());
+}
+
+#[test]
+fn new_workspace_modal_collects_name_and_path() {
+    let mut view = fixture();
+    let effects = view.handle(click("sidebar-new-workspace"));
+    assert!(effects.is_empty(), "打开模态不该直接建工作区");
+
+    let tree = view.render();
+    must(tree.validate());
+    assert!(find(&tree, "modal-new-workspace").is_some());
+
+    view.handle(input("workspace-name", "melody-plugin-notes"));
+    view.handle(input("workspace-root", "/Users/dev/notes"));
+    let effects = view.handle(click("workspace-create"));
+    assert_eq!(
+        effects,
+        vec![Effect::CreateWorkspace {
+            name: "melody-plugin-notes".to_string(),
+            root_path: "/Users/dev/notes".to_string(),
+        }]
+    );
+    // 创建后模态关闭。
+    let tree = view.render();
+    assert!(find(&tree, "modal-new-workspace").is_none());
+}
+
+#[test]
+fn commit_modal_requires_a_message() {
+    let mut view = fixture();
+    view.handle(click("right-commit-open"));
+    let blocked = view.handle(click("commit-confirm"));
+    assert!(blocked.is_empty(), "空提交信息不能发 GitCommit");
+
+    view.handle(UiEvent::TextareaChanged {
+        id: "commit-message".to_string(),
+        value: "修复登录超时".to_string(),
+    });
+    let effects = view.handle(click("commit-confirm"));
+    assert_eq!(
+        effects,
+        vec![Effect::GitCommit {
+            message: "修复登录超时".to_string()
+        }]
+    );
+}
+
+#[test]
+fn selecting_a_file_in_the_tree_opens_it() {
+    let mut view = fixture();
+    let tree = view.render();
+    let files = some(find(&tree, "right-file-tree"), "文件树");
+    let ViewNode::Tree { nodes, .. } = files else {
+        panic!("文件页必须是 Tree");
+    };
+    let mut stack = vec![&nodes[0]];
+    let mut target = None;
+    while let Some(node) = stack.pop() {
+        if node.label == "main.rs" {
+            target = Some(node.id.clone());
+        }
+        for child in &node.children {
+            stack.push(child);
+        }
+    }
+    let target = some(target, "main.rs 的树节点");
+
+    let effects = view.handle(UiEvent::TreeNodeSelected {
+        id: "right-file-tree".to_string(),
+        node_id: target,
+    });
+    assert_eq!(
+        effects,
+        vec![Effect::OpenFile {
+            path: "/repo/src/main.rs".to_string()
+        }]
+    );
+}
+
+#[test]
+fn resolving_a_hunk_reports_the_file_and_choice() {
+    let mut view = fixture();
+    let effects = view.handle(UiEvent::WidgetEvent {
+        id: "right-diff-view".to_string(),
+        kind: "diff-view".to_string(),
+        event: "resolve_hunk".to_string(),
+        payload: serde_json::json!({ "hunk_index": 0, "choice": "theirs" }),
+    });
+    assert_eq!(
+        effects,
+        vec![Effect::ResolveHunk {
+            path: "/repo/src/main.rs".to_string(),
+            hunk_index: 0,
+            choice: "theirs".to_string(),
+        }]
+    );
+}
+
+#[test]
+fn terminal_buttons_create_and_close_panes() {
+    let mut view = fixture();
+    let effects = view.handle(click("terminal-new"));
+    assert_eq!(effects, vec![Effect::NewTerminal]);
+
+    let effects = view.handle(click("terminal-close"));
+    assert_eq!(
+        effects,
+        vec![Effect::CloseTerminal {
+            pane_id: "term-1".to_string()
+        }]
+    );
+    // 本地已经先移除，渲染时不会出现悬空的 Tabs。
+    let tree = view.render();
+    must(tree.validate());
+    assert!(find(&tree, "terminal-tabs").is_none());
+}
+
+#[test]
+fn editing_a_setting_then_saving_emits_save_setting() {
+    let mut view = fixture();
+    let effects = view.handle(UiEvent::SwitchToggled {
+        id: "settings-field-general.auto_start".to_string(),
+        value: false,
+    });
+    assert!(effects.is_empty(), "改草稿不发副作用");
+
+    let effects = view.handle(click("settings-save"));
+    assert_eq!(
+        effects,
+        vec![Effect::SaveSetting {
+            key: "general.auto_start".to_string(),
+            value: SettingValue::Bool(false),
+        }]
+    );
+}
+
+#[test]
+fn board_cards_and_todos_emit_their_effects() {
+    let mut view = fixture();
+
+    view.handle(input("board-todo-title", "补齐会话解析器"));
+    let effects = view.handle(click("board-todo-create"));
+    assert_eq!(
+        effects,
+        vec![Effect::CreateTodo {
+            workspace_id: "w1".to_string(),
+            title: "补齐会话解析器".to_string(),
+            prompt: String::new(),
+            agent_id: "claude-code".to_string(),
+        }]
+    );
+
+    let effects = view.handle(click("board-todo-run-0"));
+    assert_eq!(
+        effects,
+        vec![Effect::RunTodo {
+            id: "todo-1".to_string()
+        }]
+    );
+    let effects = view.handle(click("board-todo-merge-0"));
+    assert_eq!(
+        effects,
+        vec![Effect::MergeTodo {
+            id: "todo-1".to_string()
+        }]
+    );
+    let effects = view.handle(click("board-todo-cancel-0"));
+    assert_eq!(
+        effects,
+        vec![Effect::CancelTodo {
+            id: "todo-1".to_string()
+        }]
+    );
+
+    let effects = view.handle(click("board-card-focus-0"));
+    assert_eq!(
+        effects,
+        vec![Effect::SelectSession {
+            id: "s1".to_string()
+        }]
+    );
+    let effects = view.handle(click("board-card-cancel-0"));
+    assert_eq!(
+        effects,
+        vec![Effect::CancelTurn {
+            session_id: "s1".to_string()
+        }]
+    );
+}
+
+#[test]
+fn repo_panel_actions_use_the_connected_repo() {
+    let mut view = fixture();
+
+    let effects = view.handle(click("repo-refresh"));
+    assert_eq!(
+        effects,
+        vec![Effect::RefreshRepo {
+            connection_id: "conn-1".to_string()
+        }]
+    );
+
+    let effects = view.handle(click("repo-merge-pr"));
+    assert_eq!(
+        effects,
+        vec![Effect::MergePullRequest {
+            connection_id: "conn-1".to_string(),
+            number: 42,
+        }]
+    );
+
+    let effects = view.handle(click("repo-open-pr"));
+    assert_eq!(
+        effects,
+        vec![Effect::OpenInBrowser {
+            url: "https://example.com/pr/42".to_string()
+        }]
+    );
+
+    let effects = view.handle(click("repo-issue-to-todo"));
+    assert_eq!(
+        effects,
+        vec![Effect::IssueToTodo {
+            connection_id: "conn-1".to_string(),
+            number: 7,
+        }]
+    );
+}
+
+#[test]
+fn resizing_the_split_round_trips_through_the_ratio() {
+    let mut view = fixture();
+    let effects = view.handle(UiEvent::SplitResized {
+        id: "content-vsplit".to_string(),
+        ratio: 0.6,
+    });
+    assert!(effects.is_empty());
+
+    let tree = view.render();
+    let ViewNode::Page { content, .. } = &tree else {
+        panic!("根必须是 Page");
+    };
+    let ViewNode::Split { ratio, .. } = content.as_ref() else {
+        panic!("content 必须是 Split");
+    };
+    assert!((*ratio - 0.6).abs() < 0.001, "拖拽后主区占比应为 0.6");
+}
+
+#[test]
+fn dismissing_the_approval_modal_rejects_the_request() {
+    let mut view = fixture();
+    view.apply(ViewUpdate::PermissionRequested {
+        request: permission(),
+    });
+    let effects = view.handle(UiEvent::ModalClosed {
+        id: "modal-approval".to_string(),
+    });
+    assert_eq!(
+        effects,
+        vec![Effect::RejectPermission {
+            session_id: "s1".to_string(),
+            request_id: "req-1".to_string(),
+        }]
+    );
+    let tree = view.render();
+    assert!(find(&tree, "modal-approval").is_none());
+}
+
+#[test]
+fn tag_chips_really_filter_the_session_tree() {
+    let mut view = fixture();
+    // 三个标签（前端 / 紧急 / 重构）各自只挂在一个会话上，所以点任意一个胶囊，
+    // 结果都应当恰好剩一个会话 —— 这样断言不依赖标签的排序。
+    let effects = view.handle(UiEvent::BoxClick {
+        id: "sidebar-tag-0".to_string(),
+    });
+    assert!(effects.is_empty());
+
+    let tree = view.render();
+    must(tree.validate());
+    let sessions = some(find(&tree, "sidebar-session-tree"), "会话树");
+    let ViewNode::Tree { nodes, .. } = sessions else {
+        panic!("会话树必须是 Tree");
+    };
+    let labels: Vec<String> = nodes[0]
+        .children
+        .iter()
+        .map(|node| node.label.clone())
+        .collect();
+    assert_eq!(labels.len(), 1, "只有带该标签的会话应留下：{labels:?}");
+
+    // 再点一次取消筛选。
+    view.handle(UiEvent::BoxClick {
+        id: "sidebar-tag-0".to_string(),
+    });
+    let tree = view.render();
+    let sessions = some(find(&tree, "sidebar-session-tree"), "会话树");
+    let ViewNode::Tree { nodes, .. } = sessions else {
+        panic!("会话树必须是 Tree");
+    };
+    assert_eq!(nodes[0].children.len(), 2);
+}
+
+#[test]
+fn filtering_by_a_tag_with_no_sessions_shows_an_explained_empty_state() {
+    let mut view = fixture();
+    view.handle(UiEvent::BoxClick {
+        id: "sidebar-tag-1".to_string(),
+    });
+    // 标签还在，但把所有会话删掉 → 筛选条件失效，应回落到「暂无会话」。
+    view.apply(ViewUpdate::Sessions {
+        sessions: Vec::new(),
+    });
+    let tree = view.render();
+    must(tree.validate());
+    assert!(flat_text(&tree).contains("暂无会话"));
+}
+
+#[test]
+fn workspace_diff_and_worktree_cleanup_are_reachable() {
+    let mut view = fixture();
+
+    let effects = view.handle(click("sidebar-workspace-remove"));
+    assert_eq!(
+        effects,
+        vec![Effect::RemoveWorkspace {
+            id: "w1".to_string()
+        }]
+    );
+
+    let effects = view.handle(click("right-diff-refresh"));
+    assert_eq!(
+        effects,
+        vec![Effect::GitDiff {
+            path: "/repo/src/main.rs".to_string()
+        }]
+    );
+
+    let effects = view.handle(click("board-todo-clean-0"));
+    assert_eq!(
+        effects,
+        vec![Effect::RemoveWorktree {
+            path: "/tmp/wt/todo-1".to_string()
+        }]
+    );
+}
+
+#[test]
+fn code_view_add_to_chat_appends_an_attachment() {
+    let mut view = fixture();
+    let effects = view.handle(UiEvent::WidgetEvent {
+        id: "center-code-view".to_string(),
+        kind: "code-view".to_string(),
+        event: "add_to_chat".to_string(),
+        payload: serde_json::json!({ "path": "src/main.rs", "from": 3, "to": 9 }),
+    });
+    assert!(effects.is_empty());
+    assert_eq!(
+        view.composer().attachments,
+        vec!["file:src/main.rs:3-9".to_string()]
+    );
+    let tree = view.render();
+    assert!(
+        flat_text(&tree).contains("file:src/main.rs:3-9"),
+        "附件芯片要出现在输入区"
+    );
+}

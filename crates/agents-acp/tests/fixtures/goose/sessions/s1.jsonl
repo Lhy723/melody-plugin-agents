@@ -1,0 +1,3 @@
+{"role":"user","content":[{"type":"text","text":"查一下磁盘占用"}],"created":1767261600}
+{"role":"assistant","content":[{"type":"text","text":"我跑一下 du。"},{"type":"tool_use","id":"call_1","name":"shell","input":{"command":"du -sh ."}}],"created":1767261601}
+{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":"120M ."}],"created":1767261602}

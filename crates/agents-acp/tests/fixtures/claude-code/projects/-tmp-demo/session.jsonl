@@ -1,0 +1,6 @@
+{"type":"summary","summary":"给解析器补测试","leafUuid":"leaf-1"}
+{"type":"user","message":{"role":"user","content":"帮我给 parser 补一个测试"},"timestamp":"2026-01-01T10:00:00.000Z","sessionId":"sess-1","cwd":"/tmp/demo"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"thinking","thinking":"先看看现有测试"},{"type":"text","text":"好，我先读一下测试文件。"},{"type":"tool_use","id":"toolu_1","name":"Read","input":{"file_path":"/tmp/demo/src/parsers/mod.rs"}}]},"timestamp":"2026-01-01T10:00:01.000Z"}
+{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"（文件内容）"}]},"timestamp":"2026-01-01T10:00:02.000Z"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"补了 3 个用例。"}]},"timestamp":"2026-01-01T10:00:03.000Z"}
+{"type":"user","message":{"role":"user","content":"这一行后面的 JSON 是坏的

@@ -1,0 +1,248 @@
+//! 会话仓储。
+
+use rusqlite::{params, Row};
+
+use crate::error::DbResult;
+use crate::model::{Session, SessionStatus};
+use crate::repo::{execute, parse_enum, query_all, query_i64, query_optional};
+use crate::util::{checked_paging, now_ms};
+use crate::Db;
+
+pub(crate) const COLUMNS: &str =
+    "id, workspace_id, agent_id, external_path, title, model, reasoning_effort, \
+                       mode, parent_session_id, status, created_at, updated_at";
+
+pub(crate) fn map_row(row: &Row<'_>) -> DbResult<Session> {
+    Ok(Session {
+        id: row.get(0)?,
+        workspace_id: row.get(1)?,
+        agent_id: row.get(2)?,
+        external_path: row.get(3)?,
+        title: row.get(4)?,
+        model: row.get(5)?,
+        reasoning_effort: row.get(6)?,
+        mode: row.get(7)?,
+        parent_session_id: row.get(8)?,
+        status: parse_enum(
+            row.get(9)?,
+            "sessions.status",
+            SessionStatus::NAMES,
+            SessionStatus::parse,
+        )?,
+        created_at: row.get(10)?,
+        updated_at: row.get(11)?,
+    })
+}
+
+/// `sessions` 表的读写入口。
+pub struct SessionRepo {
+    db: Db,
+}
+
+impl SessionRepo {
+    /// 绑定数据库句柄。
+    pub fn new(db: Db) -> Self {
+        Self { db }
+    }
+
+    /// 插入会话；`workspace_id` 不存在会返回外键错误。
+    pub fn insert(&self, session: &Session) -> DbResult<()> {
+        self.db.with_conn(|conn| {
+            execute(
+                conn,
+                "INSERT INTO sessions
+                     (id, workspace_id, agent_id, external_path, title, model, reasoning_effort,
+                      mode, parent_session_id, status, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                params![
+                    session.id,
+                    session.workspace_id,
+                    session.agent_id,
+                    session.external_path,
+                    session.title,
+                    session.model,
+                    session.reasoning_effort,
+                    session.mode,
+                    session.parent_session_id,
+                    session.status.as_str(),
+                    session.created_at,
+                    session.updated_at,
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// 按 id 取会话。
+    pub fn get(&self, id: &str) -> DbResult<Option<Session>> {
+        self.db.with_conn(|conn| {
+            query_optional(
+                conn,
+                &format!("SELECT {COLUMNS} FROM sessions WHERE id = ?1"),
+                params![id],
+                map_row,
+            )
+        })
+    }
+
+    /// 分页列出全部会话（按最后活动时间倒序）。
+    pub fn list(&self, offset: i64, limit: i64) -> DbResult<Vec<Session>> {
+        let (offset, limit) = checked_paging(offset, limit)?;
+        self.db.with_conn(|conn| {
+            query_all(
+                conn,
+                &format!(
+                    "SELECT {COLUMNS} FROM sessions
+                     ORDER BY updated_at DESC, id DESC
+                     LIMIT ?1 OFFSET ?2"
+                ),
+                params![limit, offset],
+                map_row,
+            )
+        })
+    }
+
+    /// 分页列出某个工作区的会话（走 `(workspace_id, updated_at DESC)` 索引）。
+    pub fn list_by_workspace(
+        &self,
+        workspace_id: &str,
+        offset: i64,
+        limit: i64,
+    ) -> DbResult<Vec<Session>> {
+        let (offset, limit) = checked_paging(offset, limit)?;
+        self.db.with_conn(|conn| {
+            query_all(
+                conn,
+                &format!(
+                    "SELECT {COLUMNS} FROM sessions
+                     WHERE workspace_id = ?1
+                     ORDER BY updated_at DESC, id DESC
+                     LIMIT ?2 OFFSET ?3"
+                ),
+                params![workspace_id, limit, offset],
+                map_row,
+            )
+        })
+    }
+
+    /// 分页列出某个会话 Fork 出来的子会话（多 Agent 委托树）。
+    pub fn list_children(
+        &self,
+        parent_session_id: &str,
+        offset: i64,
+        limit: i64,
+    ) -> DbResult<Vec<Session>> {
+        let (offset, limit) = checked_paging(offset, limit)?;
+        self.db.with_conn(|conn| {
+            query_all(
+                conn,
+                &format!(
+                    "SELECT {COLUMNS} FROM sessions
+                     WHERE parent_session_id = ?1
+                     ORDER BY created_at ASC, id ASC
+                     LIMIT ?2 OFFSET ?3"
+                ),
+                params![parent_session_id, limit, offset],
+                map_row,
+            )
+        })
+    }
+
+    /// 全量覆盖更新（id 不存在时返回 `false`）。
+    pub fn update(&self, session: &Session) -> DbResult<bool> {
+        self.db.with_conn(|conn| {
+            let changed = execute(
+                conn,
+                "UPDATE sessions SET
+                     workspace_id = ?2, agent_id = ?3, external_path = ?4, title = ?5,
+                     model = ?6, reasoning_effort = ?7, mode = ?8, parent_session_id = ?9,
+                     status = ?10, created_at = ?11, updated_at = ?12
+                 WHERE id = ?1",
+                params![
+                    session.id,
+                    session.workspace_id,
+                    session.agent_id,
+                    session.external_path,
+                    session.title,
+                    session.model,
+                    session.reasoning_effort,
+                    session.mode,
+                    session.parent_session_id,
+                    session.status.as_str(),
+                    session.created_at,
+                    session.updated_at,
+                ],
+            )?;
+            Ok(changed > 0)
+        })
+    }
+
+    /// 只推进运行状态，并顺手把 `updated_at` 推到当前时刻（会话树据此排序）。
+    pub fn update_status(&self, id: &str, status: SessionStatus) -> DbResult<bool> {
+        self.db.with_conn(|conn| {
+            let changed = execute(
+                conn,
+                "UPDATE sessions SET status = ?2, updated_at = ?3 WHERE id = ?1",
+                params![id, status.as_str(), now_ms()],
+            )?;
+            Ok(changed > 0)
+        })
+    }
+
+    /// 改标题（FTS 里的 title 由 `sessions_title_after_update` 触发器同步重建）。
+    pub fn rename(&self, id: &str, title: &str) -> DbResult<bool> {
+        self.db.with_conn(|conn| {
+            let changed = execute(
+                conn,
+                "UPDATE sessions SET title = ?2, updated_at = ?3 WHERE id = ?1",
+                params![id, title, now_ms()],
+            )?;
+            Ok(changed > 0)
+        })
+    }
+
+    /// 只更新模型/推理强度/模式（会话工具条上切换时调用）。
+    pub fn update_runtime(
+        &self,
+        id: &str,
+        model: Option<&str>,
+        reasoning_effort: Option<&str>,
+        mode: Option<&str>,
+    ) -> DbResult<bool> {
+        self.db.with_conn(|conn| {
+            let changed = execute(
+                conn,
+                "UPDATE sessions SET
+                     model = ?2, reasoning_effort = ?3, mode = ?4, updated_at = ?5
+                 WHERE id = ?1",
+                params![id, model, reasoning_effort, mode, now_ms()],
+            )?;
+            Ok(changed > 0)
+        })
+    }
+
+    /// 删除会话（消息、标签关联、用量按外键级联；子会话的 parent 置空）。
+    pub fn delete(&self, id: &str) -> DbResult<bool> {
+        self.db.with_conn(|conn| {
+            let changed = execute(conn, "DELETE FROM sessions WHERE id = ?1", params![id])?;
+            Ok(changed > 0)
+        })
+    }
+
+    /// 会话总数。
+    pub fn count(&self) -> DbResult<i64> {
+        self.db
+            .with_conn(|conn| query_i64(conn, "SELECT COUNT(*) FROM sessions", []))
+    }
+
+    /// 某个工作区下的会话数。
+    pub fn count_by_workspace(&self, workspace_id: &str) -> DbResult<i64> {
+        self.db.with_conn(|conn| {
+            query_i64(
+                conn,
+                "SELECT COUNT(*) FROM sessions WHERE workspace_id = ?1",
+                params![workspace_id],
+            )
+        })
+    }
+}
