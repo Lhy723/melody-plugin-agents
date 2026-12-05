@@ -175,6 +175,11 @@ fn browser_cua_switch_emits_toggle_computer_use() {
         note: String::new(),
     });
     open_tab(&mut view, "center-tab-browser");
+    // 第五轮把 Computer Use 开关挪进了「截图与 CUA」子标签。
+    view.handle(UiEvent::TabSelected {
+        id: "browser-tabs".to_string(),
+        tab_id: "browser-subtab-captures".to_string(),
+    });
     let effects = view.handle(switch("browser-cua", true));
     assert_eq!(
         effects,
@@ -836,6 +841,13 @@ fn browser_state_drives_tabs_audit_and_computer_use() {
     // 审计结果走 status_label。
     assert!(text.contains("正常"));
     assert!(text.contains("失败"));
+
+    // Computer Use 开关在「截图与 CUA」子标签里。
+    view.handle(UiEvent::TabSelected {
+        id: "browser-tabs".to_string(),
+        tab_id: "browser-subtab-captures".to_string(),
+    });
+    let tree = rendered(&view);
     let cua = some(find(&tree, "browser-cua"), "Computer Use 开关");
     assert!(matches!(cua, ViewNode::Switch { value: true, .. }));
 
@@ -845,6 +857,11 @@ fn browser_state_drives_tabs_audit_and_computer_use() {
         cua_enabled: false,
         audit: Vec::new(),
         note: "没有找到调试端口".to_string(),
+    });
+    // 重新检测入口仍在「标签页」子标签。
+    view.handle(UiEvent::TabSelected {
+        id: "browser-tabs".to_string(),
+        tab_id: "browser-subtab-pages".to_string(),
     });
     let tree = rendered(&view);
     let text = flat_text(&tree);

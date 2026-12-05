@@ -15,9 +15,10 @@ use crate::model::ViewSelectOption;
 
 use crate::model::{
     AutomationRunVm, AutomationVm, BoardCardVm, BranchVm, BrowserAuditVm, BrowserTabVm, CheckVm,
-    CustomAgentVm, DelegationVm, DiffVm, FileNodeVm, FileTabVm, IssueVm, McpServerVm, MessageVm,
-    NoticeVm, OpenFileVm, PermissionVm, PullVm, RepoConnectionVm, SearchHitVm, SessionVm, SkillVm,
-    TerminalPaneVm, TodoVm, TokenSummaryVm, ToolCallVm, UsageToday, WorkspaceVm,
+    ConsoleEntryVm, CustomAgentVm, DelegationVm, DiffVm, DomNodeVm, FileNodeVm, FileTabVm, IssueVm,
+    McpBackupVm, McpInstallPreviewVm, McpRegistryItemVm, McpServerVm, MessageVm, NoticeVm,
+    OpenFileVm, PermissionVm, PullVm, RepoConnectionVm, ScreenshotVm, SearchHitVm, SessionVm,
+    SkillVm, TerminalPaneVm, TodoVm, TokenSummaryVm, ToolCallVm, UsageToday, WorkspaceVm,
 };
 
 /// 一次数据注入。
@@ -244,6 +245,43 @@ pub enum ViewUpdate {
         /// 服务列表。
         servers: Vec<McpServerVm>,
     },
+    /// MCP 注册表搜索结果（`next_cursor` 为空表示没有下一页）。
+    McpRegistryResults {
+        /// 结果（追加还是替换由 UI 的翻页意图决定）。
+        items: Vec<McpRegistryItemVm>,
+        /// 下一页游标。
+        next_cursor: Option<String>,
+        /// 补充说明（中文，直接展示）。
+        note: String,
+    },
+    /// 一次 MCP 安装预览。
+    McpInstallPreview {
+        /// 预览内容。
+        preview: McpInstallPreviewVm,
+    },
+    /// 一个 MCP Server 安装完成。
+    McpInstalled {
+        /// 展示名。
+        name: String,
+        /// 落盘的配置文件路径。
+        path: String,
+        /// 结果说明（中文）。
+        message: String,
+    },
+    /// MCP 配置备份列表。
+    McpBackups {
+        /// 备份列表（daemon 决定顺序，UI 只按时间展示最近一条并截断行数）。
+        items: Vec<McpBackupVm>,
+        /// 补充说明（中文）。
+        message: String,
+    },
+    /// MCP 配置回滚完成。
+    McpRolledBack {
+        /// 回滚到的备份路径。
+        path: String,
+        /// 结果说明（中文）。
+        message: String,
+    },
     /// 自动化列表。
     Automations {
         /// 自动化列表。
@@ -326,6 +364,39 @@ pub enum ViewUpdate {
         audit: Vec<BrowserAuditVm>,
         /// 状态说明。
         note: String,
+    },
+    /// 某个浏览器标签页的 DOM 树。
+    BrowserDom {
+        /// 浏览器标签页 id。
+        tab_id: String,
+        /// DOM 根节点列表。
+        nodes: Vec<DomNodeVm>,
+        /// 补充说明（中文）。
+        note: String,
+    },
+    /// 当前页面的控制台记录。
+    BrowserConsole {
+        /// 记录列表。
+        entries: Vec<ConsoleEntryVm>,
+        /// 补充说明（中文）。
+        note: String,
+    },
+    /// 截图列表。
+    BrowserScreenshots {
+        /// 截图列表。
+        items: Vec<ScreenshotVm>,
+        /// 补充说明（中文）。
+        note: String,
+    },
+    /// 一条 Computer Use 操作等待确认。
+    ///
+    /// UI 把它放进现有的浏览器确认弹窗：批准 / 拒绝回传同一个 `action_id`，
+    /// daemon 侧不会把两次点击配错。
+    BrowserCuaPending {
+        /// 操作 id。
+        action_id: String,
+        /// 操作说明（中文）。
+        description: String,
     },
     /// 仓库连接列表整体替换。
     RepoConnections {
@@ -427,6 +498,101 @@ mod tests {
         assert!(encoded.is_ok());
         let decoded: Result<ViewUpdate, _> = serde_json::from_str(&encoded.unwrap_or_default());
         assert_eq!(decoded.ok(), Some(update));
+    }
+
+    #[test]
+    fn browser_and_mcp_updates_round_trip_through_json() {
+        let updates = vec![
+            ViewUpdate::BrowserDom {
+                tab_id: "page-1".to_string(),
+                nodes: vec![DomNodeVm {
+                    id: "root".to_string(),
+                    label: "body".to_string(),
+                    tag: "body".to_string(),
+                    css_selector: "body".to_string(),
+                    text_preview: "你好".to_string(),
+                    children: vec![DomNodeVm {
+                        id: "child".to_string(),
+                        tag: "div".to_string(),
+                        ..DomNodeVm::default()
+                    }],
+                }],
+                note: "已读取 2 个节点".to_string(),
+            },
+            ViewUpdate::BrowserConsole {
+                entries: vec![ConsoleEntryVm {
+                    timestamp_ms: 1_764_926_400_000,
+                    level: "error".to_string(),
+                    source: "app.js".to_string(),
+                    message: "boom".to_string(),
+                    url: "https://example.com".to_string(),
+                    line: 12,
+                }],
+                note: String::new(),
+            },
+            ViewUpdate::BrowserScreenshots {
+                items: vec![ScreenshotVm {
+                    path: "/tmp/shot.png".to_string(),
+                    file_name: "shot.png".to_string(),
+                    bytes: 2048,
+                    taken_at: 1_764_926_400,
+                }],
+                note: "共 1 张".to_string(),
+            },
+            ViewUpdate::BrowserCuaPending {
+                action_id: "cua-click:12,34".to_string(),
+                description: "点击登录按钮".to_string(),
+            },
+            ViewUpdate::McpRegistryResults {
+                items: vec![McpRegistryItemVm {
+                    server_key: "filesystem".to_string(),
+                    name: "文件系统".to_string(),
+                    description: "读写本地文件".to_string(),
+                    version: "1.0.0".to_string(),
+                    transport: "stdio".to_string(),
+                    installable: true,
+                    note: String::new(),
+                }],
+                next_cursor: Some("page-2".to_string()),
+                note: String::new(),
+            },
+            ViewUpdate::McpInstallPreview {
+                preview: McpInstallPreviewVm {
+                    server_key: "filesystem".to_string(),
+                    name: "文件系统".to_string(),
+                    target_path: "/tmp/mcp.json".to_string(),
+                    will_overwrite: true,
+                    transport: "stdio".to_string(),
+                    permission_lines: vec!["允许读取工作区".to_string()],
+                },
+            },
+            ViewUpdate::McpInstalled {
+                name: "文件系统".to_string(),
+                path: "/tmp/mcp.json".to_string(),
+                message: "已写入".to_string(),
+            },
+            ViewUpdate::McpBackups {
+                items: vec![McpBackupVm {
+                    path: "/tmp/backup-1.json".to_string(),
+                    file_name: "backup-1.json".to_string(),
+                    taken_at: 1_764_926_400,
+                    bytes: 512,
+                }],
+                message: String::new(),
+            },
+            ViewUpdate::McpRolledBack {
+                path: "/tmp/backup-1.json".to_string(),
+                message: "已回滚".to_string(),
+            },
+        ];
+        for update in updates {
+            let encoded = match serde_json::to_string(&update) {
+                Ok(encoded) => encoded,
+                Err(error) => panic!("Update 必须可序列化：{error}"),
+            };
+            let decoded: Result<ViewUpdate, _> = serde_json::from_str(&encoded);
+            assert_eq!(decoded.ok(), Some(update));
+        }
     }
 
     #[test]

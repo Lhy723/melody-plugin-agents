@@ -194,6 +194,51 @@ impl AgentsView {
 
     fn build_mcp_section(&self) -> ViewNode {
         let mut rows: Vec<ViewNode> = Vec::new();
+
+        // 顶部工具条：最近一次备份 + 回滚 + 刷新。回滚是「覆盖配置」级别的
+        // 操作，按钮本身只负责打开二次确认弹出的模态，不会直接发意图。
+        let latest = match self.mcp_backups.first() {
+            Some(backup) => {
+                let name = if backup.file_name.trim().is_empty() {
+                    file_name(&backup.path)
+                } else {
+                    backup.file_name.clone()
+                };
+                if backup.taken_at > 0 {
+                    format!(
+                        "{} · {}",
+                        crate::text::truncate_chars(&name, 40),
+                        crate::text::format_unix_minute(backup.taken_at)
+                    )
+                } else {
+                    crate::text::truncate_chars(&name, 40)
+                }
+            }
+            None => "还没有备份记录".to_string(),
+        };
+        rows.push(hstack_wrap(vec![
+            text("配置备份"),
+            badge(latest, ColorToken::Muted),
+            ViewNode::Spacer,
+            small_button(MCP_BACKUP_ROLLBACK, "回滚上次变更", Some("rotate-ccw")),
+            small_button(MCP_BACKUP_REFRESH, "刷新备份", Some("refresh-cw")),
+        ]));
+        if !self.mcp_backups_message.trim().is_empty() {
+            rows.push(muted_text(self.mcp_backups_message.clone()));
+        }
+        if !self.mcp_backups.is_empty() {
+            rows.push(mcp_backup_table(&self.mcp_backups));
+        }
+        if let Some((title, detail)) = &self.mcp_rollback_result {
+            rows.push(alert(
+                title.clone(),
+                Some(detail.clone()),
+                ColorToken::Success,
+            ));
+        }
+
+        rows.push(divider());
+        rows.push(text("已安装的 MCP Server"));
         rows.push(ViewNode::Textarea {
             id: MCP_SPEC.to_string(),
             value: self.mcp_spec.clone(),
@@ -223,6 +268,77 @@ impl AgentsView {
                 ]));
             }
         }
+
+        rows.push(divider());
+        rows.push(text("从注册表安装"));
+        let can_search = !self.mcp_registry_query.trim().is_empty();
+        rows.push(hstack_wrap(vec![
+            ViewNode::Input {
+                id: MCP_REGISTRY_QUERY.to_string(),
+                value: self.mcp_registry_query.clone(),
+                label: None,
+                placeholder: Some("搜索 MCP 注册表".to_string()),
+                secret: false,
+            },
+            ViewNode::Button {
+                id: MCP_REGISTRY_SEARCH.to_string(),
+                label: "搜索".to_string(),
+                style: ButtonStyle::Secondary,
+                disabled: !can_search,
+                icon: Some("search".to_string()),
+                tooltip: Some(if can_search {
+                    "从第一页开始搜索".to_string()
+                } else {
+                    "先输入关键字".to_string()
+                }),
+                loading: false,
+                size: ControlSize::Sm,
+            },
+        ]));
+        if !self.mcp_registry_note.trim().is_empty() {
+            rows.push(muted_text(self.mcp_registry_note.clone()));
+        }
+        if self.mcp_registry_items.is_empty() {
+            rows.push(empty(
+                "还没有搜索结果",
+                "输入关键字后点「搜索」，安装前会先展示目标路径与权限",
+            ));
+        } else {
+            for (index, item) in self
+                .mcp_registry_items
+                .iter()
+                .take(MAX_MCP_REGISTRY_ROWS)
+                .enumerate()
+            {
+                rows.push(build_mcp_registry_row(index, item));
+            }
+            rows.push(hstack(vec![
+                muted_text(format!("共 {} 个结果", self.mcp_registry_items.len())),
+                ViewNode::Spacer,
+                ViewNode::Button {
+                    id: MCP_REGISTRY_NEXT.to_string(),
+                    label: "下一页".to_string(),
+                    style: ButtonStyle::Secondary,
+                    disabled: self.mcp_registry_cursor.is_none(),
+                    icon: Some("chevron-right".to_string()),
+                    tooltip: Some(if self.mcp_registry_cursor.is_some() {
+                        "继续加载下一页结果".to_string()
+                    } else {
+                        "已经是最后一页".to_string()
+                    }),
+                    loading: false,
+                    size: ControlSize::Sm,
+                },
+            ]));
+        }
+        if let Some((title, detail)) = &self.mcp_install_result {
+            rows.push(alert(
+                title.clone(),
+                Some(detail.clone()),
+                ColorToken::Success,
+            ));
+        }
+
         vstack_gap(Spacing::Sm, rows)
     }
 
@@ -604,6 +720,90 @@ fn install_action(row: &PresetRow) -> ViewNode {
         loading: row.loading,
         size: ControlSize::Sm,
     }
+}
+
+/// MCP 注册表里的一行结果。
+///
+/// `Table` 放不下「安装」按钮（宿主没有行内按钮），所以结果行用「标题 + 徽标 +
+/// 按钮」的卡片式排布；这跟设置页里技能 / Agent 列表的既有做法一致。
+fn build_mcp_registry_row(index: usize, item: &McpRegistryItemVm) -> ViewNode {
+    let name = if item.name.trim().is_empty() {
+        item.server_key.clone()
+    } else {
+        item.name.clone()
+    };
+    let mut lines: Vec<ViewNode> = vec![hstack_wrap(vec![
+        text(crate::text::truncate_chars(&name, 60)),
+        if item.version.trim().is_empty() {
+            badge("未标注版本", ColorToken::Muted)
+        } else {
+            badge(
+                crate::text::truncate_chars(&item.version, 24),
+                ColorToken::Primary,
+            )
+        },
+        if item.transport.trim().is_empty() {
+            badge("未知传输", ColorToken::Muted)
+        } else {
+            badge(
+                crate::text::truncate_chars(&item.transport, 24),
+                ColorToken::Muted,
+            )
+        },
+        ViewNode::Spacer,
+        ViewNode::Button {
+            id: indexed(MCP_REGISTRY_INSTALL_PREFIX, index),
+            label: "安装".to_string(),
+            style: ButtonStyle::Secondary,
+            disabled: !item.installable,
+            icon: Some("download".to_string()),
+            tooltip: Some(if item.installable {
+                "先看目标路径与权限，再确认安装".to_string()
+            } else if item.note.trim().is_empty() {
+                "该条目不支持一键安装".to_string()
+            } else {
+                crate::text::truncate_chars(&item.note, 120)
+            }),
+            loading: false,
+            size: ControlSize::Sm,
+        },
+    ])];
+    if !item.description.trim().is_empty() {
+        lines.push(muted_text(crate::text::truncate_chars(
+            &item.description,
+            120,
+        )));
+    }
+    if !item.note.trim().is_empty() {
+        lines.push(muted_text(crate::text::truncate_chars(&item.note, 160)));
+    }
+    plain_box(Spacing::Sm, vstack_gap(Spacing::Xs, lines))
+}
+
+/// MCP 配置备份表格（最多 20 行，daemon 的顺序已由状态机按时间倒序整理）。
+fn mcp_backup_table(backups: &[McpBackupVm]) -> ViewNode {
+    let headers = vec!["文件名".to_string(), "时间".to_string(), "大小".to_string()];
+    let rows: Vec<Vec<String>> = backups
+        .iter()
+        .take(MAX_MCP_BACKUPS)
+        .map(|backup| {
+            let name = if backup.file_name.trim().is_empty() {
+                file_name(&backup.path)
+            } else {
+                backup.file_name.clone()
+            };
+            vec![
+                crate::text::truncate_chars(&name, 80),
+                if backup.taken_at > 0 {
+                    crate::text::format_unix_minute(backup.taken_at)
+                } else {
+                    "—".to_string()
+                },
+                crate::text::format_bytes(backup.bytes),
+            ]
+        })
+        .collect();
+    ViewNode::Table { headers, rows }
 }
 
 /// 「能力」列：最多展示 4 项，其余折叠成「等 N 项」。

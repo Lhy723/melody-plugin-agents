@@ -393,6 +393,29 @@ pub enum Effect {
         /// id。
         id: String,
     },
+    /// 在 MCP 注册表里搜索（`cursor` 为 `None` 表示第一页）。
+    McpSearch {
+        /// 查询串。
+        query: String,
+        /// 翻页游标（daemon 上一页回推的 `next_cursor`）。
+        cursor: Option<String>,
+    },
+    /// 预览安装一个注册表里的 MCP Server。
+    McpInstallPreview {
+        /// 注册表键。
+        server_key: String,
+    },
+    /// 确认安装一个注册表里的 MCP Server。
+    McpInstallConfirm {
+        /// 注册表键。
+        server_key: String,
+        /// 展示名（写入配置时用）。
+        name: String,
+    },
+    /// 回滚最近一次 MCP 配置变更。
+    McpRollbackLatest,
+    /// 重新读取 MCP 配置备份列表。
+    McpRefreshBackups,
     /// 导入历史会话（`agent_id` 为 `None` 表示所有 Agent）。
     ImportHistory {
         /// 限定 Agent；`None` 表示全部。
@@ -444,6 +467,57 @@ pub enum Effect {
         action_id: String,
         /// 是否批准。
         approve: bool,
+    },
+    /// 选中浏览器页里的某个子标签（「标签页 / DOM 树 / 控制台 / 截图与 CUA」）。
+    BrowserSelectTab {
+        /// 浏览器标签页 id（不是页内子标签）。
+        tab_id: String,
+    },
+    /// 读取某个浏览器标签页的 DOM 树。
+    BrowserLoadDom {
+        /// 浏览器标签页 id。
+        tab_id: String,
+    },
+    /// 重新读取当前页面的控制台记录。
+    BrowserRefreshConsole,
+    /// 清空插件自己维护的控制台记录（不动浏览器侧的 console）。
+    BrowserClearConsole,
+    /// 截取当前浏览器标签页的可见区域。
+    BrowserCaptureScreenshot {
+        /// 浏览器标签页 id。
+        tab_id: String,
+    },
+    /// 用系统预览打开一张截图。
+    BrowserOpenScreenshot {
+        /// 截图路径。
+        path: String,
+    },
+    /// 通过 Computer Use 向页面输入一段文本。
+    BrowserCuaType {
+        /// 要输入的文本。
+        text: String,
+    },
+    /// 通过 Computer Use 按一次键（如 `Enter` / `Meta+K`）。
+    BrowserCuaKey {
+        /// 键名。
+        key: String,
+    },
+    /// 通过 Computer Use 在页面坐标处点击一次。
+    BrowserCuaClick {
+        /// 横坐标（页面逻辑像素）。
+        x: i32,
+        /// 纵坐标（页面逻辑像素）。
+        y: i32,
+    },
+    /// 通过 Computer Use 滚动页面。
+    BrowserCuaScroll {
+        /// 纵向滚动量（正数向下）。
+        dy: i32,
+    },
+    /// 把某个节点的 CSS 选择器复制到剪贴板（复制动作由 daemon 做）。
+    BrowserCopySelector {
+        /// CSS 选择器。
+        selector: String,
     },
     /// 新建一条自动化（Cron）。
     AutomationCreate {
@@ -628,6 +702,60 @@ mod tests {
     fn new_terminal_is_a_unit_variant() {
         let encoded = serde_json::to_string(&Effect::NewTerminal);
         assert_eq!(encoded.ok().as_deref(), Some(r#"{"type":"new_terminal"}"#));
+    }
+
+    #[test]
+    fn browser_and_mcp_effects_round_trip_through_json() {
+        // daemon 侧按同一份字段名反序列化：名字一改就是跨进程的静默失配，
+        // 所以每个新变体都在这里钉死往返。
+        let effects = vec![
+            Effect::BrowserSelectTab {
+                tab_id: "page-1".to_string(),
+            },
+            Effect::BrowserLoadDom {
+                tab_id: "page-1".to_string(),
+            },
+            Effect::BrowserRefreshConsole,
+            Effect::BrowserClearConsole,
+            Effect::BrowserCaptureScreenshot {
+                tab_id: "page-1".to_string(),
+            },
+            Effect::BrowserOpenScreenshot {
+                path: "/tmp/shot.png".to_string(),
+            },
+            Effect::BrowserCuaType {
+                text: "你好".to_string(),
+            },
+            Effect::BrowserCuaKey {
+                key: "Enter".to_string(),
+            },
+            Effect::BrowserCuaClick { x: 12, y: -8 },
+            Effect::BrowserCuaScroll { dy: -240 },
+            Effect::BrowserCopySelector {
+                selector: "#main > div".to_string(),
+            },
+            Effect::McpSearch {
+                query: "filesystem".to_string(),
+                cursor: Some("page-2".to_string()),
+            },
+            Effect::McpInstallPreview {
+                server_key: "io.modelcontextprotocol/filesystem".to_string(),
+            },
+            Effect::McpInstallConfirm {
+                server_key: "io.modelcontextprotocol/filesystem".to_string(),
+                name: "文件系统".to_string(),
+            },
+            Effect::McpRollbackLatest,
+            Effect::McpRefreshBackups,
+        ];
+        for effect in effects {
+            let encoded = match serde_json::to_string(&effect) {
+                Ok(encoded) => encoded,
+                Err(error) => panic!("Effect 必须可序列化：{error}"),
+            };
+            let decoded: Result<Effect, _> = serde_json::from_str(&encoded);
+            assert_eq!(decoded.ok(), Some(effect));
+        }
     }
 
     #[test]

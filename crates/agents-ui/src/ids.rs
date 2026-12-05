@@ -335,6 +335,56 @@ pub(crate) const OFFICE_MARKDOWN: &str = "office-markdown";
 
 /// 浏览器页：主体容器（整块可替换）。
 pub(crate) const BROWSER_BODY: &str = "browser-body";
+/// 浏览器页：页内子标签（标签页 / DOM 树 / 控制台 / 截图与 CUA）。
+pub(crate) const BROWSER_TABS: &str = "browser-tabs";
+/// 浏览器页：`标签页` 子标签 id。
+pub(crate) const BROWSER_SUBTAB_PAGES: &str = "browser-subtab-pages";
+/// 浏览器页：`DOM 树` 子标签 id。
+pub(crate) const BROWSER_SUBTAB_DOM: &str = "browser-subtab-dom";
+/// 浏览器页：`控制台` 子标签 id。
+pub(crate) const BROWSER_SUBTAB_CONSOLE: &str = "browser-subtab-console";
+/// 浏览器页：`截图与 CUA` 子标签 id。
+pub(crate) const BROWSER_SUBTAB_CAPTURES: &str = "browser-subtab-captures";
+/// 浏览器页：可选中标签列表。
+pub(crate) const BROWSER_TAB_LIST: &str = "browser-tab-list";
+/// 浏览器页：标签列表项前缀。
+pub(crate) const BROWSER_TAB_ITEM_PREFIX: &str = "browser-tab-item-";
+/// 浏览器页：DOM 树。
+pub(crate) const BROWSER_DOM_TREE: &str = "browser-dom-tree";
+/// 浏览器页：重新加载 DOM。
+pub(crate) const BROWSER_DOM_RELOAD: &str = "browser-dom-reload";
+/// 浏览器页：选中节点详情容器。
+pub(crate) const BROWSER_DOM_DETAIL: &str = "browser-dom-detail";
+/// 浏览器页：复制选择器。
+pub(crate) const BROWSER_DOM_COPY_SELECTOR: &str = "browser-dom-copy-selector";
+/// 浏览器页：控制台级别筛选。
+pub(crate) const BROWSER_CONSOLE_LEVEL: &str = "browser-console-level";
+/// 浏览器页：刷新控制台。
+pub(crate) const BROWSER_CONSOLE_REFRESH: &str = "browser-console-refresh";
+/// 浏览器页：清空控制台。
+pub(crate) const BROWSER_CONSOLE_CLEAR: &str = "browser-console-clear";
+/// 浏览器页：截取当前页。
+pub(crate) const BROWSER_SHOT_CAPTURE: &str = "browser-shot-capture";
+/// 浏览器页：截图列表。
+pub(crate) const BROWSER_SHOT_LIST: &str = "browser-shot-list";
+/// 浏览器页：截图列表项前缀。
+pub(crate) const BROWSER_SHOT_ITEM_PREFIX: &str = "browser-shot-item-";
+/// 浏览器页：用系统预览打开截图。
+pub(crate) const BROWSER_SHOT_OPEN: &str = "browser-shot-open";
+/// 浏览器页：CUA 动作。
+pub(crate) const BROWSER_CUA_ACTION: &str = "browser-cua-action";
+/// 浏览器页：CUA 输入文本。
+pub(crate) const BROWSER_CUA_TEXT: &str = "browser-cua-text";
+/// 浏览器页：CUA 按键。
+pub(crate) const BROWSER_CUA_KEY: &str = "browser-cua-key";
+/// 浏览器页：CUA 点击横坐标。
+pub(crate) const BROWSER_CUA_X: &str = "browser-cua-x";
+/// 浏览器页：CUA 点击纵坐标。
+pub(crate) const BROWSER_CUA_Y: &str = "browser-cua-y";
+/// 浏览器页：CUA 滚动量。
+pub(crate) const BROWSER_CUA_DY: &str = "browser-cua-dy";
+/// 浏览器页：CUA 提交。
+pub(crate) const BROWSER_CUA_SUBMIT: &str = "browser-cua-submit";
 /// 浏览器页：重新检测。
 pub(crate) const BROWSER_REDETECT: &str = "browser-redetect";
 /// 浏览器页：URL 输入框。
@@ -490,6 +540,30 @@ pub(crate) const AUTOMATION_TOGGLE_PREFIX: &str = "automation-toggle-";
 pub(crate) const MCP_SPEC: &str = "mcp-spec";
 /// 设置：新增 MCP。
 pub(crate) const MCP_ADD: &str = "mcp-add";
+/// 设置：MCP 注册表搜索框。
+pub(crate) const MCP_REGISTRY_QUERY: &str = "mcp-registry-query";
+/// 设置：MCP 注册表搜索。
+pub(crate) const MCP_REGISTRY_SEARCH: &str = "mcp-registry-search";
+/// 设置：MCP 注册表下一页。
+pub(crate) const MCP_REGISTRY_NEXT: &str = "mcp-registry-next";
+/// 设置：MCP 注册表安装按钮前缀。
+pub(crate) const MCP_REGISTRY_INSTALL_PREFIX: &str = "mcp-registry-install-";
+/// 模态：MCP 安装预览。
+pub(crate) const MODAL_MCP_INSTALL_PREVIEW: &str = "modal-mcp-install-preview";
+/// 模态：MCP 安装确认。
+pub(crate) const MCP_INSTALL_CONFIRM: &str = "mcp-registry-install-confirm";
+/// 模态：MCP 安装取消。
+pub(crate) const MCP_INSTALL_CANCEL: &str = "mcp-registry-install-cancel";
+/// 设置：MCP 备份刷新。
+pub(crate) const MCP_BACKUP_REFRESH: &str = "mcp-backup-refresh";
+/// 设置：MCP 回滚上次变更。
+pub(crate) const MCP_BACKUP_ROLLBACK: &str = "mcp-backup-rollback";
+/// 模态：MCP 回滚确认。
+pub(crate) const MODAL_MCP_ROLLBACK: &str = "modal-mcp-rollback";
+/// 模态：MCP 回滚确认按钮。
+pub(crate) const MCP_ROLLBACK_CONFIRM: &str = "mcp-backup-rollback-confirm";
+/// 模态：MCP 回滚取消按钮。
+pub(crate) const MCP_ROLLBACK_CANCEL: &str = "mcp-backup-rollback-cancel";
 /// 设置：本地服务开关。
 pub(crate) const SYNC_LOCAL_SERVER: &str = "sync-local-server";
 /// 设置：备份目录。

@@ -55,7 +55,113 @@ impl AgentsView {
         if self.restore_confirm {
             modals.push(self.build_restore_modal());
         }
+        if self.mcp_install_preview.is_some() {
+            modals.push(self.build_mcp_install_modal());
+        }
+        if self.mcp_rollback_confirm {
+            modals.push(self.build_mcp_rollback_modal());
+        }
         modals
+    }
+
+    /// MCP Server 安装预览：先把目标路径、覆盖风险与权限摊开，再让用户确认。
+    fn build_mcp_install_modal(&self) -> ViewNode {
+        let mut children: Vec<ViewNode> = Vec::new();
+        if let Some(preview) = &self.mcp_install_preview {
+            children.push(hstack_wrap(vec![
+                text(crate::text::truncate_chars(&preview.name, 60)),
+                badge(
+                    if preview.transport.trim().is_empty() {
+                        "未知传输".to_string()
+                    } else {
+                        preview.transport.clone()
+                    },
+                    ColorToken::Primary,
+                ),
+            ]));
+            children.push(muted_text("注册表键"));
+            children.push(text(crate::text::truncate_chars(&preview.server_key, 160)));
+            children.push(muted_text("目标配置文件"));
+            children.push(text(crate::text::truncate_chars(&preview.target_path, 300)));
+            if preview.will_overwrite {
+                children.push(alert(
+                    "会覆盖同名配置",
+                    Some("目标文件里已有同名 MCP Server，确认后旧配置会被替换。".to_string()),
+                    ColorToken::Warning,
+                ));
+            }
+            if preview.permission_lines.is_empty() {
+                children.push(muted_text("没有额外权限或环境变量。"));
+            } else {
+                children.push(muted_text("将授予的权限 / 需要的环境变量"));
+                for line in preview.permission_lines.iter().take(24) {
+                    children.push(text(crate::text::truncate_chars(line, 160)));
+                }
+            }
+        }
+        children.push(hstack(vec![
+            ViewNode::Spacer,
+            small_button(MCP_INSTALL_CANCEL, "取消", None),
+            ViewNode::Button {
+                id: MCP_INSTALL_CONFIRM.to_string(),
+                label: "确认安装".to_string(),
+                style: ButtonStyle::Primary,
+                disabled: false,
+                icon: Some("download".to_string()),
+                tooltip: Some("写入前会再备份一次现有配置".to_string()),
+                loading: false,
+                size: ControlSize::Sm,
+            },
+        ]));
+        ViewNode::Modal {
+            id: MODAL_MCP_INSTALL_PREVIEW.to_string(),
+            open: true,
+            title: "安装 MCP Server".to_string(),
+            child: Box::new(vstack_gap(Spacing::Sm, children)),
+        }
+    }
+
+    /// MCP 配置回滚的二次确认。
+    fn build_mcp_rollback_modal(&self) -> ViewNode {
+        let mut children = vec![alert(
+            "回滚会覆盖当前 MCP 配置",
+            Some("先把当前配置备份一次，再恢复到最近一份备份。".to_string()),
+            ColorToken::Warning,
+        )];
+        if let Some(backup) = self.mcp_backups.first() {
+            children.push(muted_text("将回滚到"));
+            children.push(text(format!(
+                "{} · {}",
+                crate::text::truncate_chars(&backup.file_name, 80),
+                if backup.taken_at > 0 {
+                    crate::text::format_unix_minute(backup.taken_at)
+                } else {
+                    "时间未知".to_string()
+                }
+            )));
+        } else {
+            children.push(muted_text("还没有读取到备份；daemon 找不到备份时会拒绝。"));
+        }
+        children.push(hstack(vec![
+            ViewNode::Spacer,
+            small_button(MCP_ROLLBACK_CANCEL, "取消", None),
+            ViewNode::Button {
+                id: MCP_ROLLBACK_CONFIRM.to_string(),
+                label: "确认回滚".to_string(),
+                style: ButtonStyle::Danger,
+                disabled: false,
+                icon: Some("rotate-ccw".to_string()),
+                tooltip: Some("恢复最近一次 MCP 配置备份".to_string()),
+                loading: false,
+                size: ControlSize::Sm,
+            },
+        ]));
+        ViewNode::Modal {
+            id: MODAL_MCP_ROLLBACK.to_string(),
+            open: true,
+            title: "回滚 MCP 配置".to_string(),
+            child: Box::new(vstack_gap(Spacing::Sm, children)),
+        }
     }
 
     /// 合并拉取请求的确认弹窗（含合并方式）。

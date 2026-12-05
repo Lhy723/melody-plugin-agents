@@ -11,14 +11,18 @@ use std::sync::{Arc, Mutex, RwLock};
 use agents_daemon::acp_manager::AcpManager;
 use agents_daemon::app::App;
 use agents_daemon::bridge_server;
+use agents_daemon::browser_session::BrowserSession;
 use agents_daemon::bus::{Msg, Services};
 use agents_daemon::cron;
 use agents_daemon::env::DaemonEnv;
+use agents_daemon::mcp_session::McpSession;
 use agents_daemon::pty::PtyRuntime;
 use agents_daemon::shutdown;
 use agents_daemon::sink;
 use agents_daemon::store::Repos;
 use agents_protocol::FrameReader;
+use agents_runtime::browser::OsComputerUseBackend;
+use agents_runtime::office::{HostPlatform, SystemCommandRunner};
 use tokio::sync::{mpsc, Notify};
 
 /// 主循环消息队列容量。
@@ -73,6 +77,17 @@ async fn run() -> i32 {
     let cancelled = Arc::new(AtomicBool::new(false));
     let authorized_seed = env.authorized_dirs().to_vec();
     let default_agent_seed = "claude-code".to_string();
+    // 浏览器 / MCP 的运行态：截图落在配置目录，Computer Use 后端在启动时就注入
+    // 系统实现（拒绝假成功），MCP 注册表客户端共用 reqwest 传输层。
+    let config_dir = env.config_dir().to_path_buf();
+    let cua_backend = Arc::new(OsComputerUseBackend::new(
+        Arc::new(SystemCommandRunner),
+        HostPlatform::current(),
+    ));
+    let browser = BrowserSession::with_default_transport()
+        .with_config_dir(&config_dir)
+        .with_cua_backend(cua_backend);
+    let mcp = McpSession::with_default_transport(config_dir.join("mcp.json"));
     let services = Services {
         env,
         authorized: Arc::new(RwLock::new(authorized_seed)),
@@ -88,7 +103,8 @@ async fn run() -> i32 {
         tx: tx.clone(),
         cancelled: Arc::clone(&cancelled),
         tasks: Arc::new(RwLock::new(None)),
-        browser: agents_daemon::browser_session::BrowserSession::with_default_transport(),
+        browser,
+        mcp,
         delegations: agents_daemon::delegations::Delegations::new(),
         message_pages: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
         file_tabs: agents_daemon::file_tabs::FileTabs::new(),

@@ -477,6 +477,23 @@ mod tests {
         Ok((state, server))
     }
 
+    /// 断言端口已经释放（可以重新 bind）。
+    ///
+    /// 断言窗口内做有限重试：`cargo test` 在同一个进程里并行跑本模块的多个 server
+    /// 测试，刚释放的临时端口可能被同级测试的 `bind(0)`（或本机其它进程）立刻捡走，
+    /// 单次 bind 会偶发 `AddrInUse` 假失败。真正的监听泄漏不会被重试掩盖——那种
+    /// 情况下每次 bind 都会失败。
+    async fn port_released(addr: std::net::SocketAddr) -> bool {
+        for _ in 0..50 {
+            if let Ok(listener) = std::net::TcpListener::bind(addr) {
+                drop(listener);
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        false
+    }
+
     #[tokio::test]
     async fn disabled_by_default() -> Result<(), Box<dyn std::error::Error>> {
         let state = TestState::new();
@@ -631,9 +648,7 @@ mod tests {
         server.shutdown().await?;
         server.shutdown().await?;
         // 端口必须能重新绑定。
-        let rebound = std::net::TcpListener::bind(addr);
-        assert!(rebound.is_ok(), "端口 {addr} 未释放：{rebound:?}");
-        drop(rebound);
+        assert!(port_released(addr).await, "端口 {addr} 未释放");
         Ok(())
     }
 
@@ -644,10 +659,7 @@ mod tests {
         drop(server);
         // Drop 会 abort 服务任务；给调度器一点时间收尾。
         tokio::time::sleep(Duration::from_millis(100)).await;
-        assert!(
-            std::net::TcpListener::bind(addr).is_ok(),
-            "Drop 后端口 {addr} 未释放"
-        );
+        assert!(port_released(addr).await, "Drop 后端口 {addr} 未释放");
         Ok(())
     }
 

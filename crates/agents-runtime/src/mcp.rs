@@ -8,8 +8,9 @@
 //! 带 `result` 的 JSON 响应。它不维护会话、不调用工具——那是 `agents-acp` 的活。
 
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -146,6 +147,31 @@ struct McpDocument {
     servers: BTreeMap<String, McpServerConfig>,
 }
 
+/// 写盘前保留的备份份数。
+pub const MCP_BACKUP_KEEP: usize = 10;
+
+/// 一条 `mcp.json` 备份。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpBackupInfo {
+    /// 备份文件路径。
+    pub path: PathBuf,
+    /// 备份时间（毫秒时间戳，来自文件名）。
+    pub created_at_ms: i64,
+    /// 备份大小（字节）。
+    pub bytes: u64,
+}
+
+/// 一次回滚的结果。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpRollbackReport {
+    /// 从哪个备份恢复。
+    pub restored_from: PathBuf,
+    /// 写入的字节数。
+    pub bytes: u64,
+    /// 恢复后的服务器数量。
+    pub servers: usize,
+}
+
 /// `mcp.json` 管理器。
 pub struct McpRegistry {
     path: PathBuf,
@@ -181,16 +207,12 @@ impl McpRegistry {
     }
 
     /// 写回配置（保留 Claude Desktop 的 `mcpServers` 形状）。
+    ///
+    /// 原子写：同目录临时文件（`create_new`）→ `sync_all` → `rename`；写前先把
+    /// 旧文件备份成 `<文件名>.bak.<毫秒>`，最多保留 [`MCP_BACKUP_KEEP`] 份。
+    /// 任何一步失败都会清掉临时文件，且不动内存里的 `servers`。
     pub fn save(&self) -> RuntimeResult<()> {
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let document = McpDocument {
-            servers: self.servers.clone(),
-        };
-        let text = serde_json::to_string_pretty(&document)?;
-        std::fs::write(&self.path, format!("{text}\n"))?;
-        Ok(())
+        write_document(&self.path, &self.servers)
     }
 
     /// 新增服务器；同名已存在时报错（要替换请用 [`McpRegistry::upsert`]）。
@@ -202,35 +224,146 @@ impl McpRegistry {
                 "已存在同名 MCP 服务器 `{name}`，请先移除或改名"
             )));
         }
-        self.servers.insert(name.to_string(), config);
-        self.save()
+        let mut next = self.servers.clone();
+        next.insert(name.to_string(), config);
+        self.commit(next)
     }
 
     /// 新增或替换。
     pub fn upsert(&mut self, name: &str, config: McpServerConfig) -> RuntimeResult<()> {
         validate_name(name)?;
         config.validate()?;
-        self.servers.insert(name.to_string(), config);
-        self.save()
+        let mut next = self.servers.clone();
+        next.insert(name.to_string(), config);
+        self.commit(next)
     }
 
     /// 删除。
     pub fn remove(&mut self, name: &str) -> RuntimeResult<bool> {
-        let removed = self.servers.remove(name).is_some();
-        if removed {
-            self.save()?;
+        if !self.servers.contains_key(name) {
+            return Ok(false);
         }
-        Ok(removed)
+        let mut next = self.servers.clone();
+        next.remove(name);
+        self.commit(next)?;
+        Ok(true)
     }
 
     /// 启用/停用。
     pub fn toggle(&mut self, name: &str, enabled: bool) -> RuntimeResult<bool> {
-        let Some(config) = self.servers.get_mut(name) else {
+        if !self.servers.contains_key(name) {
             return Ok(false);
-        };
-        config.enabled = enabled;
-        self.save()?;
+        }
+        let mut next = self.servers.clone();
+        if let Some(config) = next.get_mut(name) {
+            config.enabled = enabled;
+        }
+        self.commit(next)?;
         Ok(true)
+    }
+
+    /// 现有备份（最新在前）。
+    pub fn list_backups(&self) -> RuntimeResult<Vec<McpBackupInfo>> {
+        list_backups(&self.path)
+    }
+
+    /// 回滚到最新一份备份。
+    pub fn rollback_latest(&mut self) -> RuntimeResult<McpRollbackReport> {
+        let backups = self.list_backups()?;
+        let Some(latest) = backups.first() else {
+            return Err(RuntimeError::mcp(format!(
+                "`{}` 还没有任何备份，无法回滚",
+                self.path.display()
+            )));
+        };
+        self.rollback_from(&latest.path)
+    }
+
+    /// 从指定备份回滚。
+    ///
+    /// 先校验备份是同目录下的 `<文件名>.bak.*` 且 JSON 合法，再原子覆盖当前文件；
+    /// 备份损坏时直接拒绝，**当前配置与内存状态都保持原样**。
+    pub fn rollback_from(&mut self, backup: &Path) -> RuntimeResult<McpRollbackReport> {
+        let parent = parent_dir(&self.path);
+        let file_name = file_name_of(&self.path);
+        let prefix = format!("{file_name}.bak.");
+        let Some(name) = backup.file_name().and_then(OsStr::to_str) else {
+            return Err(RuntimeError::mcp(format!(
+                "备份路径没有文件名：{}",
+                backup.display()
+            )));
+        };
+        if !name.starts_with(&prefix) {
+            return Err(RuntimeError::mcp(format!(
+                "`{}` 不是 `{}` 的备份文件",
+                backup.display(),
+                self.path.display()
+            )));
+        }
+        let canonical_parent = parent
+            .canonicalize()
+            .unwrap_or_else(|_| parent.to_path_buf());
+        let canonical_backup = backup
+            .canonicalize()
+            .map_err(|_| RuntimeError::mcp(format!("备份不存在：{}", backup.display())))?;
+        if canonical_backup.parent() != Some(canonical_parent.as_path()) {
+            return Err(RuntimeError::mcp(format!(
+                "备份必须与 `{}` 在同一目录",
+                self.path.display()
+            )));
+        }
+
+        let text = std::fs::read_to_string(&canonical_backup).map_err(|error| {
+            RuntimeError::mcp(format!(
+                "读取备份 `{}` 失败：{error}",
+                canonical_backup.display()
+            ))
+        })?;
+        let value: serde_json::Value = serde_json::from_str(&text).map_err(|error| {
+            RuntimeError::mcp(format!(
+                "备份 `{}` 不是合法 JSON，已拒绝回滚（当前配置未改动）：{error}",
+                canonical_backup.display()
+            ))
+        })?;
+        // 只认本插件写出的形状：缺 `mcpServers` 对象的 JSON 视为损坏，
+        // 避免一个 `{}` 把现有配置清空。
+        if value
+            .get("mcpServers")
+            .and_then(|servers| servers.as_object())
+            .is_none()
+        {
+            return Err(RuntimeError::mcp(format!(
+                "备份 `{}` 缺少 mcpServers 对象，已拒绝回滚（当前配置未改动）",
+                canonical_backup.display()
+            )));
+        }
+        let document: McpDocument = serde_json::from_value(value).map_err(|error| {
+            RuntimeError::mcp(format!(
+                "备份 `{}` 不是合法 MCP 配置，已拒绝回滚（当前配置未改动）：{error}",
+                canonical_backup.display()
+            ))
+        })?;
+        let mut payload = text;
+        if !payload.ends_with('\n') {
+            payload.push('\n');
+        }
+        let bytes = payload.len() as u64;
+        let servers = document.servers;
+        let count = servers.len();
+        write_atomic(&self.path, payload.as_bytes())?;
+        self.servers = servers;
+        Ok(McpRollbackReport {
+            restored_from: canonical_backup,
+            bytes,
+            servers: count,
+        })
+    }
+
+    /// 把候选配置写盘，成功后才替换内存状态（写失败时内存保持写前状态）。
+    fn commit(&mut self, next: BTreeMap<String, McpServerConfig>) -> RuntimeResult<()> {
+        write_document(&self.path, &next)?;
+        self.servers = next;
+        Ok(())
     }
 
     /// 全部服务器（按名称排序）。
@@ -257,6 +390,166 @@ impl McpRegistry {
             .ok_or_else(|| RuntimeError::mcp(format!("未配置 MCP 服务器 `{name}`")))?;
         probe_stdio(name, config, timeout).await
     }
+}
+
+// ── 原子写 / 备份 / 回滚 ──────────────────────────────────────────────────
+
+fn parent_dir(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+fn file_name_of(path: &Path) -> &str {
+    path.file_name()
+        .and_then(OsStr::to_str)
+        .unwrap_or("mcp.json")
+}
+
+/// 把一份配置写盘（含写前备份）。
+fn write_document(path: &Path, servers: &BTreeMap<String, McpServerConfig>) -> RuntimeResult<()> {
+    let document = McpDocument {
+        servers: servers.clone(),
+    };
+    let text = format!("{}\n", serde_json::to_string_pretty(&document)?);
+    let parent = parent_dir(path);
+    std::fs::create_dir_all(parent)?;
+    backup_existing(path)?;
+    write_atomic(path, text.as_bytes())
+}
+
+/// 原子写：同目录临时文件 → `sync_all` → `rename`；失败清临时文件。
+fn write_atomic(path: &Path, bytes: &[u8]) -> RuntimeResult<()> {
+    let parent = parent_dir(path);
+    let file_name = file_name_of(path);
+    let mut created = None;
+    for attempt in 0..100u32 {
+        let candidate = parent.join(format!(".{file_name}.tmp.{}.{attempt}", std::process::id()));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => {
+                created = Some((candidate, file));
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(RuntimeError::mcp(format!(
+                    "创建临时文件失败（{}）：{error}",
+                    candidate.display()
+                )))
+            }
+        }
+    }
+    let Some((temp_path, mut file)) = created else {
+        return Err(RuntimeError::mcp(
+            "无法创建临时文件：同目录下同名临时文件过多".to_string(),
+        ));
+    };
+
+    let written = write_and_sync(&mut file, bytes);
+    drop(file);
+    let result = match written {
+        Ok(()) => std::fs::rename(&temp_path, path)
+            .map_err(|error| RuntimeError::mcp(format!("替换 `{}` 失败：{error}", path.display()))),
+        Err(error) => Err(error),
+    };
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp_path);
+    }
+    result
+}
+
+fn write_and_sync(file: &mut std::fs::File, bytes: &[u8]) -> RuntimeResult<()> {
+    use std::io::Write;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+/// 写前备份：把现有内容复制成 `<文件名>.bak.<毫秒>`，并轮转到最多 10 份。
+fn backup_existing(path: &Path) -> RuntimeResult<()> {
+    if !path.is_file() {
+        return Ok(());
+    }
+    let bytes = std::fs::read(path)?;
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    let parent = parent_dir(path);
+    let stamp = now_ms();
+    let mut candidate = parent.join(format!("{}.bak.{stamp}", file_name_of(path)));
+    let mut attempt = 0u32;
+    while candidate.exists() {
+        attempt += 1;
+        if attempt > 100 {
+            return Err(RuntimeError::mcp(
+                "同一毫秒内备份过多，无法生成不冲突的备份文件名".to_string(),
+            ));
+        }
+        candidate = parent.join(format!("{}.bak.{stamp}-{attempt}", file_name_of(path)));
+    }
+    std::fs::write(&candidate, &bytes)?;
+    // 轮转失败不阻断保存：旧备份删不掉只是多占磁盘，配置本身已经写成功了。
+    let _ = rotate_backups(path);
+    Ok(())
+}
+
+/// 备份列表（最新在前）。
+fn list_backups(path: &Path) -> RuntimeResult<Vec<McpBackupInfo>> {
+    let parent = parent_dir(path);
+    if !parent.is_dir() {
+        return Ok(Vec::new());
+    }
+    let prefix = format!("{}.bak.", file_name_of(path));
+    let mut backups = Vec::new();
+    for entry in std::fs::read_dir(parent)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some(suffix) = name.strip_prefix(&prefix) else {
+            continue;
+        };
+        let stamp = suffix.split('-').next().unwrap_or_default();
+        let Ok(created_at_ms) = stamp.parse::<i64>() else {
+            continue;
+        };
+        backups.push(McpBackupInfo {
+            path: entry.path(),
+            created_at_ms,
+            bytes: entry.metadata()?.len(),
+        });
+    }
+    backups.sort_by(|left, right| {
+        right
+            .created_at_ms
+            .cmp(&left.created_at_ms)
+            .then_with(|| right.path.cmp(&left.path))
+    });
+    Ok(backups)
+}
+
+/// 只保留最近 [`MCP_BACKUP_KEEP`] 份备份。
+fn rotate_backups(path: &Path) -> RuntimeResult<()> {
+    let backups = list_backups(path)?;
+    for backup in backups.iter().skip(MCP_BACKUP_KEEP) {
+        std::fs::remove_file(&backup.path)?;
+    }
+    Ok(())
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 // ── 本机 MCP 配置扫描 ─────────────────────────────────────────────────────
@@ -1031,5 +1324,167 @@ mod tests {
             name: "x".to_string(),
         };
         assert_eq!(preview_permissions(&empty).len(), 1);
+    }
+
+    // ── 原子写 / 备份 / 回滚 ───────────────────────────────────────────────
+
+    #[test]
+    fn save_is_atomic_and_keeps_at_most_ten_backups() -> Result<(), Box<dyn std::error::Error>> {
+        let temp = TempDir::new()?;
+        let path = temp.path().join("mcp.json");
+        let mut registry = McpRegistry::new(&path);
+        registry.load()?;
+        for _ in 0..15 {
+            registry.upsert("stable", McpServerConfig::stdio("npx"))?;
+        }
+        // 第一次写没有旧文件可备份，之后 14 次各留一份 → 轮转到 10 份。
+        let backups = registry.list_backups()?;
+        assert_eq!(backups.len(), MCP_BACKUP_KEEP);
+        for window in backups.windows(2) {
+            assert!(
+                window[0].created_at_ms >= window[1].created_at_ms,
+                "备份必须最新在前"
+            );
+        }
+
+        // 临时文件必须清理干净。
+        let leftovers = std::fs::read_dir(temp.path())?
+            .filter_map(|entry| entry.ok())
+            .filter_map(|entry| entry.file_name().to_str().map(str::to_string))
+            .filter(|name| name.contains(".tmp."))
+            .count();
+        assert_eq!(leftovers, 0, "原子写的临时文件必须被清理");
+
+        // 配置本身是合法 JSON 且可重新加载。
+        let mut reloaded = McpRegistry::new(&path);
+        reloaded.load()?;
+        assert!(reloaded.get("stable").is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn rollback_latest_restores_previous_config() -> Result<(), Box<dyn std::error::Error>> {
+        let temp = TempDir::new()?;
+        let path = temp.path().join("mcp.json");
+        let mut registry = McpRegistry::new(&path);
+        registry.load()?;
+        registry.add("first", McpServerConfig::stdio("npx"))?;
+        registry.add("second", McpServerConfig::stdio("uvx"))?;
+
+        // 最新备份应是写入 second 之前的快照。
+        let latest = registry
+            .list_backups()?
+            .into_iter()
+            .next()
+            .ok_or("缺少备份")?;
+        let snapshot = std::fs::read_to_string(&latest.path)?;
+        assert!(snapshot.contains("\"first\""), "{snapshot}");
+        assert!(!snapshot.contains("\"second\""), "{snapshot}");
+
+        let report = registry.rollback_latest()?;
+        assert_eq!(report.servers, 1);
+        assert_eq!(report.restored_from, latest.path.canonicalize()?);
+        assert!(registry.get("first").is_some());
+        assert!(registry.get("second").is_none(), "内存必须同步回滚");
+
+        let mut reloaded = McpRegistry::new(&path);
+        reloaded.load()?;
+        assert!(reloaded.get("first").is_some());
+        assert!(reloaded.get("second").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn corrupt_backup_is_rejected_without_touching_config() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let temp = TempDir::new()?;
+        let path = temp.path().join("mcp.json");
+        let mut registry = McpRegistry::new(&path);
+        registry.load()?;
+        registry.add("keep", McpServerConfig::stdio("npx"))?;
+        let before = std::fs::read_to_string(&path)?;
+
+        // 手工塞一份「最新」的坏备份。
+        let corrupt = temp
+            .path()
+            .join(format!("mcp.json.bak.{}", now_ms() + 1000));
+        std::fs::write(&corrupt, "{不是 JSON")?;
+        let error = registry
+            .rollback_latest()
+            .err()
+            .ok_or("损坏备份必须被拒绝")?;
+        let text = error.to_string();
+        assert!(text.contains("已拒绝回滚"), "实际：{text}");
+        assert_eq!(std::fs::read_to_string(&path)?, before, "原配置不能被动过");
+        assert!(registry.get("keep").is_some(), "内存状态不能被动过");
+
+        // 合法 JSON 但形状不对（缺 mcpServers）同样拒绝，避免 `{}` 清空配置。
+        let shapeless = temp
+            .path()
+            .join(format!("mcp.json.bak.{}", now_ms() + 2000));
+        std::fs::write(&shapeless, "{}")?;
+        let error = registry
+            .rollback_latest()
+            .err()
+            .ok_or("缺 mcpServers 的备份必须被拒绝")?;
+        assert!(error.to_string().contains("mcpServers"), "实际：{error}");
+        assert!(registry.get("keep").is_some(), "内存状态不能被动过");
+        Ok(())
+    }
+
+    #[test]
+    fn rollback_rejects_foreign_and_out_of_directory_backups(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let temp = TempDir::new()?;
+        let path = temp.path().join("mcp.json");
+        let mut registry = McpRegistry::new(&path);
+        registry.load()?;
+        registry.add("keep", McpServerConfig::stdio("npx"))?;
+
+        let foreign = temp.path().join("other.json.bak.1");
+        std::fs::write(&foreign, "{\"mcpServers\": {}}")?;
+        let error = registry
+            .rollback_from(&foreign)
+            .err()
+            .ok_or("非本文件备份必须拒绝")?;
+        assert!(error.to_string().contains("不是"), "实际：{error}");
+
+        let other_dir = temp.path().join("nested");
+        std::fs::create_dir_all(&other_dir)?;
+        let elsewhere = other_dir.join("mcp.json.bak.2");
+        std::fs::write(&elsewhere, "{\"mcpServers\": {}}")?;
+        let error = registry
+            .rollback_from(&elsewhere)
+            .err()
+            .ok_or("跨目录备份必须拒绝")?;
+        assert!(error.to_string().contains("同一目录"), "实际：{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn failed_write_keeps_memory_unchanged() -> Result<(), Box<dyn std::error::Error>> {
+        let temp = TempDir::new()?;
+        let dir = temp.path().join("cfg");
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("mcp.json");
+        let mut registry = McpRegistry::new(&path);
+        registry.load()?;
+        registry.add("keep", McpServerConfig::stdio("npx"))?;
+
+        // 把配置目录换成一个普通文件：后续任何写盘都会失败。
+        let moved = temp.path().join("cfg-moved");
+        std::fs::rename(&dir, &moved)?;
+        std::fs::write(&dir, b"not a directory")?;
+
+        let error = registry
+            .upsert("new", McpServerConfig::stdio("uvx"))
+            .err()
+            .ok_or("写盘失败必须报错")?;
+        assert!(!error.to_string().is_empty());
+        assert!(registry.get("new").is_none(), "写失败后内存必须保持原样");
+        assert!(registry.get("keep").is_some(), "写失败不能丢已有条目");
+        assert!(registry.remove("keep").is_err());
+        assert!(registry.get("keep").is_some(), "delete 失败也不能动内存");
+        Ok(())
     }
 }

@@ -147,6 +147,22 @@ impl CommandOutput {
 pub trait CommandRunner: Send + Sync {
     /// 执行命令并等待结束。
     fn run(&self, program: &str, args: &[String]) -> RuntimeResult<CommandOutput>;
+
+    /// 执行命令并把 `input` 写进子进程的标准输入（剪贴板工具用）。
+    ///
+    /// 默认实现返回「不支持」：只有真正需要 stdin 的调用方（`pbcopy` / `clip`
+    /// / `xclip`）才依赖它，测试替身可以覆写成一个记录器。
+    fn run_with_input(
+        &self,
+        program: &str,
+        args: &[String],
+        input: &[u8],
+    ) -> RuntimeResult<CommandOutput> {
+        let _ = (program, args, input);
+        Err(RuntimeError::Unsupported(format!(
+            "`{program}` 不支持标准输入"
+        )))
+    }
 }
 
 /// 真实实现：`std::process::Command`。
@@ -168,6 +184,38 @@ impl CommandRunner for SystemCommandRunner {
             .map_err(|error| {
                 RuntimeError::Unsupported(format!("无法执行命令 `{program}`：{error}"))
             })?;
+        Ok(CommandOutput {
+            status: output.status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        })
+    }
+
+    fn run_with_input(
+        &self,
+        program: &str,
+        args: &[String],
+        input: &[u8],
+    ) -> RuntimeResult<CommandOutput> {
+        use std::io::Write;
+
+        let mut child = std::process::Command::new(program)
+            .args(args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|error| {
+                RuntimeError::Unsupported(format!("无法执行命令 `{program}`：{error}"))
+            })?;
+        if let Some(mut stdin) = child.stdin.take() {
+            // 工具提前退出（例如未知参数）会得到 EPIPE：这不是「写输入失败」，
+            // 真正的结论由退出码与 stderr 给出，所以这里只把错误留在管道上。
+            let _ = stdin.write_all(input);
+        }
+        let output = child.wait_with_output().map_err(|error| {
+            RuntimeError::Unsupported(format!("等待命令 `{program}` 结束失败：{error}"))
+        })?;
         Ok(CommandOutput {
             status: output.status.code().unwrap_or(-1),
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),

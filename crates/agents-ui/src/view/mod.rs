@@ -85,6 +85,27 @@ const TOOL_SUMMARY_CHARS: usize = 200;
 /// 浏览器审计日志最多展示多少条。
 const MAX_BROWSER_AUDIT_ROWS: usize = 50;
 
+/// DOM 树的最大嵌套层数（宿主硬上限是 16，这里再留一半余量）。
+const MAX_DOM_TREE_DEPTH: usize = 8;
+
+/// DOM 树最多展示多少个节点。
+const MAX_DOM_TREE_NODES: usize = 300;
+
+/// 控制台记录在内存里最多保留多少条（表格只展示前 200 条）。
+const MAX_BROWSER_CONSOLE_ENTRIES: usize = 1_000;
+
+/// 控制台表格的展示行数上限。
+const MAX_CONSOLE_ROWS: usize = 200;
+
+/// 截图列表的展示上限。
+const MAX_SCREENSHOTS: usize = 100;
+
+/// MCP 注册表结果的展示上限。
+const MAX_MCP_REGISTRY_ROWS: usize = 200;
+
+/// MCP 备份表格的展示上限。
+const MAX_MCP_BACKUPS: usize = 20;
+
 /// 仓库连接卡的数量上限（表单/卡片都在同一页里）。
 const MAX_REPO_CONNECTIONS: usize = 24;
 
@@ -296,6 +317,51 @@ impl CenterTab {
     fn from_id(id: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|tab| tab.id() == id)
     }
+}
+
+/// 浏览器页里的四个子标签。
+///
+/// 选中值保存在枚举里而不是字符串里：`Tabs` 的 `selected` 永远命中一个合法标签，
+/// 不存在「daemon 推来一个不认识的 id，整页变白」的路径。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BrowserSubTab {
+    Pages,
+    Dom,
+    Console,
+    Captures,
+}
+
+impl BrowserSubTab {
+    const ALL: [Self; 4] = [Self::Pages, Self::Dom, Self::Console, Self::Captures];
+
+    fn id(self) -> &'static str {
+        match self {
+            Self::Pages => BROWSER_SUBTAB_PAGES,
+            Self::Dom => BROWSER_SUBTAB_DOM,
+            Self::Console => BROWSER_SUBTAB_CONSOLE,
+            Self::Captures => BROWSER_SUBTAB_CAPTURES,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Pages => "标签页",
+            Self::Dom => "DOM 树",
+            Self::Console => "控制台",
+            Self::Captures => "截图与 CUA",
+        }
+    }
+
+    fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|tab| tab.id() == id)
+    }
+}
+
+/// 浏览器 DOM 树的一份快照（按标签页 id 分开存）。
+#[derive(Debug, Clone, Default)]
+struct BrowserDomState {
+    nodes: Vec<DomNodeVm>,
+    note: String,
 }
 
 /// 右抽屉的四个标签页。
@@ -682,6 +748,52 @@ pub struct AgentsView {
     browser_note: String,
     browser_url: String,
     browser_confirm: Option<BrowserConfirmation>,
+    /// 浏览器页当前的子标签（枚举保证 `Tabs.selected` 永远合法）。
+    browser_subtab: BrowserSubTab,
+    /// 按浏览器标签页 id 分开保存的 DOM 快照。
+    browser_dom: BTreeMap<String, BrowserDomState>,
+    /// DOM 树上选中的节点（树节点 id）。
+    browser_dom_selected: Option<String>,
+    /// 用户手动展开 / 收起的 DOM 节点（未记录时按深度给默认值）。
+    browser_dom_expanded: BTreeMap<String, bool>,
+    /// 控制台记录。
+    browser_console: Vec<ConsoleEntryVm>,
+    browser_console_note: String,
+    /// 控制台级别筛选（`all` / `error` / `warning` / `log`）。
+    browser_console_level: String,
+    /// 截图列表。
+    browser_shots: Vec<ScreenshotVm>,
+    browser_shots_note: String,
+    /// 选中的截图路径。
+    browser_shot_selected: Option<String>,
+    /// CUA 表单：动作（`type` / `key` / `click` / `scroll`）。
+    browser_cua_action: String,
+    browser_cua_text: String,
+    browser_cua_key: String,
+    browser_cua_x: String,
+    browser_cua_y: String,
+    browser_cua_dy: String,
+    /// MCP 注册表搜索框。
+    mcp_registry_query: String,
+    /// 注册表搜索结果。
+    mcp_registry_items: Vec<McpRegistryItemVm>,
+    /// 下一页游标。
+    mcp_registry_cursor: Option<String>,
+    /// 注册表补充说明。
+    mcp_registry_note: String,
+    /// 本次结果是否追加到上一页（由「下一页」按钮设置）。
+    mcp_registry_append: bool,
+    /// 安装预览（`Some` 时弹确认）。
+    mcp_install_preview: Option<McpInstallPreviewVm>,
+    /// 最近一次安装结果（标题，说明）。
+    mcp_install_result: Option<(String, String)>,
+    /// MCP 配置备份列表。
+    mcp_backups: Vec<McpBackupVm>,
+    mcp_backups_message: String,
+    /// 是否正在二次确认回滚。
+    mcp_rollback_confirm: bool,
+    /// 最近一次回滚结果（路径，说明）。
+    mcp_rollback_result: Option<(String, String)>,
     delegations: Vec<DelegationVm>,
     delegation_modal: DelegationDraft,
     delegation_steer: BTreeMap<String, String>,
@@ -843,6 +955,33 @@ impl AgentsView {
             browser_note: String::new(),
             browser_url: String::new(),
             browser_confirm: None,
+            browser_subtab: BrowserSubTab::Pages,
+            browser_dom: BTreeMap::new(),
+            browser_dom_selected: None,
+            browser_dom_expanded: BTreeMap::new(),
+            browser_console: Vec::new(),
+            browser_console_note: String::new(),
+            browser_console_level: "all".to_string(),
+            browser_shots: Vec::new(),
+            browser_shots_note: String::new(),
+            browser_shot_selected: None,
+            browser_cua_action: "type".to_string(),
+            browser_cua_text: String::new(),
+            browser_cua_key: String::new(),
+            browser_cua_x: String::new(),
+            browser_cua_y: String::new(),
+            browser_cua_dy: String::new(),
+            mcp_registry_query: String::new(),
+            mcp_registry_items: Vec::new(),
+            mcp_registry_cursor: None,
+            mcp_registry_note: String::new(),
+            mcp_registry_append: false,
+            mcp_install_preview: None,
+            mcp_install_result: None,
+            mcp_backups: Vec::new(),
+            mcp_backups_message: String::new(),
+            mcp_rollback_confirm: false,
+            mcp_rollback_result: None,
             delegations: Vec::new(),
             delegation_modal: DelegationDraft::default(),
             delegation_steer: BTreeMap::new(),
@@ -1189,15 +1328,47 @@ impl AgentsView {
                 event,
                 payload,
             } => self.on_widget(&id, &kind, &event, &payload, &mut effects),
+            UiEvent::ListItemSelected { id, item_id } => {
+                self.on_list_select(&id, &item_id, &mut effects)
+            }
             // 以下事件当前没有对应控件（面包屑 / 分页 / 复选 / 画布点击），
             // 显式忽略而不是 `_ => {}`：宿主以后加事件时编译器会提醒这里要补。
-            UiEvent::ListItemSelected { .. }
-            | UiEvent::CheckboxChanged { .. }
+            UiEvent::CheckboxChanged { .. }
             | UiEvent::BreadcrumbClick { .. }
             | UiEvent::PageChanged { .. }
             | UiEvent::CanvasClick { .. } => {}
         }
         effects
+    }
+
+    /// 列表行被选中（浏览器标签页列表 / 截图列表）。
+    fn on_list_select(&mut self, id: &str, item_id: &str, effects: &mut Vec<Effect>) {
+        if id == BROWSER_TAB_LIST {
+            let index = match item_id.strip_prefix(BROWSER_TAB_ITEM_PREFIX) {
+                Some(rest) => parse_index(rest),
+                None => return,
+            };
+            let Some(tab_id) = self.browser_tabs.get(index).map(|tab| tab.id.clone()) else {
+                return;
+            };
+            // 本地先把高亮移过去：等 daemon 回推 `BrowserState` 再亮会让点击像丢了。
+            for tab in &mut self.browser_tabs {
+                tab.active = tab.id == tab_id;
+            }
+            // 换文档后旧的 DOM 选中节点没有意义，别让详情面板跨页残留。
+            self.browser_dom_selected = None;
+            effects.push(Effect::BrowserSelectTab { tab_id });
+            return;
+        }
+        if id == BROWSER_SHOT_LIST {
+            let index = match item_id.strip_prefix(BROWSER_SHOT_ITEM_PREFIX) {
+                Some(rest) => parse_index(rest),
+                None => return,
+            };
+            if let Some(shot) = self.browser_shots.get(index) {
+                self.browser_shot_selected = Some(shot.path.clone());
+            }
+        }
     }
 
     fn on_button(&mut self, id: &str, effects: &mut Vec<Effect>) {
@@ -1737,6 +1908,116 @@ impl AgentsView {
                     });
                 }
             }
+            BROWSER_DOM_RELOAD => {
+                if let Some(tab_id) = self.active_browser_tab_id() {
+                    // 换一棵树意味着旧的选中项可能已经不存在；先清掉，避免详情
+                    // 面板指着一个看不见的节点。
+                    self.browser_dom_selected = None;
+                    effects.push(Effect::BrowserLoadDom { tab_id });
+                }
+            }
+            BROWSER_DOM_COPY_SELECTOR => {
+                if let Some(selector) = self
+                    .selected_dom_node()
+                    .map(|node| node.css_selector.clone())
+                    .filter(|selector| !selector.trim().is_empty())
+                {
+                    effects.push(Effect::BrowserCopySelector { selector });
+                }
+            }
+            BROWSER_CONSOLE_REFRESH => effects.push(Effect::BrowserRefreshConsole),
+            BROWSER_CONSOLE_CLEAR => {
+                // 清空是「把插件侧的记录扔掉」，浏览器自己的 console 不受影响。
+                // 本地先清一次，daemon 的 `BrowserConsole` 回执再确认一遍。
+                self.browser_console.clear();
+                effects.push(Effect::BrowserClearConsole);
+            }
+            BROWSER_SHOT_CAPTURE => {
+                if let Some(tab_id) = self.active_browser_tab_id() {
+                    effects.push(Effect::BrowserCaptureScreenshot { tab_id });
+                }
+            }
+            BROWSER_SHOT_OPEN => {
+                if let Some(path) = self.browser_shot_selected.clone() {
+                    effects.push(Effect::BrowserOpenScreenshot { path });
+                }
+            }
+            BROWSER_CUA_SUBMIT => {
+                if self.browser_cua {
+                    match self.browser_cua_action.as_str() {
+                        "type" => {
+                            let text = self.browser_cua_text.clone();
+                            if !text.trim().is_empty() {
+                                effects.push(Effect::BrowserCuaType { text });
+                            }
+                        }
+                        "key" => {
+                            let key = self.browser_cua_key.trim().to_string();
+                            if !key.is_empty() {
+                                effects.push(Effect::BrowserCuaKey { key });
+                            }
+                        }
+                        "click" => {
+                            if let (Ok(x), Ok(y)) = (
+                                self.browser_cua_x.trim().parse::<i32>(),
+                                self.browser_cua_y.trim().parse::<i32>(),
+                            ) {
+                                effects.push(Effect::BrowserCuaClick { x, y });
+                            }
+                        }
+                        "scroll" => {
+                            if let Ok(dy) = self.browser_cua_dy.trim().parse::<i32>() {
+                                effects.push(Effect::BrowserCuaScroll { dy });
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            MCP_REGISTRY_SEARCH => {
+                let query = self.mcp_registry_query.trim().to_string();
+                if !query.is_empty() {
+                    // 第一页是「换一个搜索」：清掉上一批结果与游标，避免用户
+                    // 在旧结果上点「下一页」却拿到新关键字的第二页。
+                    self.mcp_registry_items.clear();
+                    self.mcp_registry_cursor = None;
+                    self.mcp_registry_append = false;
+                    effects.push(Effect::McpSearch {
+                        query,
+                        cursor: None,
+                    });
+                }
+            }
+            MCP_REGISTRY_NEXT => {
+                if let Some(cursor) = self.mcp_registry_cursor.clone() {
+                    let query = self.mcp_registry_query.trim().to_string();
+                    if !query.is_empty() {
+                        self.mcp_registry_append = true;
+                        effects.push(Effect::McpSearch {
+                            query,
+                            cursor: Some(cursor),
+                        });
+                    }
+                }
+            }
+            MCP_INSTALL_CONFIRM => {
+                if let Some(preview) = self.mcp_install_preview.take() {
+                    effects.push(Effect::McpInstallConfirm {
+                        server_key: preview.server_key,
+                        name: preview.name,
+                    });
+                }
+            }
+            MCP_INSTALL_CANCEL => self.mcp_install_preview = None,
+            MCP_BACKUP_REFRESH => effects.push(Effect::McpRefreshBackups),
+            MCP_BACKUP_ROLLBACK => self.mcp_rollback_confirm = true,
+            MCP_ROLLBACK_CONFIRM => {
+                if self.mcp_rollback_confirm {
+                    self.mcp_rollback_confirm = false;
+                    effects.push(Effect::McpRollbackLatest);
+                }
+            }
+            MCP_ROLLBACK_CANCEL => self.mcp_rollback_confirm = false,
             DELEGATIONS_NEW => {
                 self.delegation_modal = DelegationDraft {
                     open: true,
@@ -1782,6 +2063,19 @@ impl AgentsView {
 
     /// 前缀型按钮：列表行内的「运行 / 合并 / 取消 / 卸载」等。
     fn on_prefixed_button(&mut self, id: &str, effects: &mut Vec<Effect>) {
+        if let Some(rest) = id.strip_prefix(MCP_REGISTRY_INSTALL_PREFIX) {
+            let index = parse_index(rest);
+            // 不可安装的条目按钮本身是禁用的；这里再挡一次过期事件，别让
+            // 一个「注册表里只读」的 Server 走到写配置那一步。
+            if let Some(item) = self.mcp_registry_items.get(index) {
+                if item.installable {
+                    effects.push(Effect::McpInstallPreview {
+                        server_key: item.server_key.clone(),
+                    });
+                }
+            }
+            return;
+        }
         if let Some(rest) = id.strip_prefix(APPROVAL_OPTION_PREFIX) {
             let index = parse_index(rest);
             // 先把决策算出来再改状态：两个可变借用不能同时活着。
@@ -2143,6 +2437,11 @@ impl AgentsView {
                     self.settings_tab = tab;
                 }
             }
+            BROWSER_TABS => {
+                if let Some(tab) = BrowserSubTab::from_id(tab_id) {
+                    self.browser_subtab = tab;
+                }
+            }
             _ => {}
         }
     }
@@ -2190,6 +2489,12 @@ impl AgentsView {
             AUTOMATIONS_CRON => self.automation_modal.cron = value,
             OFFICE_PATH => self.office_path = value,
             BROWSER_URL => self.browser_url = value,
+            BROWSER_CUA_TEXT => self.browser_cua_text = value,
+            BROWSER_CUA_KEY => self.browser_cua_key = value,
+            BROWSER_CUA_X => self.browser_cua_x = value,
+            BROWSER_CUA_Y => self.browser_cua_y = value,
+            BROWSER_CUA_DY => self.browser_cua_dy = value,
+            MCP_REGISTRY_QUERY => self.mcp_registry_query = value,
             REPO_CONNECT_BASE_URL => self.repo_form.base_url = value,
             REPO_CONNECT_OWNER => self.repo_form.owner = value,
             REPO_CONNECT_REPO => self.repo_form.repo = value,
@@ -2344,6 +2649,17 @@ impl AgentsView {
                     });
                 }
             }
+            BROWSER_CONSOLE_LEVEL => {
+                // 只认四个合法值：脏值会让筛选结果永远为空，而用户看不出原因。
+                if matches!(value, "all" | "error" | "warning" | "log") {
+                    self.browser_console_level = value.to_string();
+                }
+            }
+            BROWSER_CUA_ACTION => {
+                if matches!(value, "type" | "key" | "click" | "scroll") {
+                    self.browser_cua_action = value.to_string();
+                }
+            }
             SYNC_CONFIG => self.sync_config = value.to_string(),
             AUTOMATIONS_WORKSPACE => self.automation_modal.workspace_id = value.to_string(),
             REPO_CONNECT_PROVIDER => {
@@ -2400,6 +2716,13 @@ impl AgentsView {
                     effects.push(Effect::OpenFileTab { path });
                 }
             }
+            BROWSER_DOM_TREE => {
+                // 只认当前树里真实存在的节点：daemon 刚推来一棵新树时，旧事件
+                // 不能把详情面板指到一个已经不存在的节点上。
+                if self.dom_node_exists(node_id) {
+                    self.browser_dom_selected = Some(node_id.to_string());
+                }
+            }
             _ => {}
         }
     }
@@ -2416,6 +2739,12 @@ impl AgentsView {
                     self.file_expanded.remove(node_id);
                 }
                 set_tree_expanded(&mut self.file_tree, node_id, expanded);
+            }
+            BROWSER_DOM_TREE => {
+                // 记住用户的显式折叠 / 展开；没记录的节点按深度给默认值，
+                // 这样重新加载 DOM 后不会把整棵树全部弹开或全部收起。
+                self.browser_dom_expanded
+                    .insert(node_id.to_string(), expanded);
             }
             _ => {}
         }
@@ -2470,6 +2799,8 @@ impl AgentsView {
                     });
                 }
             }
+            MODAL_MCP_INSTALL_PREVIEW => self.mcp_install_preview = None,
+            MODAL_MCP_ROLLBACK => self.mcp_rollback_confirm = false,
             _ => {}
         }
     }
@@ -3058,6 +3389,72 @@ impl AgentsView {
                 self.mcp = servers;
                 self.replace_settings_body(&mut ops);
             }
+            ViewUpdate::McpRegistryResults {
+                items,
+                next_cursor,
+                note,
+            } => {
+                if self.mcp_registry_append {
+                    // 翻页：按 `server_key` 去重后追加，避免 daemon 在两页边界
+                    // 重复推同一个条目。
+                    let existing: BTreeSet<String> = self
+                        .mcp_registry_items
+                        .iter()
+                        .map(|item| item.server_key.clone())
+                        .collect();
+                    self.mcp_registry_items.extend(
+                        items
+                            .into_iter()
+                            .filter(|item| !existing.contains(&item.server_key)),
+                    );
+                } else {
+                    self.mcp_registry_items = items;
+                }
+                self.mcp_registry_items.truncate(MAX_MCP_REGISTRY_ROWS);
+                self.mcp_registry_append = false;
+                self.mcp_registry_cursor = next_cursor;
+                self.mcp_registry_note = note;
+                self.replace_settings_body(&mut ops);
+            }
+            ViewUpdate::McpInstallPreview { preview } => {
+                self.mcp_install_preview = Some(preview);
+                self.replace_settings_body(&mut ops);
+            }
+            ViewUpdate::McpInstalled {
+                name,
+                path,
+                message,
+            } => {
+                let title = format!("已安装 {name}");
+                let detail = if message.trim().is_empty() {
+                    path
+                } else {
+                    format!("{message}（{path}）")
+                };
+                self.mcp_install_result = Some((title, detail));
+                self.mcp_install_preview = None;
+                self.replace_settings_body(&mut ops);
+            }
+            ViewUpdate::McpBackups { items, message } => {
+                self.mcp_backups = items;
+                // daemon 不保证顺序：按时间倒序排一遍，「最近备份时间」
+                // 与表格第一行才是同一个东西。
+                self.mcp_backups
+                    .sort_by_key(|backup| std::cmp::Reverse(backup.taken_at));
+                self.mcp_backups.truncate(MAX_MCP_BACKUPS);
+                self.mcp_backups_message = message;
+                self.replace_settings_body(&mut ops);
+            }
+            ViewUpdate::McpRolledBack { path, message } => {
+                let detail = if message.trim().is_empty() {
+                    path
+                } else {
+                    format!("{message}（{path}）")
+                };
+                self.mcp_rollback_result = Some(("已回滚配置".to_string(), detail));
+                self.mcp_rollback_confirm = false;
+                self.replace_settings_body(&mut ops);
+            }
             ViewUpdate::Automations { automations } => {
                 self.automations = automations;
                 self.replace_settings_body(&mut ops);
@@ -3147,11 +3544,19 @@ impl AgentsView {
                 audit,
                 note,
             } => {
+                let previous_tab = self.active_browser_tab_id();
                 self.browser_available = available;
                 self.browser_tabs = tabs;
                 self.browser_cua = cua_enabled;
                 self.browser_audit = audit;
                 self.browser_note = note;
+                // 活动标签变了就是换了一份文档：旧的 DOM 选中节点与展开状态
+                // 都不能跨页保留（树节点 id 是按遍历顺序生成的）。
+                if previous_tab != self.active_browser_tab_id() {
+                    self.browser_dom_selected = None;
+                    self.browser_dom_expanded.clear();
+                }
+                self.reconcile_browser_selections();
                 if self.was_rendered(BROWSER_BODY) {
                     let body = self.build_browser_body();
                     ops.push(ViewPatchOp::ReplaceNode {
@@ -3159,6 +3564,69 @@ impl AgentsView {
                         node: body,
                     });
                 }
+            }
+            ViewUpdate::BrowserDom {
+                tab_id,
+                nodes,
+                note,
+            } => {
+                // 新树的节点 id 按遍历顺序重排：旧树的展开记忆可能指到别的
+                // 节点上，重载当前页时直接清空。
+                if self.active_browser_tab_id().as_deref() == Some(tab_id.as_str()) {
+                    self.browser_dom_expanded.clear();
+                }
+                self.browser_dom
+                    .insert(tab_id, BrowserDomState { nodes, note });
+                // 新树里没有这个节点就清掉选中：Tree 的 `selected` 必须是树内
+                // 真实存在的 id，否则宿主会拒绝整棵树。
+                if !self.dom_node_exists_current() {
+                    self.browser_dom_selected = None;
+                }
+                if self.was_rendered(BROWSER_BODY) {
+                    let body = self.build_browser_body();
+                    ops.push(ViewPatchOp::ReplaceNode {
+                        id: BROWSER_BODY.to_string(),
+                        node: body,
+                    });
+                }
+            }
+            ViewUpdate::BrowserConsole { entries, note } => {
+                // 只保留最近的一段：控制台可以无限长，状态机不能。
+                let skip = entries.len().saturating_sub(MAX_BROWSER_CONSOLE_ENTRIES);
+                self.browser_console = entries.into_iter().skip(skip).collect();
+                self.browser_console_note = note;
+                if self.was_rendered(BROWSER_BODY) {
+                    let body = self.build_browser_body();
+                    ops.push(ViewPatchOp::ReplaceNode {
+                        id: BROWSER_BODY.to_string(),
+                        node: body,
+                    });
+                }
+            }
+            ViewUpdate::BrowserScreenshots { items, note } => {
+                self.browser_shots = items;
+                self.browser_shots.truncate(MAX_SCREENSHOTS);
+                self.browser_shots_note = note;
+                self.reconcile_browser_selections();
+                if self.was_rendered(BROWSER_BODY) {
+                    let body = self.build_browser_body();
+                    ops.push(ViewPatchOp::ReplaceNode {
+                        id: BROWSER_BODY.to_string(),
+                        node: body,
+                    });
+                }
+            }
+            ViewUpdate::BrowserCuaPending {
+                action_id,
+                description,
+            } => {
+                // 复用浏览器操作确认弹窗：批准 / 拒绝回传同一个 action_id。
+                self.browser_confirm = Some(BrowserConfirmation {
+                    action_id,
+                    description,
+                });
+                // 弹窗挂在主骨架上，不依赖浏览器页当前是否渲染。
+                self.full_render_required.set(true);
             }
             ViewUpdate::RepoConnections { items } => {
                 self.repo_connections = items;

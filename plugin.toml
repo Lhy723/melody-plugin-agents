@@ -45,6 +45,8 @@ http_domains = [
   "codeberg.org",
   # Release 资产与 raw 文件下载（`*.` 前缀通配由宿主支持）
   "*.githubusercontent.com",
+  # 官方 MCP Registry：搜索服务器条目（只读 GET /v0/servers）
+  "registry.modelcontextprotocol.io",
 ]
 # 能力总线白名单：本插件不主动调用其他插件的能力。
 bus_invoke = []

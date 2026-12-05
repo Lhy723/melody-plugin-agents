@@ -20,9 +20,15 @@ agents-protocol = { path = "../agents-protocol" }
 async-trait = "0.1"
 argon2 = "0.5"
 axum = { version = "0.8", features = ["ws"] }
+# CDP 截图响应是 base64；只做标准编码/解码，不做 URL-safe 变体。
+base64 = "0.22"
 chacha20poly1305 = "0.10"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 cron = "0.12"
+# WebSocket 客户端：CDP 调试端口是浏览器自己开的 ws:// 端点。
+# 只连接本机环回地址（见 `cdp::validate_cdp_url`）；rustls 特性显式锁定，
+# 避免默认特性集合随上游漂移。
+futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
 # PDF 文本层提取：`lopdf` 自带 `Document::extract_text`，纯 Rust、无需外部命令。
 # 关掉默认的 rayon / chrono-clock：预览只需要按页取文本，不需要并行与时间戳。
 lopdf = { version = "0.48", default-features = false }
@@ -36,6 +42,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { version = "1", features = ["rt-multi-thread", "process", "io-util", "sync", "time", "net", "macros", "fs"] }
+tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
 uuid = { version = "1", features = ["v4"] }
 walkdir = "2"
 zip = { version = "2", default-features = false, features = ["deflate"] }

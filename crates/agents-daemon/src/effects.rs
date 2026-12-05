@@ -1,6 +1,6 @@
 //! Effect 执行器。
 //!
-//! `agents-ui` 只产出「用户意图」，这里把 96 个 `Effect` 全部翻译成真实动作。
+//! `agents-ui` 只产出「用户意图」，这里把 112 个 `Effect` 全部翻译成真实动作。
 //! 每个分支只有两种合法结局：
 //!
 //! 1. **真的执行**（数据库、Git、PTY、ACP、runtime），并通过 `Msg` 把结果送回
@@ -12,6 +12,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use agents_acp::handoff::{handoff_checked, HandoffMode, HandoffOptions};
 use agents_acp::registry::InstallCommand;
@@ -29,10 +30,12 @@ use agents_git::forge::{
 use agents_git::{GitRepo, ResolveChoice};
 use agents_protocol::SettingValue;
 use agents_runtime::backup::BackupService;
-use agents_runtime::browser::BrowserController;
+use agents_runtime::browser::{BrowserController, ComputerAction};
+use agents_runtime::cdp::{CdpClient, ConsoleFilter, ScreenshotStore};
 use agents_runtime::cron::AutomationSpec;
 use agents_runtime::http::ReqwestTransport;
 use agents_runtime::mcp::McpRegistry;
+use agents_runtime::mcp_registry::RegistryServerSummary;
 use agents_runtime::office::{OfficePreview, SystemCommandRunner};
 use agents_runtime::skills::{ConflictPolicy as SkillConflict, SkillsRegistry};
 use agents_runtime::todos::{TodoMerger, TodoStatus as RuntimeTodoStatus};
@@ -41,10 +44,14 @@ use agents_ui::{DiffVm, Effect, ViewUpdate};
 
 use crate::adapters;
 use crate::app::EffectContext;
-use crate::browser_session::PendingAction;
+use crate::browser_session::{
+    clipboard_command, console_entry_vm, dom_nodes_vm, screenshot_vm, BrowserDomState,
+    PendingAction,
+};
 use crate::bus::{Msg, ReloadWhat, Services};
 use crate::convert;
 use crate::files;
+use crate::mcp_session::{InstallOrigin, PendingInstall};
 use crate::paths::Guard;
 use crate::pty::resolve_shell;
 
@@ -300,7 +307,37 @@ pub async fn execute(services: &Services, context: &EffectContext, effect: Effec
             browser_toggle_computer_use(services, enabled).await;
         }
         Effect::BrowserConfirmAction { action_id, approve } => {
-            browser_confirm_action(services, &action_id, approve).await
+            browser_confirm_action(services, &action_id, approve).await;
+        }
+        Effect::BrowserSelectTab { tab_id } => browser_select_tab(services, &tab_id).await,
+        Effect::BrowserLoadDom { tab_id } => browser_load_dom(services, &tab_id).await,
+        Effect::BrowserRefreshConsole => browser_refresh_console(services).await,
+        Effect::BrowserClearConsole => browser_clear_console(services).await,
+        Effect::BrowserCaptureScreenshot { tab_id } => {
+            browser_capture_screenshot(services, &tab_id).await;
+        }
+        Effect::BrowserOpenScreenshot { path } => browser_open_screenshot(services, &path).await,
+        Effect::BrowserCuaType { text } => {
+            browser_cua_request(services, ComputerAction::TypeText { text }).await;
+        }
+        Effect::BrowserCuaKey { key } => {
+            browser_cua_request(services, ComputerAction::Key { key }).await;
+        }
+        Effect::BrowserCuaClick { x, y } => {
+            browser_cua_request(
+                services,
+                ComputerAction::Click {
+                    x: x as f32,
+                    y: y as f32,
+                },
+            )
+            .await;
+        }
+        Effect::BrowserCuaScroll { dy } => {
+            browser_cua_request(services, ComputerAction::Scroll { dy: dy as f32 }).await;
+        }
+        Effect::BrowserCopySelector { selector } => {
+            browser_copy_selector(services, &selector).await;
         }
 
         // ── 仓库连接 ──────────────────────────────────────────────────
@@ -351,6 +388,17 @@ pub async fn execute(services: &Services, context: &EffectContext, effect: Effec
         Effect::AddMcpServer { spec } => add_mcp_server(services, &spec).await,
         Effect::RemoveMcpServer { id } => remove_mcp_server(services, &id).await,
         Effect::ToggleMcpServer { id } => toggle_mcp_server(services, &id).await,
+        Effect::McpSearch { query, cursor } => {
+            mcp_search(services, &query, cursor.as_deref()).await;
+        }
+        Effect::McpInstallPreview { server_key } => {
+            mcp_install_preview(services, &server_key).await;
+        }
+        Effect::McpInstallConfirm { server_key, name } => {
+            mcp_install_confirm(services, &server_key, &name).await;
+        }
+        Effect::McpRollbackLatest => mcp_rollback_latest(services).await,
+        Effect::McpRefreshBackups => push_mcp_backups(services).await,
 
         // ── 自定义 Agent ──────────────────────────────────────────────
         Effect::CreateCustomAgent {
@@ -4174,17 +4222,25 @@ async fn push_browser_state(services: &Services, note: String) {
 
 async fn browser_refresh(services: &Services) {
     match services.browser.probe().await {
-        Ok(tabs) => {
-            let count = tabs.len();
-            services.browser.set_probe(true, tabs);
-            push_browser_state(
-                services,
-                format!("已连接 127.0.0.1:9222，发现 {count} 个标签页"),
-            )
-            .await;
+        Ok(probe) => {
+            let count = probe.tabs.len();
+            let debugger_count = probe.debugger_urls.len();
+            services
+                .browser
+                .set_probe(true, probe.tabs, probe.debugger_urls);
+            let note = if debugger_count == count {
+                format!("已连接 127.0.0.1:9222，发现 {count} 个标签页")
+            } else {
+                format!(
+                    "已连接 127.0.0.1:9222，发现 {count} 个标签页（{debugger_count} 个带调试地址）"
+                )
+            };
+            push_browser_state(services, note).await;
         }
         Err(note) => {
-            services.browser.set_probe(false, Vec::new());
+            services
+                .browser
+                .set_probe(false, Vec::new(), Default::default());
             push_browser_state(services, note).await;
         }
     }
@@ -4311,10 +4367,14 @@ async fn browser_confirm_action(services: &Services, action_id: &str, approve: b
             }
         }
         PendingAction::Computer(action) => {
-            let controller = agents_runtime::browser::BrowserController::new(
-                Arc::new(SystemCommandRunner),
+            // 后端起启动时注入的系统实现（OS `OsComputerUseBackend`）；测试注入
+            // 假后端，因此这里不 hardcode `SystemCommandRunner`。
+            let controller = BrowserController::with_platform(
+                services.browser.runner(),
+                services.browser.platform(),
                 services.browser.cua_enabled(),
-            );
+            )
+            .with_backend(services.browser.cua_backend());
             match controller.perform(&action).await {
                 Ok(report) => {
                     services.browser.audit(
@@ -4332,6 +4392,381 @@ async fn browser_confirm_action(services: &Services, action_id: &str, approve: b
                     services.error(error.to_string()).await;
                 }
             }
+        }
+    }
+}
+
+// ── 浏览器：CDP / DOM / 控制台 / 截图 / CUA 请求 / 剪贴板 ─────────────────
+
+/// 控制台相关的 CDP 事件（只有这三类会变成 UI 记录）。
+fn is_console_event(method: &str) -> bool {
+    matches!(
+        method,
+        "Runtime.consoleAPICalled" | "Runtime.exceptionThrown" | "Log.entryAdded"
+    )
+}
+
+/// 确保某个标签页有一个可用的 CDP 客户端。
+///
+/// 连接成功后起一个事件转发任务：每条 console 事件把 runtime 侧的环形缓冲
+/// 整体推给 UI（最多 200 条，帧很小，不用做增量协议）。
+async fn ensure_tab_client(services: &Services, tab_id: &str) -> Result<Arc<CdpClient>, String> {
+    if let Some(client) = services.browser.client(tab_id) {
+        return Ok(client);
+    }
+    let Some(debugger_url) = services.browser.debugger_url(tab_id) else {
+        return Err(format!(
+            "标签页 `{tab_id}` 没有调试地址：请点「刷新标签页」重新探测，或先在浏览器里打开一个普通页面"
+        ));
+    };
+    // runtime 的连接器还会再校验一次；这里提前挡是为了给出更早的中文错误。
+    agents_runtime::cdp::validate_cdp_url(&debugger_url)
+        .map_err(|error| format!("调试地址不可用：{error}"))?;
+    let client = services
+        .browser
+        .connect_cdp(&debugger_url)
+        .await
+        .map_err(|error| format!("连接调试端口失败：{error}"))?;
+    let client = Arc::new(client);
+    services.browser.store_client(tab_id, Arc::clone(&client));
+    spawn_console_forwarder(services, tab_id.to_string(), Arc::clone(&client));
+    Ok(client)
+}
+
+/// 起一个 CDP 事件转发任务（每个标签页最多一个）。
+fn spawn_console_forwarder(services: &Services, tab_id: String, client: Arc<CdpClient>) {
+    if !services.browser.begin_forwarding(&tab_id) {
+        return;
+    }
+    let services = services.clone();
+    let mut events = client.subscribe();
+    tokio::spawn(async move {
+        // 标签页关掉后 `set_probe` 会把它从 `clients` 里摘掉；事件不会再来，
+        // 所以额外用一个低频 tick 检查一次，避免转发任务（和它持有的连接）
+        // 永远挂在那里。
+        let mut ticker = tokio::time::interval(Duration::from_secs(10));
+        loop {
+            tokio::select! {
+                event = events.recv() => match event {
+                    Ok(event) => {
+                        if !is_console_event(&event.method) {
+                            continue;
+                        }
+                        let entries: Vec<agents_ui::ConsoleEntryVm> = client
+                            .console_entries(&ConsoleFilter::default())
+                            .await
+                            .iter()
+                            .map(console_entry_vm)
+                            .collect();
+                        services.browser.set_console(entries.clone());
+                        services
+                            .update(ViewUpdate::BrowserConsole {
+                                entries,
+                                note: format!("来自标签页 `{tab_id}`，保留最近 200 条"),
+                            })
+                            .await;
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(_) => break,
+                },
+                _ = ticker.tick() => {
+                    if services.browser.client(&tab_id).is_none() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+}
+
+async fn browser_select_tab(services: &Services, tab_id: &str) {
+    if !services.browser.select_tab(tab_id) {
+        services
+            .error(format!(
+                "标签页 `{tab_id}` 不在最近一次探测结果里，请点「刷新标签页」重新探测"
+            ))
+            .await;
+        return;
+    }
+    // 换了一份文档：控制台先清掉，避免把上一个页面的日志当成这个页面的。
+    services.browser.clear_console();
+    match ensure_tab_client(services, tab_id).await {
+        Ok(_client) => {
+            services.browser.audit(format!("选中标签页 {tab_id}"), "ok");
+            push_browser_state(
+                services,
+                format!("已选中标签页 `{tab_id}`，调试端口已连接（Console 已开启）"),
+            )
+            .await;
+        }
+        Err(error) => {
+            services
+                .browser
+                .audit(format!("选中标签页 {tab_id}"), format!("failure：{error}"));
+            push_browser_state(
+                services,
+                format!("已选中标签页 `{tab_id}`，但调试端口未连接：{error}"),
+            )
+            .await;
+            services.error(error).await;
+        }
+    }
+}
+
+async fn browser_load_dom(services: &Services, tab_id: &str) {
+    let client = match ensure_tab_client(services, tab_id).await {
+        Ok(client) => client,
+        Err(error) => {
+            services.error(format!("读取 DOM 失败：{error}")).await;
+            return;
+        }
+    };
+    match client.dom_snapshot().await {
+        Ok(snapshot) => {
+            let (nodes, truncated) = dom_nodes_vm(&snapshot.root);
+            let note = if truncated {
+                format!(
+                    "{}；界面只展示前 {} 层、最多 {} 个节点",
+                    snapshot.note,
+                    crate::browser_session::MAX_DOM_VM_DEPTH,
+                    crate::browser_session::MAX_DOM_VM_NODES
+                )
+            } else {
+                snapshot.note.clone()
+            };
+            services.browser.set_dom(
+                tab_id,
+                BrowserDomState {
+                    nodes: nodes.clone(),
+                    note: note.clone(),
+                },
+            );
+            services.browser.audit("读取 DOM", "ok");
+            services
+                .update(ViewUpdate::BrowserDom {
+                    tab_id: tab_id.to_string(),
+                    nodes,
+                    note,
+                })
+                .await;
+        }
+        Err(error) => {
+            services
+                .browser
+                .audit("读取 DOM", format!("failure：{error}"));
+            services.error(format!("读取 DOM 失败：{error}")).await;
+        }
+    }
+}
+
+async fn browser_refresh_console(services: &Services) {
+    let Some(tab_id) = services.browser.selected_tab() else {
+        services
+            .update(ViewUpdate::BrowserConsole {
+                entries: Vec::new(),
+                note: "还没有选中标签页：先在「标签页」里选中一个".to_string(),
+            })
+            .await;
+        return;
+    };
+    if let Some(client) = services.browser.client(&tab_id) {
+        let entries: Vec<agents_ui::ConsoleEntryVm> = client
+            .console_entries(&ConsoleFilter::default())
+            .await
+            .iter()
+            .map(console_entry_vm)
+            .collect();
+        services.browser.set_console(entries.clone());
+        services
+            .update(ViewUpdate::BrowserConsole {
+                entries,
+                note: format!("来自标签页 `{tab_id}`，保留最近 200 条"),
+            })
+            .await;
+        return;
+    }
+    services
+        .update(ViewUpdate::BrowserConsole {
+            entries: services.browser.console(),
+            note: format!("标签页 `{tab_id}` 尚未连接调试端口"),
+        })
+        .await;
+}
+
+async fn browser_clear_console(services: &Services) {
+    services.browser.clear_console();
+    if let Some(tab_id) = services.browser.selected_tab() {
+        if let Some(client) = services.browser.client(&tab_id) {
+            // 只清插件侧的缓存，不向页面发 `console.clear()`。
+            client.clear_console().await;
+        }
+    }
+    services
+        .update(ViewUpdate::BrowserConsole {
+            entries: Vec::new(),
+            note: "已清空插件侧记录（浏览器自己的 console 不受影响）".to_string(),
+        })
+        .await;
+}
+
+/// 读取截图目录（最新在前）。
+fn screenshot_items(store: &ScreenshotStore) -> Result<Vec<agents_ui::ScreenshotVm>, String> {
+    let mut files = store
+        .list()
+        .map_err(|error| format!("读取截图目录失败：{error}"))?;
+    files.reverse();
+    Ok(files.iter().map(|path| screenshot_vm(path)).collect())
+}
+
+async fn browser_capture_screenshot(services: &Services, tab_id: &str) {
+    let client = match ensure_tab_client(services, tab_id).await {
+        Ok(client) => client,
+        Err(error) => {
+            services.error(format!("截取页面失败：{error}")).await;
+            return;
+        }
+    };
+    let store = services.browser.screenshot_store();
+    match client.capture_screenshot(&store, tab_id).await {
+        Ok(saved) => {
+            let items = screenshot_items(&store).unwrap_or_default();
+            services.browser.set_screenshots(items.clone());
+            services.browser.audit(format!("截取页面 {tab_id}"), "ok");
+            let file_name = saved
+                .path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or_default()
+                .to_string();
+            let note = format!(
+                "已保存 {file_name}（{} 字节），目录里保留最近 20 张",
+                saved.bytes
+            );
+            services
+                .update(ViewUpdate::BrowserScreenshots { items, note })
+                .await;
+            push_browser_state(services, "截图已保存".to_string()).await;
+        }
+        Err(error) => {
+            services
+                .browser
+                .audit(format!("截取页面 {tab_id}"), format!("failure：{error}"));
+            services.error(format!("截取页面失败：{error}")).await;
+        }
+    }
+}
+
+async fn browser_open_screenshot(services: &Services, path: &str) {
+    let store = services.browser.screenshot_store();
+    let runner = services.browser.runner();
+    let platform = services.browser.platform();
+    let target = PathBuf::from(path);
+    let display = target.display().to_string();
+    if !os_ui_enabled() {
+        services
+            .notice("info", "打开截图（测试环境已跳过）", display)
+            .await;
+        return;
+    }
+    let label = display.clone();
+    let result = crate::blocking(move || {
+        agents_runtime::cdp::open_screenshot(runner.as_ref(), platform, &store, &target)
+            .map_err(|error| error.to_string())
+    })
+    .await;
+    match result {
+        Ok(()) => {
+            services.browser.audit("打开截图", "ok");
+            push_browser_state(services, format!("已用系统预览打开 {label}")).await;
+        }
+        Err(error) => {
+            services
+                .browser
+                .audit("打开截图", format!("failure：{error}"));
+            services.error(format!("打开截图失败：{error}")).await;
+        }
+    }
+}
+
+/// `BrowserCua*` 的共用路径：门控 → 生成待确认动作 → 推 `BrowserCuaPending`。
+async fn browser_cua_request(services: &Services, action: ComputerAction) {
+    if !services.browser.cua_enabled() {
+        services
+            .error("Computer Use 未开启：请先在浏览器页打开开关".to_string())
+            .await;
+        return;
+    }
+    let prefix = match &action {
+        ComputerAction::TypeText { .. } => "browser-cua-type",
+        ComputerAction::Key { .. } => "browser-cua-key",
+        ComputerAction::Click { .. } => "browser-cua-click",
+        ComputerAction::Scroll { .. } => "browser-cua-scroll",
+    };
+    let action_id = services.browser.next_action_id(prefix);
+    let description = action.describe();
+    if !services
+        .browser
+        .register_pending(action_id.clone(), PendingAction::Computer(action))
+    {
+        services
+            .error("浏览器待确认动作表已满，请先处理弹出的确认框".to_string())
+            .await;
+        return;
+    }
+    services
+        .update(ViewUpdate::BrowserCuaPending {
+            action_id,
+            description,
+        })
+        .await;
+}
+
+/// 把一段文本写进系统剪贴板（stdin 写入，程序与参数分开，不拼 shell）。
+async fn browser_copy_selector(services: &Services, selector: &str) {
+    let trimmed = selector.trim();
+    if trimmed.is_empty() {
+        services.error("没有可复制的选择器".to_string()).await;
+        return;
+    }
+    let (program, args) = clipboard_command(services.browser.platform());
+    let runner = services.browser.runner();
+    let payload = trimmed.as_bytes().to_vec();
+    let program_for_log = program.clone();
+    let result = crate::blocking(move || {
+        runner
+            .run_with_input(&program, &args, &payload)
+            .map_err(|error| error.to_string())
+    })
+    .await;
+    match result {
+        Ok(output) if output.success() => {
+            services.browser.audit("复制选择器", "ok");
+            services
+                .notice("success", "已复制", "CSS 选择器已复制到剪贴板")
+                .await;
+        }
+        Ok(output) => {
+            let detail = if output.stderr.trim().is_empty() {
+                format!("退出码 {}", output.status)
+            } else {
+                format!("退出码 {}：{}", output.status, output.stderr.trim())
+            };
+            services
+                .browser
+                .audit("复制选择器", format!("failure：{detail}"));
+            services
+                .error(format!("复制失败：`{program_for_log}` 返回 {detail}"))
+                .await;
+        }
+        Err(error) => {
+            services
+                .browser
+                .audit("复制选择器", format!("failure：{error}"));
+            services
+                .error(format!(
+                    "复制失败：系统剪贴板工具不可用（macOS 用 pbcopy、Windows 用 clip、Linux 需要 xclip）：{error}"
+                ))
+                .await;
         }
     }
 }
@@ -4867,6 +5302,278 @@ async fn toggle_mcp_server(services: &Services, id: &str) {
             services
                 .error(format!("切换 MCP Server 失败：{error}"))
                 .await
+        }
+    }
+}
+
+// ── MCP 注册表：搜索 / 预览 / 安装 / 回滚 / 备份 ──────────────────────────
+
+/// 注册表条目 → UI 行。
+fn mcp_registry_item_vm(summary: &RegistryServerSummary) -> agents_ui::McpRegistryItemVm {
+    agents_ui::McpRegistryItemVm {
+        server_key: summary.name.clone(),
+        name: summary.label(),
+        description: summary.description.clone().unwrap_or_default(),
+        version: summary.version.clone().unwrap_or_default(),
+        transport: summary.transport.clone(),
+        installable: !summary.needs_manual_config,
+        note: summary.manual_reason.clone().unwrap_or_default(),
+    }
+}
+
+/// 搜索结果的一句话说明。
+fn registry_note(count: usize, next_cursor: Option<&str>, total_hint: Option<u64>) -> String {
+    let mut note = format!("本页 {count} 个结果");
+    if let Some(total) = total_hint {
+        note.push_str(&format!("，注册表共约 {total} 个"));
+    }
+    if next_cursor.is_some() {
+        note.push_str("，还有下一页");
+    } else {
+        note.push_str("，已到最后一页");
+    }
+    note
+}
+
+/// 读取现有 `mcp.json`（文件不存在视为空；坏 JSON 直接报错，避免覆盖）。
+fn load_mcp_existing(
+    path: &Path,
+) -> Result<std::collections::BTreeMap<String, agents_runtime::mcp::McpServerConfig>, String> {
+    let mut registry = McpRegistry::new(path);
+    registry
+        .load()
+        .map_err(|error| format!("`{}` 读取失败：{error}", path.display()))?;
+    Ok(registry
+        .list()
+        .into_iter()
+        .map(|entry| (entry.name, entry.config))
+        .collect())
+}
+
+async fn mcp_search(services: &Services, query: &str, cursor: Option<&str>) {
+    match services
+        .mcp
+        .search(query, cursor, crate::mcp_session::DEFAULT_SEARCH_LIMIT)
+        .await
+    {
+        Ok(page) => {
+            let items: Vec<agents_ui::McpRegistryItemVm> =
+                page.items.iter().map(mcp_registry_item_vm).collect();
+            let note = registry_note(items.len(), page.next_cursor.as_deref(), page.total_hint);
+            services
+                .update(ViewUpdate::McpRegistryResults {
+                    items,
+                    next_cursor: page.next_cursor,
+                    note,
+                })
+                .await;
+        }
+        Err(error) => services.error(error).await,
+    }
+}
+
+async fn mcp_install_preview(services: &Services, server_key: &str) {
+    let path = services.mcp.config_path().to_path_buf();
+    let path_for_load = path.clone();
+    let existing = match crate::blocking(move || load_mcp_existing(&path_for_load)).await {
+        Ok(existing) => existing,
+        Err(error) => {
+            services.error(format!("读取 MCP 配置失败：{error}")).await;
+            return;
+        }
+    };
+    let session = services.mcp.clone();
+    let key = server_key.to_string();
+    let target = path.clone();
+    let prepared = crate::blocking(move || session.prepare_install(&key, &target, &existing)).await;
+    match prepared {
+        Ok(pending) => {
+            let preview = agents_ui::McpInstallPreviewVm {
+                server_key: server_key.to_string(),
+                name: pending.preview.server_name.clone(),
+                target_path: pending.preview.target_path.clone(),
+                will_overwrite: pending.preview.will_overwrite,
+                transport: pending.preview.transport.clone(),
+                permission_lines: pending.preview.permission_lines.clone(),
+            };
+            services
+                .update(ViewUpdate::McpInstallPreview { preview })
+                .await;
+        }
+        Err(error) => {
+            services.error(format!("生成安装预览失败：{error}")).await;
+        }
+    }
+}
+
+/// 待安装项的展示名（注册表条目优先用 title）。
+fn pending_label(pending: &PendingInstall) -> String {
+    match &pending.origin {
+        InstallOrigin::Registry(summary) => summary.label(),
+        InstallOrigin::Local(found) => found.name.clone(),
+    }
+}
+
+/// 待安装项 → 数据库行（`upsert` 按 `(agent_id, name)` 覆盖同名）。
+fn mcp_row_from_pending(key: &str, pending: &PendingInstall) -> agents_db::McpServer {
+    let (transport, command, args, url) = match &pending.origin {
+        InstallOrigin::Registry(summary) => (
+            summary.transport.clone(),
+            summary.command.clone(),
+            summary.args.clone(),
+            summary.url.clone(),
+        ),
+        InstallOrigin::Local(found) => (
+            found.transport.clone(),
+            found.command.clone(),
+            found.args.clone(),
+            found.url.clone(),
+        ),
+    };
+    agents_db::McpServer {
+        id: agents_db::new_id(),
+        agent_id: "builtin".to_string(),
+        name: key.to_string(),
+        transport,
+        command,
+        args_json: Some(serde_json::to_string(&args).unwrap_or_else(|_| "[]".to_string())),
+        env_json: Some("{}".to_string()),
+        url,
+        enabled: true,
+        source: Some("registry".to_string()),
+    }
+}
+
+async fn mcp_install_confirm(services: &Services, server_key: &str, name: &str) {
+    let Some(pending) = services.mcp.pending(server_key) else {
+        services
+            .error(format!(
+                "没有 `{server_key}` 的安装预览：请先点「安装」查看目标路径与权限"
+            ))
+            .await;
+        return;
+    };
+    if let Err(error) = pending.config.validate() {
+        services.error(format!("MCP 配置无效：{error}")).await;
+        return;
+    }
+    let key = {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            pending.key.clone()
+        } else {
+            trimmed.to_string()
+        }
+    };
+    let path = services.mcp.config_path().to_path_buf();
+    let config = pending.config.clone();
+    let path_for_write = path.clone();
+    let key_for_write = key.clone();
+    let write = crate::blocking(move || {
+        let mut registry = McpRegistry::new(&path_for_write);
+        registry
+            .load()
+            .map_err(|error| format!("读取 `{}` 失败：{error}", path_for_write.display()))?;
+        // `upsert` 内部已经原子写盘 + 备份；这里绝不能再 `save()`（会多一份备份）。
+        registry
+            .upsert(&key_for_write, config)
+            .map_err(|error| error.to_string())
+    })
+    .await;
+    if let Err(error) = write {
+        services
+            .error(format!("写入 MCP 配置失败（目标文件未改动）：{error}"))
+            .await;
+        return;
+    }
+    let label = pending_label(&pending);
+    let row = mcp_row_from_pending(&key, &pending);
+    let repos = services.repos.clone();
+    let registered =
+        crate::blocking(move || repos.mcp.upsert(&row).map_err(|error| error.to_string())).await;
+    let message = match registered {
+        Ok(()) => format!("已写入 {} 并登记到服务器列表", path.display()),
+        Err(error) => format!("配置已写入 {}，但数据库登记失败：{error}", path.display()),
+    };
+    services
+        .update(ViewUpdate::McpInstalled {
+            name: label,
+            path: path.display().to_string(),
+            message,
+        })
+        .await;
+    services.reload(ReloadWhat::Mcp).await;
+    push_mcp_backups(services).await;
+}
+
+/// 读取备份列表并推给 UI。
+async fn push_mcp_backups(services: &Services) {
+    let path = services.mcp.config_path().to_path_buf();
+    let result = crate::blocking(move || {
+        let registry = McpRegistry::new(&path);
+        registry.list_backups().map_err(|error| error.to_string())
+    })
+    .await;
+    match result {
+        Ok(backups) => {
+            let items: Vec<agents_ui::McpBackupVm> = backups
+                .iter()
+                .map(|backup| agents_ui::McpBackupVm {
+                    path: backup.path.display().to_string(),
+                    file_name: backup
+                        .path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or_default()
+                        .to_string(),
+                    taken_at: backup.created_at_ms.div_euclid(1000),
+                    bytes: backup.bytes,
+                })
+                .collect();
+            let message = if items.is_empty() {
+                "还没有备份（第一次写入配置后会出现）".to_string()
+            } else {
+                format!(
+                    "共 {} 份备份，最多保留 {} 份",
+                    items.len(),
+                    agents_runtime::mcp::MCP_BACKUP_KEEP
+                )
+            };
+            services
+                .update(ViewUpdate::McpBackups { items, message })
+                .await;
+        }
+        Err(error) => {
+            services.error(format!("读取 MCP 备份失败：{error}")).await;
+        }
+    }
+}
+
+async fn mcp_rollback_latest(services: &Services) {
+    let path = services.mcp.config_path().to_path_buf();
+    let result = crate::blocking(move || {
+        let mut registry = McpRegistry::new(&path);
+        registry
+            .load()
+            .map_err(|error| format!("读取 `{}` 失败：{error}", path.display()))?;
+        registry
+            .rollback_latest()
+            .map_err(|error| error.to_string())
+    })
+    .await;
+    match result {
+        Ok(report) => {
+            services
+                .update(ViewUpdate::McpRolledBack {
+                    path: report.restored_from.display().to_string(),
+                    message: format!("已恢复 {} 个服务器配置", report.servers),
+                })
+                .await;
+            services.reload(ReloadWhat::Mcp).await;
+            push_mcp_backups(services).await;
+        }
+        Err(error) => {
+            services.error(format!("回滚 MCP 配置失败：{error}")).await;
         }
     }
 }
@@ -6310,6 +7017,45 @@ pub fn effect_inventory() -> Vec<Effect> {
         Effect::ClearTerminal {
             pane_id: "term-1".to_string(),
         },
+        // R5：浏览器 CDP / 截图 / CUA 与 MCP 注册表。
+        Effect::BrowserSelectTab {
+            tab_id: "page-1".to_string(),
+        },
+        Effect::BrowserLoadDom {
+            tab_id: "page-1".to_string(),
+        },
+        Effect::BrowserRefreshConsole,
+        Effect::BrowserClearConsole,
+        Effect::BrowserCaptureScreenshot {
+            tab_id: "page-1".to_string(),
+        },
+        Effect::BrowserOpenScreenshot {
+            path: "/tmp/shot.png".to_string(),
+        },
+        Effect::BrowserCuaType {
+            text: "你好".to_string(),
+        },
+        Effect::BrowserCuaKey {
+            key: "Enter".to_string(),
+        },
+        Effect::BrowserCuaClick { x: 12, y: -8 },
+        Effect::BrowserCuaScroll { dy: -240 },
+        Effect::BrowserCopySelector {
+            selector: "#main > div".to_string(),
+        },
+        Effect::McpSearch {
+            query: "filesystem".to_string(),
+            cursor: Some("page-2".to_string()),
+        },
+        Effect::McpInstallPreview {
+            server_key: "io.modelcontextprotocol/filesystem".to_string(),
+        },
+        Effect::McpInstallConfirm {
+            server_key: "io.modelcontextprotocol/filesystem".to_string(),
+            name: "文件系统".to_string(),
+        },
+        Effect::McpRollbackLatest,
+        Effect::McpRefreshBackups,
     ]
 }
 
@@ -6324,8 +7070,9 @@ mod tests {
         // （多标签 3 / 分支 3 / 丢弃待办 / 自动化历史 / 看板列数 / Office 切表与
         // 系统打开 2 / 自定义 Agent 3 / 备份恢复）+ R4 的 8 个（交接 / 安装 /
         // 升级 / 消息处分叉 / 导出 / 暂停 / 继续 / 清屏）。
+        // R5 再加 16 个（浏览器 CDP / 截图 / CUA 11 个 + MCP 注册表 5 个）。
         // 以源码为真源钉住数量：新增变体时 `execute` 的穷尽 match 会先编译失败。
-        assert_eq!(effect_inventory().len(), 96);
+        assert_eq!(effect_inventory().len(), 112);
     }
 
     #[test]
@@ -9657,6 +10404,1161 @@ mod r4_tests {
         let ready = agents_runtime::todos::TodoStore::list_ready(&store, 20).await?;
         assert_eq!(ready.len(), 1, "只应领到排队中的那一张");
         assert_eq!(ready[0].id, queued.id);
+        Ok(())
+    }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// R5：浏览器 CDP / 截图 / CUA 与 MCP 注册表的单测（假 CDP、假 runner、假后端）
+// ═══════════════════════════════════════════════════════════════════════════
+
+#[cfg(test)]
+mod r5_tests {
+    use std::error::Error;
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use agents_runtime::browser::{ComputerAction, ComputerUseBackend, ComputerUseReport};
+    use agents_runtime::cdp::{CdpClient, CdpTransport};
+    use agents_runtime::http::{HttpRequest, HttpResponse, HttpTransport};
+    use agents_runtime::office::{CommandOutput, CommandRunner, HostPlatform};
+    use agents_runtime::RuntimeError;
+    use agents_ui::{Effect, ViewUpdate};
+
+    use super::*;
+    use crate::browser_session::{BrowserSession, CdpConnector};
+    use crate::mcp_session::McpSession;
+    use crate::test_support::TestRig;
+
+    type TestResult = Result<(), Box<dyn Error>>;
+
+    /// 1×1 透明 PNG（截图链路只需要非空、可解码的 PNG）。
+    const TINY_PNG_BASE64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
+    fn context(rig: &TestRig) -> EffectContext {
+        EffectContext {
+            settings: crate::settings::Settings::default(),
+            authorized_dirs: vec![rig.authorized.path().to_path_buf()],
+            workspace_id: None,
+            workspace_root: None,
+            active_session: None,
+        }
+    }
+
+    fn errors(updates: &[ViewUpdate]) -> String {
+        updates
+            .iter()
+            .filter_map(|update| match update {
+                ViewUpdate::Error { message } => Some(message.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join(" | ")
+    }
+
+    fn find_dom(updates: &[ViewUpdate]) -> Option<(Vec<agents_ui::DomNodeVm>, String)> {
+        updates.iter().find_map(|update| match update {
+            ViewUpdate::BrowserDom { nodes, note, .. } => Some((nodes.clone(), note.clone())),
+            _ => None,
+        })
+    }
+
+    fn find_screenshots(updates: &[ViewUpdate]) -> Option<(Vec<agents_ui::ScreenshotVm>, String)> {
+        updates.iter().find_map(|update| match update {
+            ViewUpdate::BrowserScreenshots { items, note } => Some((items.clone(), note.clone())),
+            _ => None,
+        })
+    }
+
+    fn find_cua_pending(updates: &[ViewUpdate]) -> Option<(String, String)> {
+        updates.iter().find_map(|update| match update {
+            ViewUpdate::BrowserCuaPending {
+                action_id,
+                description,
+            } => Some((action_id.clone(), description.clone())),
+            _ => None,
+        })
+    }
+
+    fn find_registry(
+        updates: &[ViewUpdate],
+    ) -> Option<(Vec<agents_ui::McpRegistryItemVm>, Option<String>, String)> {
+        updates.iter().find_map(|update| match update {
+            ViewUpdate::McpRegistryResults {
+                items,
+                next_cursor,
+                note,
+            } => Some((items.clone(), next_cursor.clone(), note.clone())),
+            _ => None,
+        })
+    }
+
+    // ── 假 HTTP ─────────────────────────────────────────────────────
+
+    struct FakeHttp {
+        status: u16,
+        body: String,
+        urls: Mutex<Vec<String>>,
+    }
+
+    impl FakeHttp {
+        fn new(status: u16, body: impl Into<String>) -> Self {
+            Self {
+                status,
+                body: body.into(),
+                urls: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl HttpTransport for FakeHttp {
+        async fn send(&self, request: HttpRequest) -> agents_runtime::RuntimeResult<HttpResponse> {
+            if let Ok(mut urls) = self.urls.lock() {
+                urls.push(request.url.clone());
+            }
+            Ok(HttpResponse::new(self.status, self.body.clone()))
+        }
+    }
+
+    // ── 假命令执行器 ─────────────────────────────────────────────────
+
+    /// 一次命令调用：程序、参数、写入 stdin 的字节。
+    type RunnerCall = (String, Vec<String>, Option<Vec<u8>>);
+
+    #[derive(Default)]
+    struct FakeRunner {
+        calls: Mutex<Vec<RunnerCall>>,
+        fail_input: bool,
+    }
+
+    impl FakeRunner {
+        fn failing_input() -> Self {
+            Self {
+                fail_input: true,
+                ..Self::default()
+            }
+        }
+
+        fn record(&self, program: &str, args: &[String], input: Option<Vec<u8>>) {
+            if let Ok(mut calls) = self.calls.lock() {
+                calls.push((program.to_string(), args.to_vec(), input));
+            }
+        }
+
+        fn last(&self) -> Option<RunnerCall> {
+            self.calls
+                .lock()
+                .ok()
+                .and_then(|calls| calls.last().cloned())
+        }
+    }
+
+    impl CommandRunner for FakeRunner {
+        fn run(
+            &self,
+            program: &str,
+            args: &[String],
+        ) -> agents_runtime::RuntimeResult<CommandOutput> {
+            self.record(program, args, None);
+            Ok(CommandOutput {
+                status: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        }
+
+        fn run_with_input(
+            &self,
+            program: &str,
+            args: &[String],
+            input: &[u8],
+        ) -> agents_runtime::RuntimeResult<CommandOutput> {
+            self.record(program, args, Some(input.to_vec()));
+            if self.fail_input {
+                return Err(RuntimeError::Unsupported(format!(
+                    "无法执行命令 `{program}`：No such file or directory"
+                )));
+            }
+            Ok(CommandOutput {
+                status: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        }
+    }
+
+    // ── 假 CUA 后端 ──────────────────────────────────────────────────
+
+    #[derive(Default)]
+    struct FakeBackend {
+        actions: Mutex<Vec<ComputerAction>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ComputerUseBackend for FakeBackend {
+        async fn perform(
+            &self,
+            action: &ComputerAction,
+        ) -> agents_runtime::RuntimeResult<ComputerUseReport> {
+            if let Ok(mut actions) = self.actions.lock() {
+                actions.push(action.clone());
+            }
+            Ok(ComputerUseReport {
+                action: action.kind().to_string(),
+                performed: true,
+                detail: format!("假后端已执行：{}", action.describe()),
+            })
+        }
+    }
+
+    // ── 假 CDP 传输 / 连接器 ─────────────────────────────────────────
+
+    struct MemoryTransport {
+        incoming: tokio::sync::mpsc::UnboundedReceiver<String>,
+        outgoing: tokio::sync::mpsc::UnboundedSender<String>,
+    }
+
+    #[async_trait::async_trait]
+    impl CdpTransport for MemoryTransport {
+        async fn send_text(&mut self, payload: String) -> agents_runtime::RuntimeResult<()> {
+            self.outgoing
+                .send(payload)
+                .map_err(|_| RuntimeError::cdp("测试传输已关闭"))
+        }
+
+        async fn recv_text(&mut self) -> agents_runtime::RuntimeResult<Option<String>> {
+            Ok(self.incoming.recv().await)
+        }
+    }
+
+    /// 假浏览器：对 runtime 会发的命令给出固定响应。
+    async fn spawn_fake_cdp(
+    ) -> Result<(CdpClient, tokio::sync::mpsc::UnboundedSender<String>), String> {
+        // `requests`：客户端 → 假浏览器；`frames`：假浏览器 / 测试 → 客户端。
+        let (requests_tx, mut requests_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let (frames_tx, frames_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let transport = MemoryTransport {
+            incoming: frames_rx,
+            outgoing: requests_tx,
+        };
+        let client = CdpClient::attach(Box::new(transport))
+            .await
+            .map_err(|error| format!("连接假 CDP 失败：{error}"))?;
+        let responder_frames = frames_tx.clone();
+        tokio::spawn(async move {
+            while let Some(text) = requests_rx.recv().await {
+                let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+                    continue;
+                };
+                let Some(id) = value.get("id").and_then(|id| id.as_i64()) else {
+                    continue;
+                };
+                let method = value
+                    .get("method")
+                    .and_then(|method| method.as_str())
+                    .unwrap_or("");
+                let result = match method {
+                    "Runtime.enable" | "Log.enable" => serde_json::json!({}),
+                    "DOM.getDocument" => serde_json::json!({"root": fake_dom_root()}),
+                    "Page.captureScreenshot" => serde_json::json!({"data": TINY_PNG_BASE64}),
+                    _ => serde_json::json!({}),
+                };
+                let response = serde_json::json!({"id": id, "result": result}).to_string();
+                if responder_frames.send(response).is_err() {
+                    break;
+                }
+            }
+        });
+        Ok((client, frames_tx))
+    }
+
+    fn fake_dom_root() -> serde_json::Value {
+        serde_json::json!({
+            "nodeId": 1,
+            "nodeType": 1,
+            "nodeName": "HTML",
+            "attributes": [],
+            "documentURL": "https://example.com/",
+            "children": [
+                {
+                    "nodeId": 2,
+                    "nodeType": 1,
+                    "nodeName": "BODY",
+                    "attributes": ["class", "page"],
+                    "children": [
+                        {
+                            "nodeId": 3,
+                            "nodeType": 3,
+                            "nodeName": "#text",
+                            "nodeValue": "你好"
+                        }
+                    ]
+                }
+            ]
+        })
+    }
+
+    struct FakeConnector {
+        client: Mutex<Option<CdpClient>>,
+        urls: Mutex<Vec<String>>,
+        failure: Option<String>,
+    }
+
+    impl FakeConnector {
+        fn new(client: CdpClient) -> Self {
+            Self {
+                client: Mutex::new(Some(client)),
+                urls: Mutex::new(Vec::new()),
+                failure: None,
+            }
+        }
+
+        fn failing(reason: &str) -> Self {
+            Self {
+                client: Mutex::new(None),
+                urls: Mutex::new(Vec::new()),
+                failure: Some(reason.to_string()),
+            }
+        }
+
+        fn urls(&self) -> Vec<String> {
+            self.urls
+                .lock()
+                .map(|urls| urls.clone())
+                .unwrap_or_default()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl CdpConnector for FakeConnector {
+        async fn connect(&self, websocket_url: &str) -> agents_runtime::RuntimeResult<CdpClient> {
+            if let Ok(mut urls) = self.urls.lock() {
+                urls.push(websocket_url.to_string());
+            }
+            if let Some(failure) = &self.failure {
+                return Err(RuntimeError::cdp(failure.clone()));
+            }
+            let client = match self.client.lock() {
+                Ok(mut slot) => slot.take(),
+                Err(_) => None,
+            };
+            let Some(client) = client else {
+                return Err(RuntimeError::cdp("假连接器已经用过了"));
+            };
+            client.enable_console().await?;
+            Ok(client)
+        }
+    }
+
+    fn probe_body() -> String {
+        serde_json::json!([
+            {
+                "id": "t1",
+                "title": "示例页",
+                "url": "https://example.com/",
+                "type": "page",
+                "webSocketDebuggerUrl": "ws://127.0.0.1:9222/devtools/page/t1"
+            }
+        ])
+        .to_string()
+    }
+
+    /// 装一个可注入的浏览器会话。
+    fn install_browser(
+        rig: &mut TestRig,
+        connector: Arc<FakeConnector>,
+        runner: Arc<dyn CommandRunner>,
+        backend: Arc<dyn ComputerUseBackend>,
+        http_body: String,
+    ) {
+        let config_dir = rig.config.path().to_path_buf();
+        rig.services.browser = BrowserSession::new(Arc::new(FakeHttp::new(200, http_body)))
+            .with_config_dir(config_dir)
+            .with_cdp_connector(connector)
+            .with_runner(runner)
+            .with_cua_backend(backend)
+            .with_platform(HostPlatform::Macos);
+    }
+
+    /// 等一条满足条件的 `Msg::Update`（假 CDP 的事件是异步转发过来的）。
+    async fn wait_update(
+        rig: &mut TestRig,
+        mut predicate: impl FnMut(&ViewUpdate) -> bool,
+    ) -> Result<ViewUpdate, String> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut seen: Vec<ViewUpdate> = Vec::new();
+        loop {
+            while let Ok(message) = rig.rx.try_recv() {
+                if let Msg::Update(update) = message {
+                    if predicate(&update) {
+                        return Ok(update);
+                    }
+                    seen.push(update);
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(format!("等待 Update 超时；已看到 {}", seen.len()));
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    // ── 浏览器：选中标签 → DOM ───────────────────────────────────────
+
+    #[tokio::test]
+    async fn browser_select_tab_connects_and_loads_dom() -> TestResult {
+        let mut rig = TestRig::new()?;
+        let (client, _events) = spawn_fake_cdp().await?;
+        let connector = Arc::new(FakeConnector::new(client));
+        install_browser(
+            &mut rig,
+            Arc::clone(&connector),
+            Arc::new(FakeRunner::default()),
+            Arc::new(FakeBackend::default()),
+            probe_body(),
+        );
+        browser_refresh(&rig.services).await;
+        browser_select_tab(&rig.services, "t1").await;
+        let urls = connector.urls();
+        assert_eq!(
+            urls,
+            vec!["ws://127.0.0.1:9222/devtools/page/t1".to_string()]
+        );
+        assert_eq!(rig.services.browser.selected_tab().as_deref(), Some("t1"));
+        assert!(rig.services.browser.client("t1").is_some());
+        assert!(rig.services.browser.snapshot().tabs[0].active);
+
+        browser_load_dom(&rig.services, "t1").await;
+        let updates = rig.updates();
+        assert!(errors(&updates).is_empty(), "{}", errors(&updates));
+        let (nodes, note) = find_dom(&updates).ok_or("没有 BrowserDom")?;
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].tag, "html");
+        assert_eq!(nodes[0].children[0].tag, "body");
+        assert_eq!(nodes[0].children[0].children[0].text_preview, "你好");
+        assert!(note.contains("已解析"), "{note}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn browser_select_tab_offline_keeps_connection_empty() -> TestResult {
+        let mut rig = TestRig::new()?;
+        let connector = Arc::new(FakeConnector::failing("调试端口拒绝连接"));
+        install_browser(
+            &mut rig,
+            Arc::clone(&connector),
+            Arc::new(FakeRunner::default()),
+            Arc::new(FakeBackend::default()),
+            probe_body(),
+        );
+        browser_refresh(&rig.services).await;
+        browser_select_tab(&rig.services, "t1").await;
+        let updates = rig.updates();
+        assert!(
+            errors(&updates).contains("连接调试端口失败"),
+            "{}",
+            errors(&updates)
+        );
+        assert!(rig.services.browser.client("t1").is_none());
+        assert_eq!(rig.services.browser.selected_tab().as_deref(), Some("t1"));
+        Ok(())
+    }
+
+    // ── 浏览器：控制台 ──────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn browser_console_events_are_forwarded_to_the_ui() -> TestResult {
+        let mut rig = TestRig::new()?;
+        let (client, events) = spawn_fake_cdp().await?;
+        let connector = Arc::new(FakeConnector::new(client));
+        install_browser(
+            &mut rig,
+            connector,
+            Arc::new(FakeRunner::default()),
+            Arc::new(FakeBackend::default()),
+            probe_body(),
+        );
+        browser_refresh(&rig.services).await;
+        browser_select_tab(&rig.services, "t1").await;
+
+        events.send(
+            serde_json::json!({
+                "method": "Runtime.consoleAPICalled",
+                "params": {
+                    "type": "error",
+                    "args": [{"type": "string", "value": "boom"}],
+                    "timestamp": 1764926400.5
+                }
+            })
+            .to_string(),
+        )?;
+        let update = wait_update(&mut rig, |update| {
+            matches!(update, ViewUpdate::BrowserConsole { .. })
+        })
+        .await?;
+        match update {
+            ViewUpdate::BrowserConsole { entries, note } => {
+                assert_eq!(entries.len(), 1);
+                assert_eq!(entries[0].level, "error");
+                assert_eq!(entries[0].message, "boom");
+                assert!(note.contains("t1"), "{note}");
+                assert_eq!(rig.services.browser.console().len(), 1);
+            }
+            other => return Err(format!("不是 BrowserConsole：{other:?}").into()),
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn browser_clear_console_empties_the_ring() -> TestResult {
+        let mut rig = TestRig::new()?;
+        let (client, _events) = spawn_fake_cdp().await?;
+        install_browser(
+            &mut rig,
+            Arc::new(FakeConnector::new(client)),
+            Arc::new(FakeRunner::default()),
+            Arc::new(FakeBackend::default()),
+            probe_body(),
+        );
+        browser_refresh(&rig.services).await;
+        browser_select_tab(&rig.services, "t1").await;
+        rig.services
+            .browser
+            .set_console(vec![agents_ui::ConsoleEntryVm {
+                message: "旧日志".to_string(),
+                ..agents_ui::ConsoleEntryVm::default()
+            }]);
+        browser_clear_console(&rig.services).await;
+        let updates = rig.updates();
+        let cleared = updates.iter().any(|update| {
+            matches!(update, ViewUpdate::BrowserConsole { entries, .. } if entries.is_empty())
+        });
+        assert!(cleared);
+        assert!(rig.services.browser.console().is_empty());
+        Ok(())
+    }
+
+    // ── 浏览器：截图 ────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn browser_capture_screenshot_saves_and_lists() -> TestResult {
+        let mut rig = TestRig::new()?;
+        let (client, _events) = spawn_fake_cdp().await?;
+        install_browser(
+            &mut rig,
+            Arc::new(FakeConnector::new(client)),
+            Arc::new(FakeRunner::default()),
+            Arc::new(FakeBackend::default()),
+            probe_body(),
+        );
+        browser_refresh(&rig.services).await;
+        browser_select_tab(&rig.services, "t1").await;
+        browser_capture_screenshot(&rig.services, "t1").await;
+        let updates = rig.updates();
+        assert!(errors(&updates).is_empty(), "{}", errors(&updates));
+        let (items, note) = find_screenshots(&updates).ok_or("没有 BrowserScreenshots")?;
+        assert_eq!(items.len(), 1, "{note}");
+        assert!(std::path::Path::new(&items[0].path).is_file());
+        assert!(items[0].bytes > 0);
+        assert!(items[0].taken_at > 0);
+        assert_eq!(rig.services.browser.audit_rows()[0].result, "ok");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn browser_open_screenshot_rejects_paths_outside_the_dir() -> TestResult {
+        let mut rig = TestRig::new()?;
+        let (client, _events) = spawn_fake_cdp().await?;
+        let runner = Arc::new(FakeRunner::default());
+        install_browser(
+            &mut rig,
+            Arc::new(FakeConnector::new(client)),
+            runner.clone(),
+            Arc::new(FakeBackend::default()),
+            probe_body(),
+        );
+        std::fs::create_dir_all(
+            rig.config
+                .path()
+                .join(agents_runtime::cdp::SCREENSHOT_DIR_NAME),
+        )?;
+        browser_open_screenshot(&rig.services, "/etc/passwd").await;
+        let updates = rig.updates();
+        assert!(
+            errors(&updates).contains("不在允许的根目录"),
+            "{}",
+            errors(&updates)
+        );
+        assert!(runner.last().is_none(), "路径校验失败时不应执行外部命令");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn browser_open_screenshot_hands_the_file_to_the_system() -> TestResult {
+        let mut rig = TestRig::new()?;
+        let (client, _events) = spawn_fake_cdp().await?;
+        let runner = Arc::new(FakeRunner::default());
+        install_browser(
+            &mut rig,
+            Arc::new(FakeConnector::new(client)),
+            runner.clone(),
+            Arc::new(FakeBackend::default()),
+            probe_body(),
+        );
+        browser_refresh(&rig.services).await;
+        browser_select_tab(&rig.services, "t1").await;
+        browser_capture_screenshot(&rig.services, "t1").await;
+        let path = rig
+            .services
+            .browser
+            .screenshots()
+            .first()
+            .map(|shot| shot.path.clone())
+            .ok_or("没有截图")?;
+        browser_open_screenshot(&rig.services, &path).await;
+        let updates = rig.updates();
+        assert!(errors(&updates).is_empty(), "{}", errors(&updates));
+        let (program, args, _) = runner.last().ok_or("没有执行打开命令")?;
+        assert_eq!(program, "open");
+        assert_eq!(args.len(), 1);
+        assert_eq!(rig.services.browser.audit_rows()[0].action, "打开截图");
+        Ok(())
+    }
+
+    // ── 浏览器：CUA ─────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn browser_cua_requires_the_switch() -> TestResult {
+        let mut rig = TestRig::new()?;
+        let (client, _events) = spawn_fake_cdp().await?;
+        install_browser(
+            &mut rig,
+            Arc::new(FakeConnector::new(client)),
+            Arc::new(FakeRunner::default()),
+            Arc::new(FakeBackend::default()),
+            probe_body(),
+        );
+        browser_cua_request(
+            &rig.services,
+            ComputerAction::TypeText {
+                text: "你好".to_string(),
+            },
+        )
+        .await;
+        let updates = rig.updates();
+        assert!(
+            errors(&updates).contains("Computer Use 未开启"),
+            "{}",
+            errors(&updates)
+        );
+        assert!(!updates
+            .iter()
+            .any(|update| matches!(update, ViewUpdate::BrowserCuaPending { .. })));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn browser_cua_pending_then_confirm_runs_the_backend() -> TestResult {
+        let mut rig = TestRig::new()?;
+        let (client, _events) = spawn_fake_cdp().await?;
+        let backend = Arc::new(FakeBackend::default());
+        install_browser(
+            &mut rig,
+            Arc::new(FakeConnector::new(client)),
+            Arc::new(FakeRunner::default()),
+            backend.clone(),
+            probe_body(),
+        );
+        browser_toggle_computer_use(&rig.services, true).await;
+        browser_cua_request(
+            &rig.services,
+            ComputerAction::TypeText {
+                text: "你好".to_string(),
+            },
+        )
+        .await;
+        let updates = rig.updates();
+        let (action_id, description) =
+            find_cua_pending(&updates).ok_or("没有 BrowserCuaPending")?;
+        assert!(description.contains("输入"), "{description}");
+        browser_confirm_action(&rig.services, &action_id, true).await;
+        let performed = backend.actions.lock().map_err(|_| "后端锁损坏")?.clone();
+        assert_eq!(performed.len(), 1);
+        assert!(matches!(performed[0], ComputerAction::TypeText { .. }));
+        assert_eq!(rig.services.browser.audit_rows()[0].result, "ok");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn browser_cua_reject_skips_the_backend() -> TestResult {
+        let mut rig = TestRig::new()?;
+        let (client, _events) = spawn_fake_cdp().await?;
+        let backend = Arc::new(FakeBackend::default());
+        install_browser(
+            &mut rig,
+            Arc::new(FakeConnector::new(client)),
+            Arc::new(FakeRunner::default()),
+            backend.clone(),
+            probe_body(),
+        );
+        browser_toggle_computer_use(&rig.services, true).await;
+        browser_cua_request(
+            &rig.services,
+            ComputerAction::Key {
+                key: "Enter".to_string(),
+            },
+        )
+        .await;
+        let updates = rig.updates();
+        let (action_id, _) = find_cua_pending(&updates).ok_or("没有 BrowserCuaPending")?;
+        browser_confirm_action(&rig.services, &action_id, false).await;
+        assert!(backend.actions.lock().map_err(|_| "后端锁损坏")?.is_empty());
+        assert_eq!(rig.services.browser.audit_rows()[0].result, "skipped");
+        Ok(())
+    }
+
+    // ── 浏览器：复制选择器 ──────────────────────────────────────────
+
+    #[tokio::test]
+    async fn browser_copy_selector_writes_to_the_clipboard_tool() -> TestResult {
+        let mut rig = TestRig::new()?;
+        let runner = Arc::new(FakeRunner::default());
+        let config_dir = rig.config.path().to_path_buf();
+        rig.services.browser = BrowserSession::new(Arc::new(FakeHttp::new(200, probe_body())))
+            .with_config_dir(config_dir)
+            .with_runner(runner.clone())
+            .with_platform(HostPlatform::Macos);
+        browser_copy_selector(&rig.services, "#app > div").await;
+        let (program, _args, input) = runner.last().ok_or("没有执行剪贴板命令")?;
+        assert_eq!(program, "pbcopy");
+        assert_eq!(input.as_deref(), Some(b"#app > div".as_slice()));
+        assert_eq!(rig.services.browser.audit_rows()[0].action, "复制选择器");
+        let notices: Vec<Msg> = rig
+            .messages()
+            .into_iter()
+            .filter(|message| matches!(message, Msg::Notice { .. }))
+            .collect();
+        assert_eq!(notices.len(), 1);
+        match &notices[0] {
+            Msg::Notice { title, .. } => assert_eq!(title, "已复制"),
+            _ => unreachable!(),
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn browser_copy_selector_missing_tool_is_chinese_error() -> TestResult {
+        let mut rig = TestRig::new()?;
+        let config_dir = rig.config.path().to_path_buf();
+        rig.services.browser = BrowserSession::new(Arc::new(FakeHttp::new(200, probe_body())))
+            .with_config_dir(config_dir)
+            .with_runner(Arc::new(FakeRunner::failing_input()))
+            .with_platform(HostPlatform::Macos);
+        browser_copy_selector(&rig.services, "#main").await;
+        let updates = rig.updates();
+        assert!(
+            errors(&updates).contains("系统剪贴板工具不可用"),
+            "{}",
+            errors(&updates)
+        );
+        Ok(())
+    }
+
+    // ── MCP：搜索 / 预览 / 安装 / 备份 / 回滚 ────────────────────────
+
+    fn registry_body() -> String {
+        serde_json::json!({
+            "servers": [
+                {
+                    "server": {
+                        "name": "io.modelcontextprotocol/filesystem",
+                        "title": "文件系统",
+                        "description": "读写本地目录",
+                        "version": "1.2.3",
+                        "packages": [
+                            {
+                                "registryType": "npm",
+                                "identifier": "@modelcontextprotocol/server-filesystem",
+                                "environmentVariables": [{"name": "HOME_DIR"}]
+                            }
+                        ]
+                    }
+                }
+            ],
+            "metadata": {"nextCursor": "page-2", "count": 1}
+        })
+        .to_string()
+    }
+
+    fn install_mcp(rig: &mut TestRig, status: u16, body: String) -> Arc<FakeHttp> {
+        let config_path = rig.config.path().join("mcp.json");
+        let http = Arc::new(FakeHttp::new(status, body));
+        rig.services.mcp = McpSession::new(config_path, http.clone());
+        http
+    }
+
+    #[tokio::test]
+    async fn mcp_search_pushes_items_and_cursor() -> TestResult {
+        let mut rig = TestRig::new()?;
+        let http = install_mcp(&mut rig, 200, registry_body());
+        mcp_search(&rig.services, "filesystem", None).await;
+        let updates = rig.updates();
+        let (items, cursor, note) = find_registry(&updates).ok_or("没有 McpRegistryResults")?;
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].server_key, "io.modelcontextprotocol/filesystem");
+        assert_eq!(items[0].name, "文件系统");
+        assert!(items[0].installable);
+        assert_eq!(cursor.as_deref(), Some("page-2"));
+        assert!(note.contains("还有下一页"), "{note}");
+        let urls = http.urls.lock().map_err(|_| "锁损坏")?.clone();
+        assert!(urls[0].contains("search=filesystem"), "{urls:?}");
+        // 翻页时 cursor 要出现在请求 URL 里。
+        mcp_search(&rig.services, "filesystem", Some("page-2")).await;
+        let urls = http.urls.lock().map_err(|_| "锁损坏")?.clone();
+        assert!(urls[1].contains("cursor=page-2"), "{urls:?}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn mcp_search_failure_is_reported() -> TestResult {
+        let mut rig = TestRig::new()?;
+        install_mcp(&mut rig, 500, "boom".to_string());
+        let ctx = context(&rig);
+        execute(
+            &rig.services,
+            &ctx,
+            Effect::McpSearch {
+                query: "fs".to_string(),
+                cursor: None,
+            },
+        )
+        .await;
+        let updates = rig.updates();
+        assert!(
+            errors(&updates).contains("搜索 MCP 注册表失败"),
+            "{}",
+            errors(&updates)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn mcp_install_preview_needs_a_known_server() -> TestResult {
+        let mut rig = TestRig::new()?;
+        install_mcp(&mut rig, 200, registry_body());
+        let home = tempfile::tempdir()?;
+        rig.services.mcp.set_local_home(home.path());
+        mcp_install_preview(&rig.services, "no-such-server").await;
+        let updates = rig.updates();
+        assert!(
+            errors(&updates).contains("注册表里没有"),
+            "{}",
+            errors(&updates)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn mcp_install_confirm_requires_a_preview() -> TestResult {
+        let mut rig = TestRig::new()?;
+        install_mcp(&mut rig, 200, registry_body());
+        mcp_install_confirm(&rig.services, "io.modelcontextprotocol/filesystem", "fs").await;
+        let updates = rig.updates();
+        assert!(
+            errors(&updates).contains("没有") && errors(&updates).contains("安装预览"),
+            "{}",
+            errors(&updates)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn mcp_preview_install_and_rollback_round_trip() -> TestResult {
+        let mut rig = TestRig::new()?;
+        let config_path = rig.config.path().join("mcp.json");
+        std::fs::write(
+            &config_path,
+            "{\"mcpServers\":{\"old\":{\"command\":\"echo\",\"transport\":\"stdio\"}}}\n",
+        )?;
+        install_mcp(&mut rig, 200, registry_body());
+        let ctx = context(&rig);
+        let key = "io.modelcontextprotocol/filesystem";
+
+        execute(
+            &rig.services,
+            &ctx,
+            Effect::McpSearch {
+                query: "filesystem".to_string(),
+                cursor: None,
+            },
+        )
+        .await;
+        let updates = rig.updates();
+        assert!(find_registry(&updates).is_some());
+
+        mcp_install_preview(&rig.services, key).await;
+        let updates = rig.updates();
+        let preview = updates
+            .iter()
+            .find_map(|update| match update {
+                ViewUpdate::McpInstallPreview { preview } => Some(preview.clone()),
+                _ => None,
+            })
+            .ok_or("没有 McpInstallPreview")?;
+        assert_eq!(preview.name, key);
+        assert_eq!(PathBuf::from(&preview.target_path), config_path);
+        assert!(!preview.will_overwrite);
+        assert!(!preview.permission_lines.is_empty());
+
+        mcp_install_confirm(&rig.services, key, "filesystem").await;
+        let updates = rig.updates();
+        assert!(errors(&updates).is_empty(), "{}", errors(&updates));
+        assert!(updates
+            .iter()
+            .any(|update| matches!(update, ViewUpdate::McpInstalled { .. })));
+        let doc: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&config_path)?)?;
+        assert!(doc["mcpServers"]["filesystem"].is_object(), "{doc}");
+        assert!(doc["mcpServers"]["old"].is_object(), "旧配置不能被覆盖掉");
+        let backups = std::fs::read_dir(rig.config.path())?
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_str()
+                    .map(|name| name.starts_with("mcp.json.bak."))
+                    .unwrap_or(false)
+            })
+            .count();
+        assert!(backups >= 1, "写入前必须留备份");
+        let rows = rig.services.repos.mcp.list_by_agent("builtin", 0, 20)?;
+        assert!(rows.iter().any(|row| row.name == "filesystem"));
+
+        mcp_rollback_latest(&rig.services).await;
+        let updates = rig.updates();
+        assert!(errors(&updates).is_empty(), "{}", errors(&updates));
+        assert!(updates
+            .iter()
+            .any(|update| matches!(update, ViewUpdate::McpRolledBack { .. })));
+        assert!(updates
+            .iter()
+            .any(|update| matches!(update, ViewUpdate::McpBackups { .. })));
+        let doc: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&config_path)?)?;
+        assert!(
+            doc["mcpServers"]["filesystem"].is_null(),
+            "回滚后应恢复旧配置"
+        );
+        assert!(doc["mcpServers"]["old"].is_object());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn mcp_rollback_rejects_a_corrupt_backup() -> TestResult {
+        let mut rig = TestRig::new()?;
+        let config_path = rig.config.path().join("mcp.json");
+        std::fs::write(
+            &config_path,
+            "{\"mcpServers\":{\"old\":{\"command\":\"echo\"}}}\n",
+        )?;
+        std::fs::write(rig.config.path().join("mcp.json.bak.1"), "{ 坏掉的 JSON")?;
+        install_mcp(&mut rig, 200, registry_body());
+        mcp_rollback_latest(&rig.services).await;
+        let updates = rig.updates();
+        assert!(
+            errors(&updates).contains("不是合法 JSON"),
+            "{}",
+            errors(&updates)
+        );
+        let text = std::fs::read_to_string(&config_path)?;
+        assert!(text.contains("old"), "坏备份不能动当前配置：{text}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn mcp_refresh_backups_lists_files() -> TestResult {
+        let mut rig = TestRig::new()?;
+        std::fs::write(rig.config.path().join("mcp.json"), "{\"mcpServers\":{}}\n")?;
+        std::fs::write(
+            rig.config.path().join("mcp.json.bak.1000"),
+            "{\"mcpServers\":{}}",
+        )?;
+        std::fs::write(
+            rig.config.path().join("mcp.json.bak.2000"),
+            "{\"mcpServers\":{}}",
+        )?;
+        install_mcp(&mut rig, 200, registry_body());
+        let ctx = context(&rig);
+        execute(&rig.services, &ctx, Effect::McpRefreshBackups).await;
+        let updates = rig.updates();
+        let items = updates
+            .iter()
+            .find_map(|update| match update {
+                ViewUpdate::McpBackups { items, .. } => Some(items.clone()),
+                _ => None,
+            })
+            .ok_or("没有 McpBackups")?;
+        assert_eq!(items.len(), 2);
+        assert!(items[0].taken_at >= items[1].taken_at, "最新在前");
+        assert!(items[0].bytes > 0);
+        Ok(())
+    }
+
+    // ── 两条整链（假 CDP / 假注册表，经 execute 分发）──────────────────
+
+    #[tokio::test]
+    async fn browser_full_chain_through_effect_dispatch() -> TestResult {
+        let mut rig = TestRig::new()?;
+        let (client, events) = spawn_fake_cdp().await?;
+        let backend = Arc::new(FakeBackend::default());
+        install_browser(
+            &mut rig,
+            Arc::new(FakeConnector::new(client)),
+            Arc::new(FakeRunner::default()),
+            backend.clone(),
+            probe_body(),
+        );
+        let ctx = context(&rig);
+        execute(&rig.services, &ctx, Effect::BrowserRefresh).await;
+        execute(
+            &rig.services,
+            &ctx,
+            Effect::BrowserSelectTab {
+                tab_id: "t1".to_string(),
+            },
+        )
+        .await;
+        execute(
+            &rig.services,
+            &ctx,
+            Effect::BrowserLoadDom {
+                tab_id: "t1".to_string(),
+            },
+        )
+        .await;
+        execute(
+            &rig.services,
+            &ctx,
+            Effect::BrowserCaptureScreenshot {
+                tab_id: "t1".to_string(),
+            },
+        )
+        .await;
+        execute(
+            &rig.services,
+            &ctx,
+            Effect::BrowserToggleComputerUse { enabled: true },
+        )
+        .await;
+        execute(
+            &rig.services,
+            &ctx,
+            Effect::BrowserCuaClick { x: 10, y: 20 },
+        )
+        .await;
+        let updates = rig.updates();
+        assert!(errors(&updates).is_empty(), "{}", errors(&updates));
+        assert!(find_dom(&updates).is_some());
+        assert!(find_screenshots(&updates).is_some());
+        let (action_id, description) =
+            find_cua_pending(&updates).ok_or("没有 BrowserCuaPending")?;
+        assert!(description.contains("点击"), "{description}");
+        execute(
+            &rig.services,
+            &ctx,
+            Effect::BrowserConfirmAction {
+                action_id,
+                approve: true,
+            },
+        )
+        .await;
+        let performed = backend.actions.lock().map_err(|_| "后端锁损坏")?.clone();
+        assert!(matches!(performed[0], ComputerAction::Click { .. }));
+
+        // Console 事件是异步转发的：单独等一条。
+        events.send(
+            serde_json::json!({
+                "method": "Log.entryAdded",
+                "params": {
+                    "entry": {
+                        "level": "warning",
+                        "text": "慢加载",
+                        "source": "network",
+                        "timestamp": 1764926400000i64
+                    }
+                }
+            })
+            .to_string(),
+        )?;
+        let update = wait_update(&mut rig, |update| {
+            matches!(update, ViewUpdate::BrowserConsole { .. })
+        })
+        .await?;
+        match update {
+            ViewUpdate::BrowserConsole { entries, .. } => {
+                assert_eq!(entries.len(), 1);
+                assert_eq!(entries[0].level, "warning");
+                assert_eq!(entries[0].source, "network");
+            }
+            other => return Err(format!("不是 BrowserConsole：{other:?}").into()),
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn mcp_full_chain_through_effect_dispatch() -> TestResult {
+        let mut rig = TestRig::new()?;
+        let config_path = rig.config.path().join("mcp.json");
+        std::fs::write(
+            &config_path,
+            "{\"mcpServers\":{\"old\":{\"command\":\"echo\"}}}\n",
+        )?;
+        install_mcp(&mut rig, 200, registry_body());
+        let ctx = context(&rig);
+        let key = "io.modelcontextprotocol/filesystem";
+        execute(
+            &rig.services,
+            &ctx,
+            Effect::McpSearch {
+                query: "filesystem".to_string(),
+                cursor: None,
+            },
+        )
+        .await;
+        execute(
+            &rig.services,
+            &ctx,
+            Effect::McpInstallPreview {
+                server_key: key.to_string(),
+            },
+        )
+        .await;
+        execute(
+            &rig.services,
+            &ctx,
+            Effect::McpInstallConfirm {
+                server_key: key.to_string(),
+                name: "filesystem".to_string(),
+            },
+        )
+        .await;
+        let updates = rig.updates();
+        assert!(errors(&updates).is_empty(), "{}", errors(&updates));
+        assert!(find_registry(&updates).is_some());
+        assert!(updates
+            .iter()
+            .any(|update| matches!(update, ViewUpdate::McpInstallPreview { .. })));
+        assert!(updates
+            .iter()
+            .any(|update| matches!(update, ViewUpdate::McpInstalled { .. })));
+        execute(&rig.services, &ctx, Effect::McpRollbackLatest).await;
+        let updates = rig.updates();
+        assert!(errors(&updates).is_empty(), "{}", errors(&updates));
+        assert!(updates
+            .iter()
+            .any(|update| matches!(update, ViewUpdate::McpRolledBack { .. })));
+        let doc: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&config_path)?)?;
+        assert!(doc["mcpServers"]["filesystem"].is_null());
         Ok(())
     }
 }

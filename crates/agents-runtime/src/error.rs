@@ -49,6 +49,10 @@ pub enum RuntimeError {
     #[error("HTTP 错误：{0}")]
     Http(String),
 
+    /// 浏览器调试协议（CDP）失败：连接、命令超时、响应错误、截图解码等。
+    #[error("浏览器调试错误：{0}")]
+    Cdp(String),
+
     /// 本地服务未启用或未运行。
     #[error("本地服务错误：{0}")]
     Server(String),
@@ -98,6 +102,11 @@ impl RuntimeError {
     /// 用一句中文消息构造 HTTP 错误。
     pub fn http(message: impl Into<String>) -> Self {
         Self::Http(message.into())
+    }
+
+    /// 用一句中文消息构造浏览器调试（CDP）错误。
+    pub fn cdp(message: impl Into<String>) -> Self {
+        Self::Cdp(message.into())
     }
 
     /// 路径越界时的统一错误消息。

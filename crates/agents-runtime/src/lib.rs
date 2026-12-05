@@ -15,7 +15,9 @@
 //! | [`boot`] | 项目骨架生成 | 文件系统（可选 `git init`） |
 //! | [`board`] | 多 Agent 看板状态 | 纯函数 |
 //! | [`office`] | PDF/Office/图片预览计划 | [`office::CommandRunner`] |
-//! | [`browser`] | 系统浏览器打开 + Computer Use 门控 | [`office::CommandRunner`] / [`browser::ComputerUseBackend`] |
+//! | [`browser`] | 系统浏览器打开 + Computer Use 门控与系统级键鼠后端 | [`office::CommandRunner`] / [`browser::ComputerUseBackend`] |
+//! | [`cdp`] | Chrome DevTools Protocol：DOM / Console / 截图 | [`cdp::CdpTransport`] |
+//! | [`mcp_registry`] | MCP Registry 搜索 + 安装预览 | [`http::HttpTransport`] |
 //! | [`server`] | 可选 Axum 本地 HTTP + WS | [`server::ServerState`] |
 //! | [`channels`] | Telegram / 飞书 / 企业微信 | [`http::HttpTransport`] |
 //! | [`backup`] | 加密备份 `.mab`（XChaCha20-Poly1305 + Argon2id） | 文件系统 |
@@ -35,11 +37,13 @@ pub mod backup;
 pub mod board;
 pub mod boot;
 pub mod browser;
+pub mod cdp;
 pub mod channels;
 pub mod cron;
 pub mod error;
 pub mod http;
 pub mod mcp;
+pub mod mcp_registry;
 pub mod office;
 pub mod pty;
 pub mod server;

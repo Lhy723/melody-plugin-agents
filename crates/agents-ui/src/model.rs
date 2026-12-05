@@ -849,6 +849,139 @@ pub struct BrowserAuditVm {
     pub result: String,
 }
 
+/// DOM 树上的一个节点。
+///
+/// `children` 是递归结构，daemon 只负责把浏览器 DevTools 协议里的节点翻成这棵
+/// 树；深度与总量的展示上限由 UI 在渲染时夹取（宿主对 `Tree` 的嵌套层数与
+/// 文本长度都有硬限制）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DomNodeVm {
+    /// 浏览器侧节点 id（只在同一份文档内唯一）。
+    #[serde(default)]
+    pub id: String,
+    /// 展示文案（通常是标签名 + 关键属性）。
+    #[serde(default)]
+    pub label: String,
+    /// 标签名（`div` / `span` …）。
+    #[serde(default)]
+    pub tag: String,
+    /// CSS 选择器（「复制选择器」原样发回 daemon）。
+    #[serde(default)]
+    pub css_selector: String,
+    /// 文本预览（已由 daemon 截断过一次，UI 再按展示宽度截断）。
+    #[serde(default)]
+    pub text_preview: String,
+    /// 子节点。
+    #[serde(default)]
+    pub children: Vec<DomNodeVm>,
+}
+
+/// 控制台里的一条记录。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConsoleEntryVm {
+    /// 发生时刻（Unix 毫秒，UTC）。
+    #[serde(default)]
+    pub timestamp_ms: i64,
+    /// 级别（`error` / `warning` / `log` …，展示前由 UI 翻成中文）。
+    #[serde(default)]
+    pub level: String,
+    /// 来源（脚本名 / 模块名，可为空）。
+    #[serde(default)]
+    pub source: String,
+    /// 正文（UI 按 500 字符截断）。
+    #[serde(default)]
+    pub message: String,
+    /// 页面地址。
+    #[serde(default)]
+    pub url: String,
+    /// 行号（0 表示未知）。
+    #[serde(default)]
+    pub line: i64,
+}
+
+/// 一张浏览器截图。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScreenshotVm {
+    /// 磁盘绝对路径（「用系统预览打开」原样发回 daemon）。
+    #[serde(default)]
+    pub path: String,
+    /// 文件名（为空时取路径最后一段）。
+    #[serde(default)]
+    pub file_name: String,
+    /// 字节数。
+    #[serde(default)]
+    pub bytes: u64,
+    /// 截取时刻（Unix 秒，UTC）。
+    #[serde(default)]
+    pub taken_at: i64,
+}
+
+/// 注册表里的一个 MCP Server。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpRegistryItemVm {
+    /// 注册表键（安装预览 / 安装确认都用它定位）。
+    #[serde(default)]
+    pub server_key: String,
+    /// 展示名。
+    #[serde(default)]
+    pub name: String,
+    /// 简介（UI 按 120 字符截断）。
+    #[serde(default)]
+    pub description: String,
+    /// 版本。
+    #[serde(default)]
+    pub version: String,
+    /// 传输方式（`stdio` / `http` …）。
+    #[serde(default)]
+    pub transport: String,
+    /// 是否支持一键安装。
+    #[serde(default)]
+    pub installable: bool,
+    /// 补充说明（不可安装的原因等）。
+    #[serde(default)]
+    pub note: String,
+}
+
+/// 一次 MCP Server 安装预览。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpInstallPreviewVm {
+    /// 注册表键。
+    #[serde(default)]
+    pub server_key: String,
+    /// 展示名（确认安装时一起回传）。
+    #[serde(default)]
+    pub name: String,
+    /// 将要写入的配置文件路径。
+    #[serde(default)]
+    pub target_path: String,
+    /// 是否覆盖已有同名配置。
+    #[serde(default)]
+    pub will_overwrite: bool,
+    /// 传输方式。
+    #[serde(default)]
+    pub transport: String,
+    /// 将授予的权限 / 环境变量键名（只展示键名，不展示值）。
+    #[serde(default)]
+    pub permission_lines: Vec<String>,
+}
+
+/// 一份 MCP 配置备份。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpBackupVm {
+    /// 备份路径。
+    #[serde(default)]
+    pub path: String,
+    /// 文件名。
+    #[serde(default)]
+    pub file_name: String,
+    /// 备份时刻（Unix 秒，UTC）。
+    #[serde(default)]
+    pub taken_at: i64,
+    /// 字节数。
+    #[serde(default)]
+    pub bytes: u64,
+}
+
 /// 一个仓库连接。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepoConnectionVm {

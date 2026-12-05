@@ -66,6 +66,7 @@ impl TestRig {
         let repos = Repos::new(db.clone());
         let registry = Arc::new(crate::adapters::build_registry(&db));
         let (tx, rx) = mpsc::channel(512);
+        let config_path = config.path().to_path_buf();
         let services = Services {
             env: DaemonEnv::new(
                 config.path(),
@@ -85,7 +86,8 @@ impl TestRig {
             tx,
             cancelled: Arc::new(AtomicBool::new(false)),
             tasks: Arc::new(RwLock::new(None)),
-            browser: BrowserSession::with_default_transport(),
+            browser: BrowserSession::with_default_transport().with_config_dir(&config_path),
+            mcp: crate::mcp_session::McpSession::offline(config_path.join("mcp.json")),
             delegations: Delegations::new(),
             message_pages: Arc::new(Mutex::new(BTreeMap::new())),
             file_tabs: crate::file_tabs::FileTabs::new(),

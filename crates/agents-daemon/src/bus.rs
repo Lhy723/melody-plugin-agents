@@ -223,8 +223,10 @@ pub struct Services {
     pub cancelled: Arc<AtomicBool>,
     /// 桥接任务表（延迟注入，见 `bridge_server::install`）。
     pub tasks: Arc<RwLock<Option<Arc<crate::bridge_server::TaskService>>>>,
-    /// 浏览器专项视图状态（审计 / Computer Use / 待确认动作）。
+    /// 浏览器专项视图状态（审计 / Computer Use / 待确认动作 / CDP 缓存）。
     pub browser: crate::browser_session::BrowserSession,
+    /// MCP 注册表搜索缓存与安装准备。
+    pub mcp: crate::mcp_session::McpSession,
     /// 委托任务表（与桥接任务表联动）。
     pub delegations: crate::delegations::Delegations,
     /// 每个会话当前已发送到第几页（累积窗口，最多 `MESSAGE_PAGE_LIMIT` 页）。

@@ -91,6 +91,32 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
     (year, month as u32, day as u32)
 }
 
+/// 把 Unix 毫秒格式化成 `YYYY-MM-DD HH:MM:SS（UTC）`。
+pub(crate) fn format_unix_millis(milliseconds: i64) -> String {
+    const SECONDS_PER_DAY: i64 = 86_400;
+    let seconds = milliseconds.div_euclid(1_000);
+    let days = seconds.div_euclid(SECONDS_PER_DAY);
+    let rest = seconds.rem_euclid(SECONDS_PER_DAY);
+    let (year, month, day) = civil_from_days(days);
+    let hour = rest / 3_600;
+    let minute = (rest % 3_600) / 60;
+    let second = rest % 60;
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}（UTC）")
+}
+
+/// 字节数写成人类可读的短标签（B / KiB / MiB）。
+pub(crate) fn format_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    let value = bytes as f64;
+    if value < KIB {
+        return format!("{bytes} B");
+    }
+    if value < KIB * KIB {
+        return format!("{:.1} KiB", value / KIB);
+    }
+    format!("{:.1} MiB", value / (KIB * KIB))
+}
+
 /// 百分比（0..=100 的入参按四舍五入取整），用于卡片上的进度文案。
 pub(crate) fn format_percent(ratio: f32) -> String {
     if !ratio.is_finite() {
