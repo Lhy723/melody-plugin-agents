@@ -291,6 +291,7 @@ pub fn todos() -> Vec<TodoVm> {
         worktree_path: "/tmp/wt/todo-1".to_string(),
         diff_summary: "2 个文件 +48 −6".to_string(),
         can_merge: true,
+        paused: false,
     }]
 }
 
@@ -349,6 +350,7 @@ pub fn automations() -> Vec<AutomationVm> {
             prompt: Some("跑完整回归并汇总失败用例".to_string()),
             // 2025-12-08 01:00 UTC。
             next_run_at: Some(1_765_155_600),
+            running: false,
         },
         AutomationVm {
             id: "auto-2".to_string(),
@@ -358,6 +360,7 @@ pub fn automations() -> Vec<AutomationVm> {
             last_status: "failure".to_string(),
             prompt: None,
             next_run_at: None,
+            running: false,
         },
     ]
 }

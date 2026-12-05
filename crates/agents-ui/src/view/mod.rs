@@ -396,6 +396,8 @@ struct MessageNodeIds {
     thinking_accordion: String,
     /// 工具折叠面板本体（`replace_node` 的目标）。
     tool_accordion: String,
+    /// 「从这里分叉」按钮（事件回来时靠它反查消息 id）。
+    fork: String,
 }
 
 impl MessageNodeIds {
@@ -536,6 +538,21 @@ struct IssueDraft {
     body: String,
 }
 
+/// 一个 Agent 的安装态快照。
+///
+/// 两份来源：随注册表下发的 [`CustomAgentVm`] 字段（daemon 读库后推的），以及
+/// `AgentInstallStatus`（安装 / 升级的结果）。后者更新，所以按 id 覆盖前者 ——
+/// 一次安装刚完成时，注册表还没重推，用户已经该看到「已安装 v1.2」了。
+#[derive(Debug, Clone, Default)]
+pub(crate) struct AgentInstallHint {
+    /// 是否已安装。
+    pub(crate) installed: bool,
+    /// 已安装版本。
+    pub(crate) version: Option<String>,
+    /// 能力名列表。
+    pub(crate) capabilities: Vec<String>,
+}
+
 /// 三栏工作台的状态机。
 ///
 /// 一个实例对应宿主里的一个插件页面。生命周期完全由 daemon 掌控：`new` 之后
@@ -670,6 +687,16 @@ pub struct AgentsView {
     delegation_steer: BTreeMap<String, String>,
     scaffold: ScaffoldDraft,
     import: ImportDraft,
+
+    // —— 交接 / 安装 ——
+    /// 「交接给」下拉的选中值（空表示还没选过，渲染时回落到第一个 Agent）。
+    handoff_agent: String,
+    /// 最近一次交接结果（目标 Agent，说明文案）。
+    handoff_result: Option<(String, String)>,
+    /// 正在安装 / 升级的 Agent id（按钮 loading 的本地状态）。
+    installing_agents: BTreeSet<String>,
+    /// `AgentInstallStatus` 的最新快照（按 Agent id 覆盖 VM 里随注册表下发的那份）。
+    agent_install: BTreeMap<String, AgentInstallHint>,
 
     // —— 消息分页 ——
     messages_has_more: BTreeMap<String, bool>,
@@ -821,6 +848,12 @@ impl AgentsView {
             delegation_steer: BTreeMap::new(),
             scaffold: ScaffoldDraft::default(),
             import: ImportDraft::default(),
+
+            handoff_agent: String::new(),
+            handoff_result: None,
+            installing_agents: BTreeSet::new(),
+            agent_install: BTreeMap::new(),
+
             messages_has_more: BTreeMap::new(),
             messages_page: BTreeMap::new(),
 
@@ -1258,6 +1291,23 @@ impl AgentsView {
                     effects.push(Effect::CreateWorktree { session_id });
                 }
             }
+            CONV_EXPORT => {
+                if let Some(session_id) = self.active_session.clone() {
+                    effects.push(Effect::ExportConversation { session_id });
+                }
+            }
+            CONV_HANDOFF => {
+                // 目标在渲染时已经回落到第一个 Agent；这里再算一次，保证「按钮上
+                // 显示谁就交给谁」。
+                if let (Some(session_id), Some(target)) =
+                    (self.active_session.clone(), self.handoff_target())
+                {
+                    effects.push(Effect::HandoffSession {
+                        session_id,
+                        target_agent: target,
+                    });
+                }
+            }
             CONV_TAG_ADD => {
                 let tag = self.tag_input.trim().to_string();
                 if !tag.is_empty() {
@@ -1289,6 +1339,15 @@ impl AgentsView {
                 if let Some(pane_id) = self.active_terminal.clone() {
                     self.remove_terminal(&pane_id);
                     effects.push(Effect::CloseTerminal { pane_id });
+                }
+            }
+            TERMINAL_CLEAR => {
+                // 清的是「用户正在看的那个 pane」：活动 id 失效时界面会回落到
+                // 第一个 pane，清屏必须跟着回落，否则清掉的是别处的屏幕。
+                if let Some(pane) = self.active_pane() {
+                    effects.push(Effect::ClearTerminal {
+                        pane_id: pane.pane_id.clone(),
+                    });
                 }
             }
             BOARD_REFRESH => effects.push(Effect::Refresh {
@@ -1744,6 +1803,28 @@ impl AgentsView {
             }
             return;
         }
+        if id.starts_with(MSG_FORK_PREFIX) {
+            if let Some((session_id, message_id)) = self.message_for_fork_node(id) {
+                // 系统提示与工具结果不渲染分叉按钮，但它们的 id 仍在映射表里
+                // （映射按消息注册，不按是否渲染）。这里再按角色挡一次，过期
+                // 事件不能在一个没有上下文的节点上开新会话。
+                let forkable = self
+                    .messages
+                    .get(&session_id)
+                    .and_then(|messages| messages.iter().find(|message| message.id == message_id))
+                    .map(|message| {
+                        matches!(message.role, MessageRole::User | MessageRole::Assistant)
+                    })
+                    .unwrap_or(false);
+                if forkable {
+                    effects.push(Effect::ForkSessionAt {
+                        session_id,
+                        message_id,
+                    });
+                }
+            }
+            return;
+        }
         if let Some(rest) = id.strip_prefix(COMPOSER_ATTACHMENT_PREFIX) {
             if let Ok(index) = rest.parse::<usize>() {
                 if index < self.composer.attachments.len() {
@@ -1781,6 +1862,51 @@ impl AgentsView {
                 let id = automation.id.clone();
                 self.automation_history_open = Some(id.clone());
                 effects.push(Effect::RefreshAutomationHistory { id });
+            }
+            return;
+        }
+        // 两个安装前缀的下标指向**两个不同的数组**（`custom_agents` 与 `agents`
+        // 下拉），所以必须分开解析，不能合成一条。
+        if let Some(rest) = id.strip_prefix(CUSTOM_AGENT_INSTALL_PREFIX) {
+            let index = parse_index(rest);
+            let target = self
+                .custom_agents
+                .get(index)
+                .filter(|agent| agent.builtin)
+                .map(|agent| {
+                    (
+                        agent.id.clone(),
+                        self.agent_install_state(Some(agent), &agent.id).installed,
+                    )
+                });
+            if let Some((agent_id, installed)) = target {
+                self.installing_agents.insert(agent_id.clone());
+                effects.push(if installed {
+                    Effect::UpgradeAgent { agent_id }
+                } else {
+                    Effect::InstallAgent { agent_id }
+                });
+                // 按钮要立刻变成 loading：这一帧没有对应补丁，交给整树重发。
+                self.full_render_required.set(true);
+            }
+            return;
+        }
+        if let Some(rest) = id.strip_prefix(AGENT_PRESET_INSTALL_PREFIX) {
+            let index = parse_index(rest);
+            let target = self.agents.get(index).map(|option| {
+                (
+                    option.value.clone(),
+                    self.agent_install_state(None, &option.value).installed,
+                )
+            });
+            if let Some((agent_id, installed)) = target {
+                self.installing_agents.insert(agent_id.clone());
+                effects.push(if installed {
+                    Effect::UpgradeAgent { agent_id }
+                } else {
+                    Effect::InstallAgent { agent_id }
+                });
+                self.full_render_required.set(true);
             }
             return;
         }
@@ -1854,6 +1980,25 @@ impl AgentsView {
             }
             return;
         }
+        if let Some(rest) = id.strip_prefix(BOARD_TODO_PAUSE_PREFIX) {
+            // 已暂停的不再发暂停：过期事件不能把状态再翻一遍。
+            let paused = self.todos.get(parse_index(rest)).map(|todo| todo.paused);
+            if paused == Some(false) {
+                if let Some(todo_id) = self.todo_id_at(rest) {
+                    effects.push(Effect::PauseTodo { id: todo_id });
+                }
+            }
+            return;
+        }
+        if let Some(rest) = id.strip_prefix(BOARD_TODO_RESUME_PREFIX) {
+            let paused = self.todos.get(parse_index(rest)).map(|todo| todo.paused);
+            if paused == Some(true) {
+                if let Some(todo_id) = self.todo_id_at(rest) {
+                    effects.push(Effect::ResumeTodo { id: todo_id });
+                }
+            }
+            return;
+        }
         if let Some(rest) = id.strip_prefix(BOARD_TODO_CLEAN_PREFIX) {
             let index = parse_index(rest);
             if let Some(path) = self
@@ -1883,7 +2028,13 @@ impl AgentsView {
             return;
         }
         if let Some(rest) = id.strip_prefix(AUTOMATIONS_RUN_PREFIX) {
-            if let Some(automation) = self.automations.get(parse_index(rest)) {
+            // 运行中的按钮是禁用的；这里再挡一次，过期事件不能让同一条自动化
+            // 并行跑两遍。
+            if let Some(automation) = self
+                .automations
+                .get(parse_index(rest))
+                .filter(|automation| !automation.running)
+            {
                 effects.push(Effect::AutomationRunNow {
                     id: automation.id.clone(),
                 });
@@ -2153,6 +2304,7 @@ impl AgentsView {
             SIDEBAR_SEARCH_SCOPE => self.search_scope = SearchScope::from_value(value),
             COMPOSER_AGENT => self.composer.agent = value.to_string(),
             COMPOSER_MODEL => self.composer.model = value.to_string(),
+            CONV_HANDOFF_AGENT => self.handoff_agent = value.to_string(),
             COMPOSER_REASONING => self.composer.reasoning = value.to_string(),
             COMPOSER_MODE => self.composer.mode = value.to_string(),
             CENTER_DIFF_MODE | RIGHT_DIFF_MODE => {
@@ -2778,6 +2930,15 @@ impl AgentsView {
             }
             ViewUpdate::CustomAgents { items } => {
                 self.custom_agents = dedupe_custom_agents(items);
+                // 注册表是新的真源：里面已经带了每个 Agent 的安装态，旧的
+                // `AgentInstallStatus` 快照再压在上面只会让「卸了又装」显示成旧版本。
+                let live: BTreeSet<String> = self
+                    .custom_agents
+                    .iter()
+                    .map(|agent| agent.id.clone())
+                    .collect();
+                self.agent_install.retain(|id, _| !live.contains(id));
+                self.installing_agents.retain(|id| live.contains(id));
                 self.replace_settings_body(&mut ops);
             }
             ViewUpdate::BackupRestored { path, message } => {
@@ -3062,6 +3223,96 @@ impl AgentsView {
                 self.trim_notices();
                 self.replace_notices(&mut ops);
             }
+            ViewUpdate::AgentInstallStatus {
+                agent_id,
+                installed,
+                version,
+                capabilities,
+                message,
+            } => {
+                for agent in &mut self.custom_agents {
+                    if agent.id == agent_id {
+                        agent.installed = installed;
+                        agent.version = version.clone();
+                        agent.capabilities = capabilities.clone();
+                        break;
+                    }
+                }
+                // 即便注册表里还没有这一条（daemon 先推结果、后推注册表），也把
+                // 结果记下来：预设表退回「composer 下拉」时仍要显示新的安装态。
+                self.agent_install.insert(
+                    agent_id.clone(),
+                    AgentInstallHint {
+                        installed,
+                        version,
+                        capabilities,
+                    },
+                );
+                self.installing_agents.remove(&agent_id);
+                if !message.trim().is_empty() {
+                    self.notices.push(NoticeVm {
+                        level: if installed {
+                            NoticeLevel::Success
+                        } else {
+                            NoticeLevel::Warning
+                        },
+                        title: if installed {
+                            "Agent 已就绪".to_string()
+                        } else {
+                            "Agent 未就绪".to_string()
+                        },
+                        body: message,
+                    });
+                    self.trim_notices();
+                    self.replace_notices(&mut ops);
+                }
+                self.replace_settings_body(&mut ops);
+            }
+            ViewUpdate::HandoffCreated {
+                session_id,
+                target_agent,
+                message,
+            } => {
+                let summary = if message.trim().is_empty() {
+                    format!(
+                        "已交给 {} 接手，新会话 {session_id} 已就绪",
+                        crate::text::truncate_chars(&target_agent, 40)
+                    )
+                } else {
+                    message
+                };
+                self.handoff_result = Some((target_agent.clone(), summary.clone()));
+                // 通知是给「已经切到别的页面」的用户看的；对话页内的 Alert 是给
+                // 正看着这个会话的用户看的，两条都留。
+                self.notices.push(NoticeVm {
+                    level: NoticeLevel::Success,
+                    title: "已交接".to_string(),
+                    body: summary,
+                });
+                self.trim_notices();
+                self.replace_notices(&mut ops);
+                if self.was_rendered(CONV_HANDOFF_RESULT) {
+                    let panel = self.build_handoff_result();
+                    ops.push(ViewPatchOp::ReplaceNode {
+                        id: CONV_HANDOFF_RESULT.to_string(),
+                        node: panel,
+                    });
+                }
+            }
+            ViewUpdate::ConversationExported { path, message } => {
+                let body = if message.trim().is_empty() {
+                    format!("已导出到 {path}")
+                } else {
+                    format!("{message}：{path}")
+                };
+                self.notices.push(NoticeVm {
+                    level: NoticeLevel::Success,
+                    title: "会话已导出".to_string(),
+                    body,
+                });
+                self.trim_notices();
+                self.replace_notices(&mut ops);
+            }
             ViewUpdate::Error { message } => {
                 // 打开文件失败（例如超过 5 MiB 被拒）时不能一直停在骨架屏：
                 // 清掉加载态，把代码面板换回空态 / 上一次内容。
@@ -3088,6 +3339,9 @@ impl AgentsView {
                     reconcile_choice(&mut self.todo_agent, &self.agents);
                     reconcile_choice(&mut self.skill_agent, &self.agents);
                     reconcile_choice(&mut self.delegation_modal.agent, &self.agents);
+                    // 交接目标同理：它选中的 Agent 一旦从注册表里消失，下拉会
+                    // 显示第一项，状态必须跟着走，否则点「交接」交出去的是个空 id。
+                    reconcile_choice(&mut self.handoff_agent, &self.agents);
                     // 导入历史的「来源 Agent」允许一个额外的「全部」哨兵值，
                     // 不能直接用 reconcile_choice（它会把这个哨兵换成第一个 Agent）。
                     if self.import.agent != scaffold::IMPORT_ALL_AGENTS
@@ -3270,6 +3524,7 @@ impl AgentsView {
                     thinking: format!("msg-think-md-{stem}"),
                     thinking_accordion: format!("msg-think-{stem}"),
                     tool_accordion: format!("msg-tools-{stem}"),
+                    fork: format!("{MSG_FORK_PREFIX}{stem}"),
                 },
             );
         }
@@ -3520,6 +3775,57 @@ impl AgentsView {
             let status = delegation.status.trim().to_ascii_lowercase();
             status == "running" || status == "queued" || status == "pending"
         })
+    }
+
+    /// 「交接给」的实际目标 Agent。
+    ///
+    /// 状态里存的是用户选过的那一个；还没选过（或那个 Agent 已经不在列表里）时
+    /// 回落到第一个。渲染与点击共用这一个函数，避免「界面显示 A、点下去却发 B」。
+    fn handoff_target(&self) -> Option<String> {
+        if self
+            .agents
+            .iter()
+            .any(|option| option.value == self.handoff_agent)
+        {
+            return Some(self.handoff_agent.clone());
+        }
+        self.agents.first().map(|option| option.value.clone())
+    }
+
+    /// 一个 Agent 当前的安装态：`AgentInstallStatus` 的最新快照优先，其次是
+    /// 跟随注册表下发的 VM 字段。
+    pub(crate) fn agent_install_state(
+        &self,
+        vm: Option<&CustomAgentVm>,
+        agent_id: &str,
+    ) -> AgentInstallHint {
+        if let Some(hint) = self.agent_install.get(agent_id) {
+            return hint.clone();
+        }
+        match vm {
+            Some(vm) => AgentInstallHint {
+                installed: vm.installed,
+                version: vm.version.clone(),
+                capabilities: vm.capabilities.clone(),
+            },
+            None => AgentInstallHint::default(),
+        }
+    }
+
+    /// 这个 Agent 是否正在安装 / 升级（按钮 loading）。
+    pub(crate) fn agent_installing(&self, agent_id: &str) -> bool {
+        self.installing_agents.contains(agent_id)
+    }
+
+    /// 由「从这里分叉」按钮 id 反查（会话 id，消息 id）。
+    ///
+    /// 按钮 id 是 `msg-fork-<段>`，段来自消息节点的唯一化 id，同一棵树里不会
+    /// 重复；按下标存会在「裁掉最旧消息」之后错位，所以按 id 反查。
+    fn message_for_fork_node(&self, node_id: &str) -> Option<(String, String)> {
+        self.message_nodes
+            .iter()
+            .find(|(_, ids)| ids.fork == node_id)
+            .map(|(key, _)| key.clone())
     }
 
     /// 把数据库里的分栏比例恢复成当前布局。

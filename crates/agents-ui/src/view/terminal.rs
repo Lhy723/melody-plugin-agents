@@ -57,6 +57,23 @@ impl AgentsView {
         if self.terminal_bytes > 0 {
             header.push(muted_text(format!("累计输出 {} 字节", self.terminal_bytes)));
         }
+        // 清屏只作用在「当前正在显示的那个 pane」上：没有 pane 就没有可清的对象，
+        // 按钮禁用，而不是发给 daemon 一个空 id。
+        let active_pane_id = self.active_pane().map(|pane| pane.pane_id.clone());
+        header.push(ViewNode::Button {
+            id: TERMINAL_CLEAR.to_string(),
+            label: "清屏".to_string(),
+            style: agents_protocol::ButtonStyle::Secondary,
+            disabled: active_pane_id.is_none(),
+            icon: Some("eraser".to_string()),
+            tooltip: Some(if active_pane_id.is_some() {
+                "清空当前终端的可见输出（不结束进程）".to_string()
+            } else {
+                "没有可清的终端".to_string()
+            }),
+            loading: false,
+            size: agents_protocol::ControlSize::Sm,
+        });
         header.push(small_button(TERMINAL_NEW, "新建终端", Some("terminal")));
         header.push(small_button(TERMINAL_CLOSE, "关闭", Some("x")));
 
@@ -119,7 +136,11 @@ impl AgentsView {
         boxed(TERMINAL_STATUS, Spacing::None, badge(label, tone))
     }
 
-    fn active_pane(&self) -> Option<&TerminalPaneVm> {
+    /// 当前显示的 pane（活动 id 失效时回落到第一个）。
+    ///
+    /// `pub(crate)`：清屏按钮在对话事件入口里也要用它，否则「界面显示 A、
+    /// 事件清的却是 B」。
+    pub(crate) fn active_pane(&self) -> Option<&TerminalPaneVm> {
         let active = self
             .active_terminal
             .as_ref()

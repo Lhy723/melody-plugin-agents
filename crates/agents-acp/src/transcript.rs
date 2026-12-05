@@ -193,6 +193,42 @@ impl Transcript {
         }
     }
 
+    /// 从数据库消息构造一份 transcript（daemon 做跨 Agent 交接的输入）。
+    ///
+    /// `messages` 每项是 `(role, content, created_at)`：
+    /// - `role` 接受 `user` / `assistant` / `system` / `tool` 及其别名
+    ///   （见 [`TranscriptRole::parse`]），无法识别时按 `assistant` 处理；
+    /// - `created_at` 是 epoch 毫秒，缺时间戳的消息排在最后；
+    /// - 输入顺序原样保留（同一毫秒的 tie-break 靠下标），随后走
+    ///   [`Self::finish`] 统一排序、补标题与 `updated_at`。
+    ///
+    /// `source_path` 留空：这段历史不来自任何外部会话文件，交接包的附件收集
+    /// 会因此跳过「源会话记录」（不会凭空造一个不存在的路径）。
+    pub fn from_messages<I, R, C>(
+        agent_id: impl Into<String>,
+        title: impl Into<String>,
+        messages: I,
+    ) -> Self
+    where
+        I: IntoIterator<Item = (R, C, Option<i64>)>,
+        R: AsRef<str>,
+        C: Into<String>,
+    {
+        let mut transcript = Self::new(agent_id, PathBuf::new());
+        transcript.title = title.into();
+        transcript.messages = messages
+            .into_iter()
+            .map(|(role, content, created_at)| TranscriptMessage {
+                role: TranscriptRole::parse(role.as_ref()).unwrap_or_default(),
+                content: content.into(),
+                created_at,
+                ..TranscriptMessage::default()
+            })
+            .collect();
+        transcript.finish();
+        transcript
+    }
+
     /// 是否没有任何消息。
     pub fn is_empty(&self) -> bool {
         self.messages.is_empty()
@@ -443,4 +479,100 @@ pub fn app_roots(name: &str, mac_subdir: &str, linux_subdir: &str) -> Vec<PathBu
         roots.push(PathBuf::from(app_data).join(mac_subdir));
     }
     roots
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::handoff::{handoff, HandoffMode, HandoffOptions};
+
+    #[test]
+    fn from_messages_roundtrips_roles_contents_and_timestamps(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let transcript = Transcript::from_messages(
+            "claude-code",
+            "修登录",
+            vec![
+                // 故意乱序：from_messages 走 finish，应按时间排好。
+                ("assistant", "我先看日志", Some(2_000i64)),
+                ("user", "点提交没反应", Some(1_000i64)),
+                ("system", "系统提示", Some(3_000i64)),
+                ("tool", "工具输出", Some(4_000i64)),
+            ],
+        );
+
+        assert_eq!(transcript.agent_id, "claude-code");
+        assert_eq!(transcript.title, "修登录");
+        assert!(transcript.source_path.as_os_str().is_empty());
+        assert_eq!(transcript.updated_at, Some(4_000));
+        assert_eq!(
+            transcript
+                .messages
+                .iter()
+                .map(|message| (message.role, message.content.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                (TranscriptRole::User, "点提交没反应"),
+                (TranscriptRole::Assistant, "我先看日志"),
+                (TranscriptRole::System, "系统提示"),
+                (TranscriptRole::Tool, "工具输出"),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn from_messages_derives_title_and_tolerates_unknown_roles(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let transcript = Transcript::from_messages(
+            "codex",
+            "",
+            vec![
+                ("user", "第一行\n第二行", Some(1_000i64)),
+                ("not-a-role", "未知角色", None),
+            ],
+        );
+        assert_eq!(transcript.messages[0].role, TranscriptRole::User);
+        // 未知角色按 assistant 处理；无时间戳的排在最后。
+        assert_eq!(transcript.messages[1].role, TranscriptRole::Assistant);
+        assert_eq!(transcript.messages[1].content, "未知角色");
+        // 标题取第一条用户消息的首行。
+        assert_eq!(transcript.title, "第一行");
+        Ok(())
+    }
+
+    #[test]
+    fn from_messages_with_no_rows_stays_empty() -> Result<(), Box<dyn std::error::Error>> {
+        let transcript =
+            Transcript::from_messages("gemini", "", Vec::<(String, String, Option<i64>)>::new());
+        assert!(transcript.is_empty());
+        assert_eq!(transcript.title, "未命名会话");
+        assert_eq!(transcript.updated_at, None);
+        Ok(())
+    }
+
+    #[test]
+    fn from_messages_feeds_the_handoff_renderer() -> Result<(), Box<dyn std::error::Error>> {
+        let transcript = Transcript::from_messages(
+            "claude-code",
+            "修登录",
+            vec![
+                ("user", "点提交没反应", Some(1_000i64)),
+                ("assistant", "我改好了", Some(2_000i64)),
+            ],
+        );
+        let bundle = handoff(
+            &transcript,
+            "codex",
+            HandoffMode::Continue,
+            &HandoffOptions::default(),
+        );
+        assert_eq!(bundle.source_agent, "claude-code");
+        assert_eq!(bundle.retained_messages, 2);
+        assert!(bundle.prompt_md.contains("点提交没反应"));
+        assert!(bundle.prompt_md.contains("我改好了"));
+        // 没有真实源文件时不能挂一个不存在的附件。
+        assert!(bundle.attachments.is_empty());
+        Ok(())
+    }
 }

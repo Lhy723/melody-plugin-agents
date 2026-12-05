@@ -191,45 +191,72 @@ impl AgentsView {
         }
         let mut rows = Vec::new();
         for (index, todo) in self.todos.iter().take(MAX_TODO_ROWS).enumerate() {
-            let mut lines = vec![hstack(vec![
-                badge(todo.status.label(), todo_tone(todo.status)),
-                ViewNode::Text {
-                    content: crate::text::truncate_chars(&todo.title, 60),
-                    style: agents_protocol::TextStyle {
-                        size: agents_protocol::TextSize::Sm,
-                        ..agents_protocol::TextStyle::default()
-                    },
-                },
-                ViewNode::Spacer,
-                small_button(&indexed(BOARD_TODO_RUN_PREFIX, index), "运行", Some("play")),
-                // 合并按钮的可用性完全来自 daemon 的 `can_merge`：UI 不按状态猜，
-                // 猜错就是把一个还没审查的改动合进主分支。
-                ViewNode::Button {
-                    id: indexed(BOARD_TODO_MERGE_PREFIX, index),
-                    label: "合并".to_string(),
-                    style: agents_protocol::ButtonStyle::Secondary,
-                    disabled: !todo.can_merge,
-                    icon: Some("git-merge".to_string()),
-                    tooltip: Some(if todo.can_merge {
-                        "把 worktree 里的改动合并回当前分支".to_string()
-                    } else {
-                        "需进入 review 状态".to_string()
-                    }),
-                    loading: false,
-                    size: agents_protocol::ControlSize::Sm,
-                },
-                small_button(&indexed(BOARD_TODO_CANCEL_PREFIX, index), "取消", Some("x")),
+            // 暂停与状态是两条轴：已暂停的待办仍可能是「待审查」，所以标一个
+            // 独立的角标，而不是把 status 换成一个叫「已暂停」的假状态。
+            let mut status_row = vec![badge(todo.status.label(), todo_tone(todo.status))];
+            if todo.paused {
+                status_row.push(badge("已暂停", ColorToken::Warning));
+            }
+            let pause_action = if todo.paused {
                 small_button(
-                    &indexed(BOARD_TODO_CLEAN_PREFIX, index),
-                    "清理工作树",
-                    Some("trash-2"),
-                ),
+                    &indexed(BOARD_TODO_RESUME_PREFIX, index),
+                    "继续",
+                    Some("play"),
+                )
+            } else {
                 small_button(
-                    &indexed(BOARD_TODO_DISCARD_PREFIX, index),
-                    "丢弃",
-                    Some("trash"),
-                ),
-            ])];
+                    &indexed(BOARD_TODO_PAUSE_PREFIX, index),
+                    "暂停",
+                    Some("pause"),
+                )
+            };
+            let mut lead = status_row;
+            lead.push(ViewNode::Text {
+                content: crate::text::truncate_chars(&todo.title, 60),
+                style: agents_protocol::TextStyle {
+                    size: agents_protocol::TextSize::Sm,
+                    ..agents_protocol::TextStyle::default()
+                },
+            });
+            lead.push(ViewNode::Spacer);
+            lead.push(small_button(
+                &indexed(BOARD_TODO_RUN_PREFIX, index),
+                "运行",
+                Some("play"),
+            ));
+            lead.push(pause_action);
+            // 合并按钮的可用性完全来自 daemon 的 `can_merge`：UI 不按状态猜，
+            // 猜错就是把一个还没审查的改动合进主分支。暂停不影响合并 / 丢弃。
+            lead.push(ViewNode::Button {
+                id: indexed(BOARD_TODO_MERGE_PREFIX, index),
+                label: "合并".to_string(),
+                style: agents_protocol::ButtonStyle::Secondary,
+                disabled: !todo.can_merge,
+                icon: Some("git-merge".to_string()),
+                tooltip: Some(if todo.can_merge {
+                    "把 worktree 里的改动合并回当前分支".to_string()
+                } else {
+                    "需进入 review 状态".to_string()
+                }),
+                loading: false,
+                size: agents_protocol::ControlSize::Sm,
+            });
+            lead.push(small_button(
+                &indexed(BOARD_TODO_CANCEL_PREFIX, index),
+                "取消",
+                Some("x"),
+            ));
+            lead.push(small_button(
+                &indexed(BOARD_TODO_CLEAN_PREFIX, index),
+                "清理工作树",
+                Some("trash-2"),
+            ));
+            lead.push(small_button(
+                &indexed(BOARD_TODO_DISCARD_PREFIX, index),
+                "丢弃",
+                Some("trash"),
+            ));
+            let mut lines = vec![hstack(lead)];
             if !todo.diff_summary.trim().is_empty() {
                 lines.push(muted_text(crate::text::truncate_chars(
                     &todo.diff_summary,

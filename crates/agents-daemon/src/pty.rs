@@ -158,6 +158,16 @@ impl PtyRuntime {
             .map_err(|error| error.to_string())
     }
 
+    /// 清屏：向运行中的 pane 写 Ctrl+L；pane 不存在 / 已退出返回 `false`。
+    pub fn clear(&self, pane_id: &str) -> bool {
+        self.manager.clear(pane_id)
+    }
+
+    /// 回放缓冲（最近 ≤256 KiB）；pane 不存在时 `None`。
+    pub fn replay(&self, pane_id: &str) -> Option<Vec<u8>> {
+        self.manager.replay(pane_id)
+    }
+
     /// 关闭一个 pane（不等待退出）。
     pub fn close(&self, pane_id: &str) -> Result<(), String> {
         if let Ok(mut records) = self.records.lock() {

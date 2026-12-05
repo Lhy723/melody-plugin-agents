@@ -21,8 +21,8 @@
 
 ## 当前状态与已知边界
 
-- **基线**：`bec6a3d` + 本轮 `chore: 移除未使用的 IM 域名白名单并明确本版范围`（哈希见 `git log -1`），版本 `0.1.0`；`cargo test --workspace` 为 845 passed / 0 failed / 4 ignored，fmt / clippy / test / package 四条门禁全绿。
-- **产物**：`dist/melody.agents-0.1.0-aarch64-apple-darwin.zip`（4,414,942 B，sha256 `c80e01b8…`），进程级冒烟 13/13。
-- **18 域**：按「关键行为」口径 6 PASS / 12 PARTIAL / 0 FAIL；按 docs/07 严格口径 0 PASS / 18 PARTIAL / 0 FAIL。完整状态见 [08-DELIVERY-STATUS.md](docs/08-DELIVERY-STATUS.md)。
-- **已知边界**：未做真实宿主 GUI 安装验收；Browser 的 DOM/console/截图与 CUA 后端未实现；本版不含 IM 渠道（Telegram/飞书/企微，`channels.rs` 库保留未接，`plugin.toml` 不声明三家域名）；MCP Registry 搜索/权限预览未实现；Windows 包未构建；大文件编辑已改为 >16 KiB 只读、>5 MiB 拒绝、保存前检测外部修改（详见 08 §六.6），行分页仍未实现。
+- **基线**：`6926865` + 本轮 `feat: 接通跨 Agent 交接、安装探测、消息 Fork 与终端回放`（哈希见 `git log -1`），版本 `0.1.0`；`cargo test --workspace` 为 902 passed / 0 failed / 4 ignored，fmt / clippy / test / package 四条门禁全绿。
+- **产物**：`dist/melody.agents-0.1.0-aarch64-apple-darwin.zip`（4,468,038 B，sha256 `0045e4e0…`），进程级冒烟 13/13。
+- **18 域**：按「关键行为」口径 8 PASS / 10 PARTIAL / 0 FAIL；按 docs/07 严格口径 0 PASS / 18 PARTIAL / 0 FAIL。完整状态见 [08-DELIVERY-STATUS.md](docs/08-DELIVERY-STATUS.md)。
+- **已知边界**：未做真实宿主 GUI 安装验收；Browser 的 DOM/console/截图与 CUA 后端未实现；本版不含 IM 渠道（Telegram/飞书/企微，`channels.rs` 库保留未接，`plugin.toml` 不声明三家域名）；MCP Registry 搜索/权限预览未实现；Agent 一键安装无流式日志/取消；Windows 包未构建；大文件编辑已改为 >16 KiB 只读、>5 MiB 拒绝、保存前检测外部修改（详见 08 §六.6），行分页仍未实现。
 - **发版**：未 push、未打 tag、未构建 Windows 包；发版前需补真实宿主 GUI 验收。

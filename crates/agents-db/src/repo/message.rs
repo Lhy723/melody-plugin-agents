@@ -154,6 +154,43 @@ impl MessageRepo {
         })
     }
 
+    /// 读取截至某条消息（含）的最近 `limit` 条，按时间升序返回。
+    ///
+    /// 用于「加载更早消息 / 定位到某条消息」：锚点由 `(created_at, rowid)`
+    /// 定位，与 [`Self::list_page`] 的排序键完全一致，因此窗口边界不会漂移。
+    ///
+    /// 契约：**锚点不存在、或不属于 `session_id` 时返回空 `Vec`**，不报错
+    /// （调用方不需要区分「消息被删了」与「本来就没有更早的消息」）；
+    /// `limit` 仍走 [`checked_paging`]，非法值返回 [`crate::DbError::InvalidPaging`]。
+    pub fn list_through(
+        &self,
+        session_id: &str,
+        message_id: &str,
+        limit: i64,
+    ) -> DbResult<Vec<Message>> {
+        let (_, limit) = checked_paging(0, limit)?;
+        let mut messages = self.db.with_conn(|conn| {
+            query_all(
+                conn,
+                &format!(
+                    "SELECT {COLUMNS} FROM messages
+                     WHERE session_id = ?1
+                       AND (created_at, rowid) <= (
+                           SELECT created_at, rowid FROM messages
+                           WHERE id = ?2 AND session_id = ?1
+                       )
+                     ORDER BY created_at DESC, rowid DESC
+                     LIMIT ?3"
+                ),
+                params![session_id, message_id, limit],
+                map_row,
+            )
+        })?;
+        // SQL 取的是「最近的 N 条」（倒序），对外一律升序。
+        messages.reverse();
+        Ok(messages)
+    }
+
     /// 一个会话的消息总数。
     pub fn count(&self, session_id: &str) -> DbResult<i64> {
         self.db.with_conn(|conn| {
@@ -287,5 +324,101 @@ impl MessageRepo {
             )?;
             Ok(hits)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Message, MessageRole, Session, Workspace};
+
+    fn memory_db() -> DbResult<Db> {
+        let db = Db::open_in_memory()?;
+        db.migrate()?;
+        Ok(db)
+    }
+
+    fn seed_session(db: &Db, title: &str) -> DbResult<(Workspace, Session)> {
+        let workspace = Workspace::new(title, format!("/tmp/{title}"));
+        crate::repo::WorkspaceRepo::new(db.clone()).insert(&workspace)?;
+        let session = Session::new(workspace.id.clone(), "claude-code", title);
+        crate::repo::SessionRepo::new(db.clone()).insert(&session)?;
+        Ok((workspace, session))
+    }
+
+    fn message(session: &Session, content: &str, created_at: i64) -> Message {
+        let mut message = Message::new(session.id.clone(), MessageRole::User, content);
+        message.created_at = created_at;
+        message
+    }
+
+    fn contents(messages: &[Message]) -> Vec<&str> {
+        messages
+            .iter()
+            .map(|message| message.content_md.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn list_through_returns_the_window_ending_at_the_anchor(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let db = memory_db()?;
+        let (_, session) = seed_session(&db, "消息切片")?;
+        let repo = MessageRepo::new(db.clone());
+        let messages: Vec<Message> = (1..=5)
+            .map(|index| message(&session, &format!("第 {index} 条"), index * 1_000))
+            .collect();
+        repo.insert_many(&messages)?;
+
+        // 锚点在第 3 条：窗口 = 第 1..=3 条，升序。
+        let window = repo.list_through(&session.id, &messages[2].id, 10)?;
+        assert_eq!(contents(&window), vec!["第 1 条", "第 2 条", "第 3 条"]);
+
+        // limit 只取「截至锚点的最近 N 条」。
+        let window = repo.list_through(&session.id, &messages[4].id, 2)?;
+        assert_eq!(contents(&window), vec!["第 4 条", "第 5 条"]);
+
+        let window = repo.list_through(&session.id, &messages[2].id, 1)?;
+        assert_eq!(contents(&window), vec!["第 3 条"]);
+
+        // 锚点是首条时只有它自己。
+        let window = repo.list_through(&session.id, &messages[0].id, 5)?;
+        assert_eq!(contents(&window), vec!["第 1 条"]);
+
+        // 不存在的消息 → 空（契约在文档里写明）。
+        assert!(repo.list_through(&session.id, "不存在", 5)?.is_empty());
+
+        // 别的会话的消息不能当锚点。
+        let (_, other) = seed_session(&db, "另一个会话")?;
+        let foreign = message(&other, "别人的消息", 500);
+        repo.insert(&foreign)?;
+        assert!(repo.list_through(&session.id, &foreign.id, 5)?.is_empty());
+
+        // limit 非法仍然报错，不静默返回空。
+        assert!(repo.list_through(&session.id, &messages[0].id, 0).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn list_through_breaks_timestamp_ties_by_insertion_order(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let db = memory_db()?;
+        let (_, session) = seed_session(&db, "同毫秒")?;
+        let repo = MessageRepo::new(db.clone());
+        let messages: Vec<Message> = (1..=3)
+            .map(|index| message(&session, &format!("同毫秒 {index}"), 7_000))
+            .collect();
+        repo.insert_many(&messages)?;
+
+        let window = repo.list_through(&session.id, &messages[2].id, 10)?;
+        assert_eq!(
+            contents(&window),
+            vec!["同毫秒 1", "同毫秒 2", "同毫秒 3"],
+            "同一毫秒内必须按写入顺序（rowid）排"
+        );
+
+        let window = repo.list_through(&session.id, &messages[1].id, 10)?;
+        assert_eq!(contents(&window), vec!["同毫秒 1", "同毫秒 2"]);
+        Ok(())
     }
 }

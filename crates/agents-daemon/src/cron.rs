@@ -15,7 +15,7 @@ use agents_db::Automation;
 use agents_runtime::cron::{AutomationSpec, CronScheduler};
 
 use crate::bus::{ReloadWhat, Services};
-use crate::effects::{automation_next_run, run_automation};
+use crate::effects::{automation_next_run, run_automation, AutomationDispatch};
 
 /// 启动调度任务，返回句柄。
 pub fn spawn(services: Services) -> tokio::task::JoinHandle<()> {
@@ -46,11 +46,19 @@ pub fn spawn(services: Services) -> tokio::task::JoinHandle<()> {
                     scheduler.mark_run(&id, now);
                     continue;
                 }
-                run_automation(&services, automation).await;
-                // `run_automation` 会把新会话写进数据库；这里回读最近一条会话，
-                // 用于下一轮的「重叠」判断。
-                if let Some(session) = latest_session_for(&services, &automation.name).await {
-                    last_session.insert(id.clone(), session);
+                match run_automation(&services, automation).await {
+                    AutomationDispatch::AlreadyRunning => {
+                        mark_status(&services, &id, "skipped（上一轮仍在运行）").await;
+                    }
+                    AutomationDispatch::Started => {
+                        // `run_automation` 会把新会话写进数据库；这里回读最近一条
+                        // 会话，用于下一轮的「重叠」判断。
+                        if let Some(session) = latest_session_for(&services, &automation.name).await
+                        {
+                            last_session.insert(id.clone(), session);
+                        }
+                    }
+                    AutomationDispatch::Failed => {}
                 }
                 scheduler.mark_run(&id, now);
                 ran = true;

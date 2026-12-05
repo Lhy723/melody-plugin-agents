@@ -61,7 +61,7 @@ impl AgentsView {
             .take(MAX_AUTOMATION_ROWS)
             .enumerate()
         {
-            rows.push(hstack(vec![
+            let mut row = vec![
                 badge(
                     if automation.enabled {
                         "启用"
@@ -81,28 +81,45 @@ impl AgentsView {
                         ..agents_protocol::TextStyle::default()
                     },
                 },
-                ViewNode::Spacer,
-                small_button(
-                    &indexed(AUTOMATIONS_RUN_PREFIX, index),
-                    "立即运行",
-                    Some("play"),
-                ),
-                small_button(
-                    &indexed(AUTOMATIONS_HISTORY_PREFIX, index),
-                    "历史",
-                    Some("history"),
-                ),
-                small_button(
-                    &indexed(AUTOMATIONS_EDIT_PREFIX, index),
-                    "编辑",
-                    Some("pencil"),
-                ),
-                small_button(
-                    &indexed(AUTOMATIONS_DELETE_PREFIX, index),
-                    "删除",
-                    Some("trash-2"),
-                ),
-            ]));
+            ];
+            // 运行中给一个独立角标：按钮变灰容易让用户以为「点不动了」，角标
+            // 说明的是「正在跑」。
+            if automation.running {
+                row.push(badge("运行中", ColorToken::Primary));
+            }
+            row.push(ViewNode::Spacer);
+            // 运行中不能再点：同一条自动化并行跑两遍会在同一份工作区里
+            // 互相覆盖产物。按钮禁用 + tooltip 说明原因，比点下去静默失败好。
+            row.push(ViewNode::Button {
+                id: indexed(AUTOMATIONS_RUN_PREFIX, index),
+                label: "立即运行".to_string(),
+                style: ButtonStyle::Secondary,
+                disabled: automation.running,
+                icon: Some("play".to_string()),
+                tooltip: Some(if automation.running {
+                    "该自动化正在运行".to_string()
+                } else {
+                    "立刻触发一次，不等 Cron".to_string()
+                }),
+                loading: false,
+                size: ControlSize::Sm,
+            });
+            row.push(small_button(
+                &indexed(AUTOMATIONS_HISTORY_PREFIX, index),
+                "历史",
+                Some("history"),
+            ));
+            row.push(small_button(
+                &indexed(AUTOMATIONS_EDIT_PREFIX, index),
+                "编辑",
+                Some("pencil"),
+            ));
+            row.push(small_button(
+                &indexed(AUTOMATIONS_DELETE_PREFIX, index),
+                "删除",
+                Some("trash-2"),
+            ));
+            rows.push(hstack(row));
         }
         if self.automations.len() > MAX_AUTOMATION_ROWS {
             rows.push(muted_text(format!(

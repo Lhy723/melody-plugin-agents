@@ -93,6 +93,9 @@ async fn run() -> i32 {
         message_pages: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
         file_tabs: agents_daemon::file_tabs::FileTabs::new(),
         open_files: agents_daemon::open_files::OpenFiles::new(),
+        agent_status: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
+        automation_running: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
+        pending_seeds: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
     };
 
     // 恢复 daemon 私有状态（会话 → worktree 映射）。

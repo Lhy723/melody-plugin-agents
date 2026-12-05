@@ -175,6 +175,8 @@ pub struct App {
     /// 会话 → 看板卡片上的实时字段。
     board_live: HashMap<String, BoardLive>,
     started: bool,
+    /// 终端回放是否已经做过（启动后首次 render 只补一次）。
+    terminal_replayed: bool,
     /// 停机请求（主循环看到后走优雅停机）。
     pub exit_requested: bool,
 }
@@ -197,6 +199,7 @@ impl App {
             message_snapshots: HashMap::new(),
             board_live: HashMap::new(),
             started: false,
+            terminal_replayed: false,
             exit_requested: false,
         }
     }
@@ -476,6 +479,9 @@ impl App {
         self.publish(&PluginFrame::ok(request_id));
         self.started = true;
         self.sync_bundled_skills().await;
+        // 上次进程留下的 `running` 任务已经没有执行者：先退回排队再注入数据，
+        // 否则待办页第一次渲染就会把它们画成「执行中」。
+        crate::effects::recover_interrupted_todos(&self.services).await;
         self.push_startup_updates().await;
         // 恢复「上次退出时的打开标签」并按需重建激活文件的内容。
         if let Some(workspace_id) = self.selected_workspace.clone() {
@@ -1061,6 +1067,7 @@ impl App {
     async fn reload_automations(&mut self) {
         let repos = self.services.repos.clone();
         let workspace = self.selected_workspace.clone();
+        let running = self.services.automation_running_set();
         let loaded = crate::blocking(move || {
             let rows = match workspace {
                 // 有当前工作区就列它的全部自动化（含已停用：停用后消失就再也
@@ -1078,7 +1085,7 @@ impl App {
                         .flatten()
                         // UI 的 `format_unix_minute` 吃秒；调度器给的是毫秒。
                         .map(|ms| ms / 1000);
-                    convert::automation_vm(row, next)
+                    convert::automation_vm(row, next, running.contains(&row.id))
                 })
                 .collect();
             Ok(items)
@@ -1143,6 +1150,38 @@ impl App {
             running: false,
             exit_code: Some(i32::try_from(code).unwrap_or(i32::MAX)),
         });
+    }
+
+    /// 启动后首次渲染：给每个已有 pane 补发一次回放缓冲（≤256 KiB，按 64 KiB 分块）。
+    ///
+    /// 回放只做一次：之后的输出都由 PTY 转发实时推，重复回放会让终端里出现
+    /// 重影。没有 pane 时也置位 —— 「首次渲染」是时间点，不是「第一次有 pane」。
+    pub(crate) async fn replay_terminals_once(&mut self) {
+        if self.terminal_replayed {
+            return;
+        }
+        self.terminal_replayed = true;
+        for record in self.services.pty.records() {
+            let Some(bytes) = self.services.pty.replay(&record.pane_id) else {
+                continue;
+            };
+            if bytes.is_empty() {
+                continue;
+            }
+            for chunk in bytes.chunks(agents_protocol::MAX_TERMINAL_CHUNK) {
+                match PluginFrame::terminal_output(record.pane_id.clone(), chunk.to_vec()) {
+                    Ok(frame) => self.publish(&frame),
+                    Err(error) => {
+                        eprintln!("melody.agents：终端回放帧非法：{error}");
+                        break;
+                    }
+                }
+                self.apply_update(ViewUpdate::TerminalOutput {
+                    pane_id: record.pane_id.clone(),
+                    bytes: chunk.len() as u64,
+                });
+            }
+        }
     }
 
     /// 按当前状态拼出看板卡片（纯读，便于单测直接断言字段）。
@@ -1321,7 +1360,12 @@ impl App {
                 self.start(request_id, protocol, &plugin_id, &authorized_dirs, settings)
                     .await;
             }
-            HostFrame::Render { request_id, .. } => self.respond_view(request_id),
+            HostFrame::Render { request_id, .. } => {
+                // 启动后的第一次渲染：把已有 pane 的最后 ≤256 KiB 输出补一遍，
+                // 否则宿主重连后终端会从一片空白开始。只补一次。
+                self.replay_terminals_once().await;
+                self.respond_view(request_id);
+            }
             HostFrame::Dispatch {
                 request_id, event, ..
             } => {
@@ -1691,6 +1735,11 @@ impl App {
         stop_reason: Option<agents_acp::StopReason>,
     ) {
         self.flush_turn(session_id);
+        // 这个会话如果是某条自动化的「当前一轮」，回合结束就该解除运行中标记：
+        // 否则自动化会永远显示「运行中」，手动触发也会被一直拒绝。
+        if self.services.end_automations_for_session(session_id) {
+            self.reload(ReloadWhat::Automations).await;
+        }
         let Some(mut turn) = self.turns.remove(session_id) else {
             return;
         };
@@ -1805,6 +1854,11 @@ impl App {
     }
 
     async fn handle_acp_closed(&mut self, session_id: &str) {
+        // Agent 进程没了：即使没有进行中的回合，也要解除绑定在这个会话上的
+        // 自动化「运行中」标记。
+        if self.services.end_automations_for_session(session_id) {
+            self.reload(ReloadWhat::Automations).await;
+        }
         if self.turns.contains_key(session_id) {
             let message = "Agent 进程已退出，本回合中断".to_string();
             self.apply_update(ViewUpdate::Error {
@@ -2091,6 +2145,48 @@ mod tests {
             }],
         });
         Ok((app, rig, recorder))
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn terminal_replay_is_pushed_only_once() -> Result<(), Box<dyn std::error::Error>> {
+        let rig = crate::test_support::TestRig::new()?;
+        let recorder = RecordingWriter::default();
+        let (publisher, _writer) = crate::sink::spawn_writer_to(recorder.clone());
+        let mut app = App::new(rig.services.clone(), publisher);
+        let spec = agents_runtime::pty::PtySpec::new(rig.authorized.path(), "/bin/cat");
+        let pane = rig.services.pty.spawn(spec, rig.services.tx.clone())?;
+        rig.services.pty.write(&pane.pane_id, b"hello-replay\n")?;
+
+        // 等回放缓冲里出现输出（cat 会回显写入的字节）。
+        let mut captured = false;
+        for _ in 0..200 {
+            let has_output = rig
+                .services
+                .pty
+                .replay(&pane.pane_id)
+                .map(|bytes| !bytes.is_empty())
+                .unwrap_or(false);
+            if has_output {
+                captured = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(captured, "回放缓冲应拿到 cat 的回显");
+
+        app.replay_terminals_once().await;
+        assert!(
+            recorder.wait_for("terminal_output"),
+            "首次 render 应补发回放帧：{}",
+            recorder.text()
+        );
+        let first = recorder.text();
+        app.replay_terminals_once().await;
+        assert_eq!(recorder.text(), first, "回放只允许发生一次");
+
+        rig.services.pty.remove(&pane.pane_id)?;
+        Ok(())
     }
 
     #[test]

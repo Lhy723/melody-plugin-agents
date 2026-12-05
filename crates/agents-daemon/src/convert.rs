@@ -4,16 +4,18 @@
 //! 路径要拼好，全部在 daemon 这一侧做完。这里的所有函数都是纯函数（除了
 //! `format_time` 读一次本地时区），可以在没有数据库的情况下单测。
 
-use agents_acp::{ToolCall, ToolCallStatus as AcpToolStatus};
+use agents_acp::{AgentPreset, ToolCall, ToolCallStatus as AcpToolStatus};
 use agents_db::{
-    Automation, McpServer, Message, MessageRole, SearchHit, Session, SessionStatus, Skill, Todo,
-    TodoStatus, Workspace,
+    Automation, CustomAgent, McpServer, Message, MessageRole, SearchHit, Session, SessionStatus,
+    Skill, Todo, TodoStatus, Workspace,
 };
 use agents_ui::{
-    AutomationVm, McpServerVm, MessageRole as UiRole, MessageVm, SearchHitVm,
+    AutomationVm, CustomAgentVm, McpServerVm, MessageRole as UiRole, MessageVm, SearchHitVm,
     SessionStatus as UiSessionStatus, SessionVm, SkillVm, TodoStatus as UiTodoStatus, TodoVm,
     ToolCallStatus as UiToolStatus, ToolCallVm, WorkspaceVm,
 };
+
+use crate::bus::AgentStatus;
 
 /// 工作区行 → VM。
 ///
@@ -104,16 +106,18 @@ pub fn todo_vm(row: &Todo) -> TodoVm {
         worktree_path: row.worktree_path.clone().unwrap_or_default(),
         diff_summary: String::new(),
         can_merge: matches!(row.status, TodoStatus::Review),
+        paused: matches!(row.status, TodoStatus::Paused),
     }
 }
 
-/// 待办状态映射：数据库与 UI 现在是**同一套六态**，逐态一一对应。
+/// 待办状态映射。
 ///
-/// 这张表的意义是「两套枚举各自演进时，这里是唯一需要改的地方」；`todo_status`
-/// 的穷尽 match 让任何一边新增状态都变成编译错误。
+/// UI 仍是六态：UI 的 `TodoStatus::Queued` + `TodoVm::paused = true` 表示暂停，
+/// 所以数据库的 `Paused` 落到 UI 侧是「排队 + 暂停标记」，而不是新增一个变体。
+/// 这条映射是唯一需要改的地方；穷尽 match 让任何一边新增状态都变成编译错误。
 pub fn todo_status(status: TodoStatus) -> UiTodoStatus {
     match status {
-        TodoStatus::Queued => UiTodoStatus::Queued,
+        TodoStatus::Queued | TodoStatus::Paused => UiTodoStatus::Queued,
         TodoStatus::Running => UiTodoStatus::Running,
         TodoStatus::Review => UiTodoStatus::Review,
         TodoStatus::Merged => UiTodoStatus::Merged,
@@ -126,7 +130,7 @@ pub fn todo_status(status: TodoStatus) -> UiTodoStatus {
 ///
 /// `prompt` 从 `composer_json` 里取（编辑时回填）；`next_run_at` 由调用方用
 /// `CronScheduler` 算好后传入（这个函数保持纯函数，不碰时钟）。
-pub fn automation_vm(row: &Automation, next_run_at: Option<i64>) -> AutomationVm {
+pub fn automation_vm(row: &Automation, next_run_at: Option<i64>, running: bool) -> AutomationVm {
     AutomationVm {
         id: row.id.clone(),
         name: row.name.clone(),
@@ -135,6 +139,78 @@ pub fn automation_vm(row: &Automation, next_run_at: Option<i64>) -> AutomationVm
         last_status: row.last_status.clone().unwrap_or_default(),
         prompt: composer_prompt(row.composer_json.as_deref()),
         next_run_at,
+        running,
+    }
+}
+
+/// 一个内置预设 → 设置页的「预设行」。
+///
+/// `installed` 现场探测（PATH 上有没有启动程序），`version` / `capabilities`
+/// 优先读安装缓存：没有缓存时版本留空（探测一次要起子进程，不该在列表刷新里
+/// 做），能力摘要直接从预设元数据推导。
+pub fn builtin_agent_vm(preset: &AgentPreset, status: Option<&AgentStatus>) -> CustomAgentVm {
+    let capabilities = match status {
+        Some(status) if !status.capabilities.is_empty() => status.capabilities.clone(),
+        _ => preset.capabilities_summary(),
+    };
+    CustomAgentVm {
+        id: preset.id.clone(),
+        name: preset.name.clone(),
+        command: preset.command.clone(),
+        args: preset.args.join(" "),
+        env: String::new(),
+        builtin: true,
+        installed: status
+            .map(|status| status.installed)
+            .unwrap_or_else(|| preset.is_installed()),
+        version: status.and_then(|status| status.version.clone()),
+        capabilities,
+    }
+}
+
+/// 一个数据库里的自定义 Agent → 预设行。
+///
+/// `preset` 是同一行经过 [`crate::adapters::preset_from_custom_row`] 转出来的
+/// 预设（用来判断 `installed` 与能力摘要）；转换失败时为 `None`，此时按
+/// 「未安装、无能力」展示，不阻断列表。
+pub fn custom_agent_vm(
+    row: &CustomAgent,
+    preset: Option<&AgentPreset>,
+    status: Option<&AgentStatus>,
+) -> CustomAgentVm {
+    let args: Vec<String> = row
+        .args_json
+        .as_deref()
+        .and_then(|text| serde_json::from_str(text).ok())
+        .unwrap_or_default();
+    let env: std::collections::BTreeMap<String, String> = row
+        .env_json
+        .as_deref()
+        .and_then(|text| serde_json::from_str(text).ok())
+        .unwrap_or_default();
+    let capabilities = match status {
+        Some(status) if !status.capabilities.is_empty() => status.capabilities.clone(),
+        _ => preset
+            .map(AgentPreset::capabilities_summary)
+            .unwrap_or_default(),
+    };
+    CustomAgentVm {
+        id: row.id.clone(),
+        name: row.name.clone(),
+        command: row.command.clone(),
+        args: args.join(" "),
+        env: env
+            .iter()
+            .map(|(key, value)| format!("{key}={value}"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        builtin: false,
+        installed: status
+            .map(|status| status.installed)
+            .or_else(|| preset.map(AgentPreset::is_installed))
+            .unwrap_or(false),
+        version: status.and_then(|status| status.version.clone()),
+        capabilities,
     }
 }
 
@@ -371,10 +447,11 @@ mod tests {
 
     #[test]
     fn every_todo_status_maps_one_to_one() {
-        // db / runtime / ui 三套词表在 2026-12 的审计后统一成六态；
+        // db 是七态（多一个 paused），UI 仍是六态：暂停 = 排队 + paused 标记。
         // 这个断言逐项钉住映射，防止某一侧悄悄改名。
         for (db, ui) in [
             (TodoStatus::Queued, UiTodoStatus::Queued),
+            (TodoStatus::Paused, UiTodoStatus::Queued),
             (TodoStatus::Running, UiTodoStatus::Running),
             (TodoStatus::Review, UiTodoStatus::Review),
             (TodoStatus::Merged, UiTodoStatus::Merged),
@@ -383,6 +460,49 @@ mod tests {
         ] {
             assert_eq!(todo_status(db), ui, "待办状态映射不一致：{db}");
         }
+    }
+
+    #[test]
+    fn paused_todo_is_queued_plus_a_flag() {
+        let workspace = "w".to_string();
+        let mut todo = Todo::new(workspace, "暂停的任务");
+        todo.status = TodoStatus::Paused;
+        let vm = todo_vm(&todo);
+        assert_eq!(vm.status, UiTodoStatus::Queued);
+        assert!(vm.paused, "暂停必须落在 paused 标记上");
+        assert!(!vm.can_merge);
+
+        todo.status = TodoStatus::Queued;
+        let vm = todo_vm(&todo);
+        assert!(!vm.paused, "正常排队不能带暂停标记");
+    }
+
+    #[test]
+    fn custom_agent_vm_uses_install_cache() {
+        let row = CustomAgent::new("本地助手", "/bin/sh");
+        let preset = crate::adapters::preset_from_custom_row(&row).ok();
+        let status = AgentStatus {
+            installed: true,
+            version: Some("1.2.3".to_string()),
+            capabilities: vec!["stdio ACP（子进程 JSON-RPC）".to_string()],
+        };
+        let vm = custom_agent_vm(&row, preset.as_ref(), Some(&status));
+        assert!(!vm.builtin);
+        assert!(vm.installed);
+        assert_eq!(vm.version.as_deref(), Some("1.2.3"));
+        assert_eq!(vm.capabilities.len(), 1);
+
+        let vm = custom_agent_vm(&row, preset.as_ref(), None);
+        assert!(
+            vm.version.is_none(),
+            "没有缓存时版本留空，不在列表刷新里起进程"
+        );
+        assert!(
+            vm.capabilities.iter().any(|item| item.contains("二进制")),
+            "能力摘要应来自预设元数据：{:?}",
+            vm.capabilities
+        );
+        assert!(vm.installed, "/bin/sh 在本机一定存在");
     }
 
     #[test]

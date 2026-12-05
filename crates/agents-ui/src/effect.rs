@@ -538,6 +538,51 @@ pub enum Effect {
         /// 追加文本。
         text: String,
     },
+    /// 把当前会话交给另一个 Agent 接着做（daemon 为新 Agent 起一个会话，把上下文
+    /// 摘要带过去）。
+    HandoffSession {
+        /// 源会话 id。
+        session_id: String,
+        /// 接手的目标 Agent id。
+        target_agent: String,
+    },
+    /// 安装一个内置 Agent（写配置、校验命令可用）。
+    InstallAgent {
+        /// 目标 Agent id。
+        agent_id: String,
+    },
+    /// 把一个已安装的 Agent 升级到当前版本。
+    UpgradeAgent {
+        /// 目标 Agent id。
+        agent_id: String,
+    },
+    /// 以某条消息为界分叉会话：新会话只带这条及其之前的上下文。
+    ForkSessionAt {
+        /// 源会话 id。
+        session_id: String,
+        /// 分叉点消息 id。
+        message_id: String,
+    },
+    /// 把整个会话导出成一个文件（Markdown / JSON 由 daemon 决定）。
+    ExportConversation {
+        /// 会话 id。
+        session_id: String,
+    },
+    /// 暂停一条待办（不丢 worktree，只是不再往下跑）。
+    PauseTodo {
+        /// 待办 id。
+        id: String,
+    },
+    /// 继续一条已暂停的待办。
+    ResumeTodo {
+        /// 待办 id。
+        id: String,
+    },
+    /// 清空某个终端 pane 的可见输出（不结束进程，也不重置退出码）。
+    ClearTerminal {
+        /// 终端 pane 的局部 id（不带 `melody.agents:` 前缀）。
+        pane_id: String,
+    },
     /// 打开设置。
     OpenSettings,
     /// 关闭设置。
@@ -583,5 +628,47 @@ mod tests {
     fn new_terminal_is_a_unit_variant() {
         let encoded = serde_json::to_string(&Effect::NewTerminal);
         assert_eq!(encoded.ok().as_deref(), Some(r#"{"type":"new_terminal"}"#));
+    }
+
+    #[test]
+    fn session_entry_effects_round_trip_through_json() {
+        // 交接 / 安装 / 分叉 / 导出 / 暂停 / 清屏：daemon 侧按同一份字段名反序列化，
+        // 名字一改就是跨进程的静默失配，所以在这里钉死往返。
+        let effects = vec![
+            Effect::HandoffSession {
+                session_id: "s1".to_string(),
+                target_agent: "codex".to_string(),
+            },
+            Effect::InstallAgent {
+                agent_id: "claude-code".to_string(),
+            },
+            Effect::UpgradeAgent {
+                agent_id: "claude-code".to_string(),
+            },
+            Effect::ForkSessionAt {
+                session_id: "s1".to_string(),
+                message_id: "m2".to_string(),
+            },
+            Effect::ExportConversation {
+                session_id: "s1".to_string(),
+            },
+            Effect::PauseTodo {
+                id: "todo-1".to_string(),
+            },
+            Effect::ResumeTodo {
+                id: "todo-1".to_string(),
+            },
+            Effect::ClearTerminal {
+                pane_id: "term-1".to_string(),
+            },
+        ];
+        for effect in effects {
+            let encoded = match serde_json::to_string(&effect) {
+                Ok(encoded) => encoded,
+                Err(error) => panic!("Effect 必须可序列化：{error}"),
+            };
+            let decoded: Result<Effect, _> = serde_json::from_str(&encoded);
+            assert_eq!(decoded.ok(), Some(effect));
+        }
     }
 }

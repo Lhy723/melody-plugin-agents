@@ -530,6 +530,22 @@ impl PtyManager {
         self.get(pane_id)?.resize(cols, rows)
     }
 
+    /// 清屏：向运行中的 pane 写入 `0x0C`（Ctrl+L / form feed）。
+    ///
+    /// 返回是否真的写进去了：pane 不存在、进程已退出、写端已关闭都返回
+    /// `false`（终端自己会忽略 Ctrl+L 还是重绘，这里只保证字节送达 pty）。
+    pub fn clear(&self, pane_id: &str) -> bool {
+        let Ok(panes) = self.panes.lock() else {
+            return false;
+        };
+        let Some(pane) = panes.get(pane_id) else {
+            return false;
+        };
+        // `write` 内部还会再查一次 alive/writer；这里先挡掉明显已退出的 pane，
+        // 避免把「进程退出后的 EPIPE」当成写入成功。
+        pane.is_running() && pane.write(&[0x0C]).is_ok()
+    }
+
     /// 结束指定 pane 的进程，但**保留回放缓冲**（pane 仍在表里，`alive=false`）。
     ///
     /// 用户关掉终端后 UI 往往还要展示最后一屏；缓冲一直留到 [`Self::remove`]。
@@ -968,6 +984,27 @@ mod tests {
             }
         }
         assert!(total >= 100_000, "只收到 {total} 字节");
+        manager.close_all()?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn clear_writes_ctrl_l_only_to_running_panes() -> Result<(), Box<dyn std::error::Error>> {
+        let manager = PtyManager::new();
+        let spec = PtySpec::new(test_dir(), "/bin/cat");
+        let handle = manager.spawn(spec)?;
+
+        // cat 不一定会响应 Ctrl+L，但写入 pty 本身必须成功。
+        assert!(
+            manager.clear(&handle.pane_id),
+            "运行中的 pane 必须能写入清屏字节"
+        );
+        assert!(!manager.clear("term-999"), "未知 pane 必须返回 false");
+
+        manager.close(&handle.pane_id)?;
+        // 已关闭的 pane 写端已被释放，清屏必须是 false。
+        assert!(!manager.clear(&handle.pane_id), "已退出的 pane 不能再清屏");
         manager.close_all()?;
         Ok(())
     }

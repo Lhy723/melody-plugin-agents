@@ -1,6 +1,6 @@
 //! Effect 执行器。
 //!
-//! `agents-ui` 只产出「用户意图」，这里把 73 个 `Effect` 全部翻译成真实动作。
+//! `agents-ui` 只产出「用户意图」，这里把 96 个 `Effect` 全部翻译成真实动作。
 //! 每个分支只有两种合法结局：
 //!
 //! 1. **真的执行**（数据库、Git、PTY、ACP、runtime），并通过 `Msg` 把结果送回
@@ -13,12 +13,15 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use agents_acp::handoff::{handoff_checked, HandoffMode, HandoffOptions};
+use agents_acp::registry::InstallCommand;
 use agents_acp::{
-    AgentPreset, AuthorizedDirs, ForkOptions, McpServerConfig, PermissionOutcome, PromptPart,
-    SessionConfig,
+    AgentPreset, AuthorizedDirs, DistributionKind, ForkOptions, McpServerConfig, PermissionOutcome,
+    PromptPart, SessionConfig, Transcript,
 };
 use agents_db::{
-    Automation, McpServer, Message, MessageRole, RepoConnection, Session, Skill, SyncConfig, Todo,
+    Automation, McpServer, Message, MessageRole, RepoConnection, Session, SessionStatus, Skill,
+    SyncConfig, Todo, TodoStatus,
 };
 use agents_git::forge::{
     GitHubClient, GitLabClient, GiteaClient, IssueDraft, IssueFilter, MergeMethod, StateFilter,
@@ -77,6 +80,17 @@ pub async fn execute(services: &Services, context: &EffectContext, effect: Effec
         }
         Effect::CloseSession { id } => close_session(services, &id).await,
         Effect::ForkSession { id } => fork_session(services, &id).await,
+        Effect::ForkSessionAt {
+            session_id,
+            message_id,
+        } => fork_session_at(services, &session_id, &message_id).await,
+        Effect::HandoffSession {
+            session_id,
+            target_agent,
+        } => handoff_session(services, &session_id, &target_agent).await,
+        Effect::ExportConversation { session_id } => {
+            export_conversation(services, &session_id).await;
+        }
 
         // ── 对话 ──────────────────────────────────────────────────────
         Effect::SendPrompt {
@@ -164,6 +178,8 @@ pub async fn execute(services: &Services, context: &EffectContext, effect: Effec
         Effect::MergeTodo { id } => merge_todo(services, &id).await,
         Effect::CancelTodo { id } => cancel_todo(services, &id).await,
         Effect::DiscardTodo { id } => discard_todo(services, &id).await,
+        Effect::PauseTodo { id } => set_todo_paused(services, &id, true).await,
+        Effect::ResumeTodo { id } => set_todo_paused(services, &id, false).await,
 
         // ── 仓库面板 ──────────────────────────────────────────────────
         Effect::RefreshRepo { connection_id } => {
@@ -191,6 +207,7 @@ pub async fn execute(services: &Services, context: &EffectContext, effect: Effec
         // ── 终端 ──────────────────────────────────────────────────────
         Effect::NewTerminal => new_terminal(services, context).await,
         Effect::CloseTerminal { pane_id } => close_terminal(services, &pane_id).await,
+        Effect::ClearTerminal { pane_id } => clear_terminal(services, &pane_id).await,
         Effect::TerminalInput { pane_id, bytes } => {
             if let Err(error) = services.pty.write(&pane_id, &bytes) {
                 services
@@ -344,6 +361,8 @@ pub async fn execute(services: &Services, context: &EffectContext, effect: Effec
         } => create_custom_agent(services, &name, &command, &args, &env).await,
         Effect::RemoveCustomAgent { id } => remove_custom_agent(services, &id).await,
         Effect::TestCustomAgent { id } => test_custom_agent(services, &id).await,
+        Effect::InstallAgent { agent_id } => install_agent(services, &agent_id, false).await,
+        Effect::UpgradeAgent { agent_id } => install_agent(services, &agent_id, true).await,
 
         // ── 纯 UI ─────────────────────────────────────────────────────
         // 这两个动作 UI 已在 `handle` 里就地改完状态（打开/关闭设置页），
@@ -572,6 +591,11 @@ async fn create_session(services: &Services, workspace_id: &str, agent_id: &str)
 
 async fn close_session(services: &Services, id: &str) {
     services.acp.close(id).await;
+    // 用户关掉的是某条自动化的当前一轮：运行中标记也要一起解除，
+    // 否则该自动化会永远拒绝手动触发。
+    if services.end_automations_for_session(id) {
+        services.reload(ReloadWhat::Automations).await;
+    }
     services.worktrees.lock().ok().map(|mut map| map.remove(id));
     if let Some(tasks) = services.task_service() {
         tasks.cancel_by_session(id).await;
@@ -692,6 +716,370 @@ async fn fork_session(services: &Services, id: &str) {
     }
 }
 
+/// 分叉种子最多带多少条历史（超出只取最近的）。
+const FORK_SEED_MESSAGES: usize = 20;
+
+/// 以某条消息为界分叉：新会话只带这条及其之前的上下文。
+///
+/// 与 [`fork_session`] 的区别：那个是「复制整个会话」，这个是「回到某一刻」。
+/// 新会话的第一次发送会把被 Fork 的历史作为前置上下文拼进 prompt（只带一次），
+/// 这样目标 Agent 看到的是「截至分叉点的世界」，而不是源会话后来的发展。
+async fn fork_session_at(services: &Services, session_id: &str, message_id: &str) {
+    let session = match load_session(services, session_id).await {
+        Ok(session) => session,
+        Err(error) => {
+            services.error(error).await;
+            return;
+        }
+    };
+    let repos = services.repos.clone();
+    let parent = session.clone();
+    let anchor = message_id.to_string();
+    let prepared = crate::blocking(move || {
+        let rows = repos
+            .messages
+            .list_through(&parent.id, &anchor, 200)
+            .map_err(|error| error.to_string())?;
+        if rows.is_empty() {
+            return Err("分叉点不在当前会话里（或消息已被删除），请重新选择".to_string());
+        }
+        let now = agents_db::now_ms();
+        let child = Session {
+            id: agents_db::new_id(),
+            parent_session_id: Some(parent.id.clone()),
+            // 分支是数据库里的新会话，不继承源会话的外部历史文件（否则 Agent
+            // 一开会话就会把「分叉点之后」的内容也读进来，等于没分叉）。
+            external_path: None,
+            title: format!("分支：{}", parent.title),
+            status: SessionStatus::Idle,
+            created_at: now,
+            updated_at: now,
+            ..parent.clone()
+        };
+        repos
+            .sessions
+            .insert(&child)
+            .map_err(|error| error.to_string())?;
+        let mut copies = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let mut copy = row.clone();
+            copy.id = agents_db::new_id();
+            copy.session_id = child.id.clone();
+            copies.push(copy);
+        }
+        let count = copies.len();
+        repos
+            .messages
+            .insert_many(&copies)
+            .map_err(|error| error.to_string())?;
+        let seed = fork_seed(&rows);
+        Ok((child, count, seed))
+    })
+    .await;
+    match prepared {
+        Ok((child, count, seed)) => {
+            services.set_pending_seed(&child.id, seed);
+            services.reload(ReloadWhat::Sessions).await;
+            services
+                .notice(
+                    "success",
+                    "已在消息处分叉",
+                    format!("新会话带 {count} 条上下文；首次发送会作为前置上下文带上"),
+                )
+                .await;
+        }
+        Err(error) => services.error(format!("分叉会话失败：{error}")).await,
+    }
+}
+
+/// 分叉种子的字符预算：20 条满配消息可能有几百 KiB，前置上下文不能无上限。
+const FORK_SEED_CHARS: usize = 24_000;
+
+/// 把「截至分叉点」的历史压成一段纯文本前置上下文。
+///
+/// 从最近一条往前取，最多 [`FORK_SEED_MESSAGES`] 条、[`FORK_SEED_CHARS`] 字符；
+/// 超出预算的更早消息直接省略（种子是上下文，不是完整转录）。
+fn fork_seed(rows: &[Message]) -> String {
+    let start = rows.len().saturating_sub(FORK_SEED_MESSAGES);
+    let mut picked: Vec<String> = Vec::new();
+    let mut used = 0usize;
+    for row in rows[start..].iter().rev() {
+        let role = match row.role {
+            MessageRole::User => "用户",
+            MessageRole::Assistant => "助手",
+            MessageRole::System => "系统",
+            MessageRole::Tool => "工具",
+        };
+        let text = row.content_md.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let piece = format!("【{role}】\n{text}");
+        let size = piece.chars().count();
+        if used + size > FORK_SEED_CHARS && !picked.is_empty() {
+            break;
+        }
+        used += size;
+        picked.push(piece);
+    }
+    picked.reverse();
+    let mut out = String::from("以下是分叉点之前的对话记录（供你延续上下文，不要逐条复述）：\n");
+    for piece in picked {
+        out.push('\n');
+        out.push_str(&piece);
+        out.push('\n');
+    }
+    out
+}
+
+/// 把当前会话交给另一个 Agent：生成交接包，新建会话并把 prompt 作为首条消息。
+async fn handoff_session(services: &Services, session_id: &str, target_agent: &str) {
+    let session = match load_session(services, session_id).await {
+        Ok(session) => session,
+        Err(error) => {
+            services.error(error).await;
+            return;
+        }
+    };
+    let preset = match services.registry.require(target_agent) {
+        Ok(preset) => preset.clone(),
+        Err(error) => {
+            services
+                .error(format!("交接目标不可用：`{target_agent}`（{error}）"))
+                .await;
+            return;
+        }
+    };
+    let target = preset.id.clone();
+    let target_for_bundle = target.clone();
+    let target_name = preset.name.clone();
+    let repos = services.repos.clone();
+    let source = session.clone();
+    let prepared = crate::blocking(move || {
+        let total = repos
+            .messages
+            .count(&source.id)
+            .map_err(|error| error.to_string())?;
+        let offset = (total - 200).max(0);
+        let rows = repos
+            .messages
+            .list_page(&source.id, offset, 200)
+            .map_err(|error| error.to_string())?;
+        let transcript = Transcript::from_messages(
+            source.agent_id.clone(),
+            source.title.clone(),
+            rows.iter().map(|row| {
+                (
+                    row.role.as_str(),
+                    row.content_md.clone(),
+                    Some(row.created_at),
+                )
+            }),
+        );
+        let bundle = handoff_checked(
+            &transcript,
+            &target_for_bundle,
+            HandoffMode::Continue,
+            &HandoffOptions::default(),
+        )
+        .map_err(|error| error.to_string())?;
+        let now = agents_db::now_ms();
+        let child = Session {
+            id: agents_db::new_id(),
+            parent_session_id: Some(source.id.clone()),
+            agent_id: target_for_bundle.clone(),
+            // 交接会话只带 prompt 里的上下文，不挂源会话的外部历史文件。
+            external_path: None,
+            title: format!("交接：{}", source.title),
+            status: SessionStatus::Idle,
+            created_at: now,
+            updated_at: now,
+            ..source.clone()
+        };
+        repos
+            .sessions
+            .insert(&child)
+            .map_err(|error| error.to_string())?;
+        let mut first = Message::new(&child.id, MessageRole::User, bundle.prompt_md.clone());
+        first.created_at = now;
+        repos
+            .messages
+            .insert(&first)
+            .map_err(|error| error.to_string())?;
+        Ok((
+            child,
+            bundle.retained_messages,
+            bundle.dropped_messages,
+            bundle.prompt_chars(),
+        ))
+    })
+    .await;
+    match prepared {
+        Ok((child, retained, dropped, chars)) => {
+            services.reload(ReloadWhat::Sessions).await;
+            let message = format!(
+                "已将会话「{}」交给 {target_name}：保留 {retained} 条消息（省略 {dropped} 条），首条上下文 {chars} 字",
+                convert::truncate_chars(&session.title, 40)
+            );
+            services
+                .update(ViewUpdate::HandoffCreated {
+                    session_id: child.id.clone(),
+                    target_agent: target.clone(),
+                    message: message.clone(),
+                })
+                .await;
+            services.notice("success", "会话已交接", message).await;
+        }
+        Err(error) => services.error(format!("交接会话失败：{error}")).await,
+    }
+}
+
+/// 把一个会话导出成 Markdown 文件（`$CONFIG_DIR/exports/<标题>-<短 id>.md`）。
+async fn export_conversation(services: &Services, session_id: &str) {
+    let session = match load_session(services, session_id).await {
+        Ok(session) => session,
+        Err(error) => {
+            services.error(error).await;
+            return;
+        }
+    };
+    let repos = services.repos.clone();
+    let exports_dir = services.env.config_dir().join("exports");
+    let source = session.clone();
+    let prepared = crate::blocking(move || {
+        let total = repos
+            .messages
+            .count(&source.id)
+            .map_err(|error| error.to_string())?;
+        // 仓储单页上限是 `MAX_PAGE_LIMIT`（500），长会话必须分页读完，
+        // 否则「导出整个会话」会在第 501 条之后直接报分页错误。
+        let mut rows = Vec::new();
+        let mut offset = 0i64;
+        while offset < total {
+            let page = repos
+                .messages
+                .list_page(&source.id, offset, agents_db::MAX_PAGE_LIMIT)
+                .map_err(|error| error.to_string())?;
+            if page.is_empty() {
+                break;
+            }
+            offset += page.len() as i64;
+            rows.extend(page);
+        }
+        let markdown = conversation_markdown(&source, &rows);
+        std::fs::create_dir_all(&exports_dir)
+            .map_err(|error| format!("创建导出目录失败：{error}"))?;
+        let file_name = format!(
+            "{}-{}.md",
+            safe_file_stem(&source.title),
+            short_id(&source.id)
+        );
+        let path = exports_dir.join(file_name);
+        std::fs::write(&path, markdown.as_bytes())
+            .map_err(|error| format!("写入导出文件失败：{error}"))?;
+        Ok((path, rows.len()))
+    })
+    .await;
+    match prepared {
+        Ok((path, count)) => {
+            let path_text = path.to_string_lossy().to_string();
+            services
+                .update(ViewUpdate::ConversationExported {
+                    path: path_text.clone(),
+                    message: format!("已导出 {count} 条消息"),
+                })
+                .await;
+            services.notice("success", "会话已导出", path_text).await;
+        }
+        Err(error) => services.error(format!("导出会话失败：{error}")).await,
+    }
+}
+
+/// 会话 → Markdown（角色小节 + 折叠的思考过程 + 工具调用摘要）。
+fn conversation_markdown(session: &Session, rows: &[Message]) -> String {
+    let mut out = String::new();
+    out.push_str("# ");
+    out.push_str(if session.title.trim().is_empty() {
+        "未命名会话"
+    } else {
+        session.title.trim()
+    });
+    out.push_str("\n\n- 会话 id：`");
+    out.push_str(&session.id);
+    out.push_str("`\n- Agent：`");
+    out.push_str(&session.agent_id);
+    out.push_str("`\n- 导出时间：");
+    out.push_str(&chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string());
+    out.push_str("\n\n");
+    for row in rows {
+        let role = match row.role {
+            MessageRole::User => "用户",
+            MessageRole::Assistant => "助手",
+            MessageRole::System => "系统",
+            MessageRole::Tool => "工具",
+        };
+        out.push_str("## ");
+        out.push_str(role);
+        out.push_str("\n\n");
+        if !row.content_md.trim().is_empty() {
+            out.push_str(row.content_md.trim_end());
+            out.push_str("\n\n");
+        }
+        if let Some(thinking) = row
+            .thinking_md
+            .as_deref()
+            .filter(|text| !text.trim().is_empty())
+        {
+            out.push_str("<details><summary>思考过程</summary>\n\n");
+            out.push_str(thinking.trim_end());
+            out.push_str("\n\n</details>\n\n");
+        }
+        let tools = convert::parse_tool_calls(row.tool_calls_json.as_deref());
+        if !tools.is_empty() {
+            out.push_str("**工具调用**\n\n");
+            for tool in tools {
+                out.push_str("- ");
+                out.push_str(&tool.name);
+                out.push('（');
+                out.push_str(tool.status.label());
+                out.push_str("）：");
+                out.push_str(&tool.summary);
+                out.push('\n');
+            }
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// 文件名安全化：去掉路径分隔符与控制字符，长度不超过 40 个字符。
+fn safe_file_stem(title: &str) -> String {
+    let mut out = String::new();
+    for ch in title.chars() {
+        let safe = !ch.is_control()
+            && !matches!(
+                ch,
+                '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\u{0}'
+            );
+        out.push(if safe { ch } else { '_' });
+        if out.chars().count() >= 40 {
+            break;
+        }
+    }
+    let trimmed = out.trim().trim_matches('.').trim();
+    if trimmed.is_empty() {
+        "会话".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// 会话 id 的短形式（取末尾 8 个字符，稳定且不会撞长标题）。
+fn short_id(id: &str) -> String {
+    let count = id.chars().count();
+    id.chars().skip(count.saturating_sub(8)).collect()
+}
+
 // ═══════════════════════════════════════════════════════════════════════════
 // 对话
 // ═══════════════════════════════════════════════════════════════════════════
@@ -742,7 +1130,7 @@ async fn send_prompt(
             return false;
         }
     };
-    let prompt_text = with_attachments(text, attachments);
+    let mut prompt_text = with_attachments(text, attachments);
     let model_owned = model.to_string();
     let reasoning_owned = reasoning.to_string();
     let mode_owned = mode.to_string();
@@ -833,6 +1221,11 @@ async fn send_prompt(
             return false;
         }
     };
+    // 分叉会话的第一次发送：把「截至分叉点」的历史作为前置上下文拼进去。
+    // 到这里客户端已经起来了，取走种子的失败面最小；取走即消费，第二次不再带。
+    if let Some(seed) = services.take_pending_seed(session_id) {
+        prompt_text = format!("{seed}\n\n---\n\n{prompt_text}");
+    }
     let svc = services.clone();
     let sid = session_id.to_string();
     tokio::spawn(async move {
@@ -1995,6 +2388,84 @@ async fn merge_todo(services: &Services, id: &str) {
     }
 }
 
+/// 暂停 / 继续一条待办。
+///
+/// 暂停只是「不再往下跑」：worktree、改动、排队位置都保留。运行中的任务不能
+/// 直接暂停 —— 它的回合还在写文件，先取消再暂停才不会把半截产物当成品。
+async fn set_todo_paused(services: &Services, id: &str, paused: bool) {
+    let action = if paused { "暂停" } else { "继续" };
+    let repos = services.repos.clone();
+    let target = id.to_string();
+    let result = crate::blocking(move || {
+        let todo = repos
+            .todos
+            .get(&target)
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| format!("待办 {target} 不存在"))?;
+        if paused && todo.status == TodoStatus::Running {
+            return Err("运行中的任务请先取消，再暂停".to_string());
+        }
+        let next = if paused {
+            TodoStatus::Paused
+        } else {
+            TodoStatus::Queued
+        };
+        repos
+            .todos
+            .transition(&target, next)
+            .map_err(|error| error.to_string())?;
+        Ok(())
+    })
+    .await;
+    match result {
+        Ok(()) => {
+            services.reload(ReloadWhat::Todos).await;
+            services
+                .notice(
+                    "info",
+                    format!("待办已{action}"),
+                    convert::truncate_chars(id, 40),
+                )
+                .await;
+        }
+        Err(error) => services.error(format!("{action}待办失败：{error}")).await,
+    }
+}
+
+/// 启动恢复：把上次进程留下的 `running` 任务退回 `queued`。
+///
+/// 返回被恢复的条数。>0 时推一次待办列表并给用户一条通知 —— 任务「自己从执行中
+/// 变回排队」如果没有说明，看起来像状态错乱。
+pub async fn recover_interrupted_todos(services: &Services) -> usize {
+    let repos = services.repos.clone();
+    let result = crate::blocking(move || {
+        repos
+            .todos
+            .requeue_running()
+            .map_err(|error| error.to_string())
+    })
+    .await;
+    match result {
+        Ok(0) => 0,
+        Ok(count) => {
+            eprintln!("melody.agents：启动恢复：{count} 个中断任务已从 running 退回 queued");
+            services.reload(ReloadWhat::Todos).await;
+            services
+                .notice(
+                    "warning",
+                    format!("已恢复 {count} 个中断任务"),
+                    "上次退出时处于运行中的任务已退回排队",
+                )
+                .await;
+            count
+        }
+        Err(error) => {
+            eprintln!("melody.agents：启动恢复中断任务失败：{error}");
+            0
+        }
+    }
+}
+
 async fn cancel_todo(services: &Services, id: &str) {
     let repos = services.repos.clone();
     let target = id.to_string();
@@ -2501,6 +2972,18 @@ async fn close_terminal(services: &Services, pane_id: &str) {
         .await;
 }
 
+/// 清空一个运行中的终端（写 Ctrl+L，不结束进程、不重置退出码）。
+async fn clear_terminal(services: &Services, pane_id: &str) {
+    if services.pty.clear(pane_id) {
+        return;
+    }
+    services
+        .error(format!(
+            "终端 {pane_id} 不在运行中，无法清屏（进程已退出或 pane 不存在）"
+        ))
+        .await;
+}
+
 // ═══════════════════════════════════════════════════════════════════════════
 // 备份 / 同步
 // ═══════════════════════════════════════════════════════════════════════════
@@ -2986,7 +3469,13 @@ async fn run_automation_now(services: &Services, id: &str) {
         }
     };
     // 与 cron 到点走同一条路径：建会话、发 prompt、mark_run。
-    run_automation(services, &automation).await;
+    // 运行中再点一次必须拒绝：两次手动触发会在同一份工作区里并行跑两遍提示词。
+    if matches!(
+        run_automation(services, &automation).await,
+        AutomationDispatch::AlreadyRunning
+    ) {
+        services.error("该自动化正在运行，请等待当前一轮结束").await;
+    }
     services.reload(ReloadWhat::Automations).await;
 }
 
@@ -4598,38 +5087,17 @@ pub async fn push_custom_agents(services: &Services) {
         if custom_ids.contains(&preset.id) {
             continue;
         }
-        items.push(agents_ui::CustomAgentVm {
-            id: preset.id.clone(),
-            name: preset.name.clone(),
-            command: preset.command.clone(),
-            args: preset.args.join(" "),
-            env: String::new(),
-            builtin: true,
-        });
+        let status = services.agent_status(&preset.id);
+        items.push(convert::builtin_agent_vm(preset, status.as_ref()));
     }
     for row in &rows {
-        let args: Vec<String> = row
-            .args_json
-            .as_deref()
-            .and_then(|text| serde_json::from_str(text).ok())
-            .unwrap_or_default();
-        let env: std::collections::BTreeMap<String, String> = row
-            .env_json
-            .as_deref()
-            .and_then(|text| serde_json::from_str(text).ok())
-            .unwrap_or_default();
-        items.push(agents_ui::CustomAgentVm {
-            id: row.id.clone(),
-            name: row.name.clone(),
-            command: row.command.clone(),
-            args: args.join(" "),
-            env: env
-                .iter()
-                .map(|(key, value)| format!("{key}={value}"))
-                .collect::<Vec<_>>()
-                .join("\n"),
-            builtin: false,
-        });
+        let preset = crate::adapters::preset_from_custom_row(row).ok();
+        let status = services.agent_status(&row.id);
+        items.push(convert::custom_agent_vm(
+            row,
+            preset.as_ref(),
+            status.as_ref(),
+        ));
     }
     services.update(ViewUpdate::CustomAgents { items }).await;
 }
@@ -4863,6 +5331,231 @@ async fn test_custom_agent(services: &Services, id: &str) {
     push_custom_agents(services).await;
 }
 
+/// 安装命令的超时与输出尾部上限。
+const AGENT_INSTALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+const AGENT_INSTALL_TAIL: usize = 8 * 1024;
+/// 安装完成后的版本探测超时。
+const AGENT_VERSION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// 安装 / 升级一个 Agent。
+///
+/// - 内置预设走 `install_command()`（npx / uvx 会真正下载，二进制没有通用安装器）；
+/// - 自定义 Agent 从数据库回读配置；命令还没进注册表也能装（不必重启）；
+/// - 原生二进制只做「在不在 + 版本」确认，不把 Agent 自己当安装器启动。
+async fn install_agent(services: &Services, agent_id: &str, upgrade: bool) {
+    let preset = match resolve_agent_preset(services, agent_id).await {
+        Ok(preset) => preset,
+        Err(error) => {
+            services.error(error).await;
+            return;
+        }
+    };
+    install_preset(services, &preset, upgrade).await;
+}
+
+/// 对一个已解析的预设执行安装 / 升级（拆出来便于单测注入合成预设）。
+async fn install_preset(services: &Services, preset: &AgentPreset, upgrade: bool) {
+    let action = if upgrade { "升级" } else { "安装" };
+    let name = preset.name.clone();
+    let capabilities = preset.capabilities_summary();
+    // 原生二进制没有通用安装器：绝不能把 Agent 自己当安装器启动（那会拉起
+    // 一个交互式 CLI 挂到超时）。已装好就只做「确认 + 版本探测」，没装就提示下载。
+    if matches!(preset.distribution.kind, DistributionKind::Binary) {
+        if preset.is_installed() {
+            let probe = preset.clone();
+            let version = crate::blocking(move || Ok(probe.detect_version(AGENT_VERSION_TIMEOUT)))
+                .await
+                .unwrap_or(None);
+            let suffix = if upgrade {
+                "；原生二进制不支持自动升级，如需更新请从官网下载"
+            } else {
+                ""
+            };
+            let message = match &version {
+                Some(version) => format!("{name} 已在本机（版本 {version}）{suffix}"),
+                None => format!("{name} 已在本机（版本未知）{suffix}"),
+            };
+            push_install_status(services, preset, true, version, capabilities, message).await;
+        } else {
+            let hint = if preset.website.trim().is_empty() {
+                preset.docs_url.trim()
+            } else {
+                preset.website.trim()
+            };
+            let hint = if hint.is_empty() {
+                String::new()
+            } else {
+                format!("，请从 {hint} 下载安装后重试")
+            };
+            push_install_status(
+                services,
+                preset,
+                false,
+                None,
+                capabilities,
+                format!("{name}：原生二进制不支持自动{action}{hint}"),
+            )
+            .await;
+        }
+        return;
+    }
+    let Some(command) = preset.install_command() else {
+        push_install_status(
+            services,
+            preset,
+            false,
+            None,
+            capabilities,
+            format!("{name}：该 Agent 不支持自动{action}（没有可用的分发包）"),
+        )
+        .await;
+        return;
+    };
+    match run_install_command(services, &command, &preset.env).await {
+        Ok(()) => {
+            let probe = preset.clone();
+            let version = crate::blocking(move || Ok(probe.detect_version(AGENT_VERSION_TIMEOUT)))
+                .await
+                .unwrap_or(None);
+            let message = match &version {
+                Some(version) => format!("{name} 已{action}（版本 {version}）"),
+                None => format!("{name} 已{action}（版本未知）"),
+            };
+            push_install_status(services, preset, true, version, capabilities, message).await;
+        }
+        Err(error) => {
+            push_install_status(
+                services,
+                preset,
+                false,
+                None,
+                capabilities,
+                format!("{name} {action}失败：{error}"),
+            )
+            .await;
+        }
+    }
+}
+
+/// 推一次安装结果：写缓存 → 推 UI → 刷新预设列表。
+///
+/// 先写缓存再刷新列表：`push_custom_agents` 从缓存读版本，顺序反了会先推一份
+/// 「安装成功但版本为空」的列表，紧接着再推一份完整的，UI 会闪一下。
+async fn push_install_status(
+    services: &Services,
+    preset: &AgentPreset,
+    installed: bool,
+    version: Option<String>,
+    capabilities: Vec<String>,
+    message: String,
+) {
+    services.set_agent_status(
+        &preset.id,
+        crate::bus::AgentStatus {
+            installed,
+            version: version.clone(),
+            capabilities: capabilities.clone(),
+        },
+    );
+    services
+        .update(ViewUpdate::AgentInstallStatus {
+            agent_id: preset.id.clone(),
+            installed,
+            version,
+            capabilities,
+            message,
+        })
+        .await;
+    push_custom_agents(services).await;
+}
+
+/// 按 id 找 Agent 预设：注册表优先，其次数据库里的自定义 Agent。
+async fn resolve_agent_preset(services: &Services, agent_id: &str) -> Result<AgentPreset, String> {
+    if let Some(preset) = services.registry.resolve(agent_id) {
+        return Ok(preset.clone());
+    }
+    let target = agent_id.to_string();
+    let repos = services.repos.clone();
+    let row = crate::blocking(move || {
+        repos
+            .custom_agents
+            .get(&target)
+            .map_err(|error| error.to_string())
+    })
+    .await?;
+    match row {
+        Some(row) => crate::adapters::preset_from_custom_row(&row)
+            .map_err(|error| format!("Agent `{agent_id}` 的配置无效：{error}")),
+        None => Err(format!("Agent `{agent_id}` 不存在")),
+    }
+}
+
+/// 真正跑安装命令：5 分钟超时、捕获 stdout/stderr 尾部 8 KiB、丢弃即杀进程。
+async fn run_install_command(
+    services: &Services,
+    command: &InstallCommand,
+    env: &std::collections::BTreeMap<String, String>,
+) -> Result<(), String> {
+    use std::process::Stdio;
+    let display = command.display();
+    let mut process = tokio::process::Command::new(&command.program);
+    process
+        .args(&command.args)
+        .current_dir(services.env.config_dir())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        // 超时后 future 被丢弃时把子进程一起杀掉，避免留下挂着的包管理器。
+        .kill_on_drop(true);
+    for (key, value) in env {
+        process.env(key, value);
+    }
+    let child = process.spawn().map_err(|error| {
+        format!("无法启动安装命令 `{display}`：{error}。请确认对应的包管理器已经在 PATH 上")
+    })?;
+    let output = match tokio::time::timeout(AGENT_INSTALL_TIMEOUT, child.wait_with_output()).await {
+        Ok(Ok(output)) => output,
+        Ok(Err(error)) => return Err(format!("等待安装命令 `{display}` 失败：{error}")),
+        Err(_) => {
+            return Err(format!(
+                "安装命令 `{display}` 超过 {} 分钟没有结束，已终止",
+                AGENT_INSTALL_TIMEOUT.as_secs() / 60
+            ))
+        }
+    };
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = tail_text(&output.stderr, AGENT_INSTALL_TAIL);
+    let stdout = tail_text(&output.stdout, AGENT_INSTALL_TAIL);
+    let detail = if stderr.trim().is_empty() {
+        stdout
+    } else {
+        stderr
+    };
+    let mut message = format!("安装命令 `{display}` 退出码 {:?}", output.status.code());
+    if !detail.trim().is_empty() {
+        message.push_str("，输出尾部：\n");
+        message.push_str(detail.trim_end());
+    }
+    Err(message)
+}
+
+/// 取字节流的尾部（按 UTF-8 字符边界，最多 `limit` 字节），前面加省略号。
+fn tail_text(bytes: &[u8], limit: usize) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    if text.len() <= limit {
+        return text.to_string();
+    }
+    let mut start = text.len() - limit;
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    let mut out = String::from("…");
+    out.push_str(&text[start..]);
+    out
+}
+
 async fn refresh(services: &Services, what: &str) {
     match what {
         "board" => {
@@ -5054,8 +5747,40 @@ fn forge_client(connection: &RepoConnection) -> Result<Box<dyn agents_git::Forge
 // 自动化运行入口（cron 调度器复用）
 // ═══════════════════════════════════════════════════════════════════════════
 
+/// 一次自动化触发的结果（手动与 cron 共用）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutomationDispatch {
+    /// 本轮已派发出去（是否成功见运行历史）。
+    Started,
+    /// 派发失败（工作区/提示词/会话/Agent 起不来）。
+    Failed,
+    /// 该自动化正在运行，本次没有派发。
+    AlreadyRunning,
+}
+
 /// 一条自动化到点：创建会话并把 `composer_json.prompt` 发出去。
-pub async fn run_automation(services: &Services, automation: &Automation) {
+///
+/// 运行中标记的生命周期分两段：
+/// 1. 从本次调用开始到派发结束（`AlreadyRunning` 靠它拦住并发触发）；
+/// 2. 派发成功后绑定到新会话，直到该会话的回合结束（`finish_turn` 清理）——
+///    「Agent 还在干活」期间再点一次，同样应该在 UI 上被禁用。
+pub async fn run_automation(services: &Services, automation: &Automation) -> AutomationDispatch {
+    if !services.try_begin_automation(&automation.id) {
+        return AutomationDispatch::AlreadyRunning;
+    }
+    services.reload(ReloadWhat::Automations).await;
+    let started = run_automation_inner(services, automation).await;
+    if !started {
+        // 派发失败：本次运行结束，别把自动化永远钉在「运行中」。
+        services.end_automation(&automation.id);
+        services.reload(ReloadWhat::Automations).await;
+        return AutomationDispatch::Failed;
+    }
+    AutomationDispatch::Started
+}
+
+/// 真正的派发逻辑（调用方已持有运行中标记）。
+async fn run_automation_inner(services: &Services, automation: &Automation) -> bool {
     // 先落一条「进行中」的运行记录：即便后面某一步失败（工作区没了、提示词
     // 为空、会话建不出来），历史里也要留下这次触发的痕迹与原因。
     let run = agents_db::AutomationRun::new_running(automation.id.clone());
@@ -5087,7 +5812,7 @@ pub async fn run_automation(services: &Services, automation: &Automation) {
         .ok()
     else {
         fail(format!("工作区不存在：{}", automation.workspace_id)).await;
-        return;
+        return false;
     };
     let composer = automation
         .composer_json
@@ -5101,7 +5826,7 @@ pub async fn run_automation(services: &Services, automation: &Automation) {
         .to_string();
     if prompt.trim().is_empty() {
         fail("composer_json 里没有 prompt".to_string()).await;
-        return;
+        return false;
     }
     let agent = composer
         .get("agent")
@@ -5120,8 +5845,10 @@ pub async fn run_automation(services: &Services, automation: &Automation) {
     .await;
     if let Err(error) = inserted {
         fail(format!("创建会话失败：{error}")).await;
-        return;
+        return false;
     }
+    // 把「运行中」绑定到这次创建的会话：回合结束（`finish_turn`）才会解除。
+    services.bind_automation_session(&automation.id, &session.id);
     // 把会话 id 回填进运行记录：历史里能直接定位「这次触发起的是哪个会话」。
     let repos = services.repos.clone();
     let run_for_session = run_id.clone();
@@ -5174,6 +5901,7 @@ pub async fn run_automation(services: &Services, automation: &Automation) {
         format!("会话 {} 没能启动 Agent（详见会话里的错误消息）", session.id)
     };
     finish_automation_run(services, automation, &run_id, started, &summary).await;
+    started
 }
 
 /// 结束一次自动化运行：更新历史、`automations.last_status`、通知帧。
@@ -5556,6 +6284,32 @@ pub fn effect_inventory() -> Vec<Effect> {
         Effect::RestoreBackup {
             path: "/tmp/backup.mab".to_string(),
         },
+        Effect::HandoffSession {
+            session_id: "s".to_string(),
+            target_agent: "codex".to_string(),
+        },
+        Effect::InstallAgent {
+            agent_id: "claude-code".to_string(),
+        },
+        Effect::UpgradeAgent {
+            agent_id: "claude-code".to_string(),
+        },
+        Effect::ForkSessionAt {
+            session_id: "s".to_string(),
+            message_id: "m".to_string(),
+        },
+        Effect::ExportConversation {
+            session_id: "s".to_string(),
+        },
+        Effect::PauseTodo {
+            id: "t".to_string(),
+        },
+        Effect::ResumeTodo {
+            id: "t".to_string(),
+        },
+        Effect::ClearTerminal {
+            pane_id: "term-1".to_string(),
+        },
     ]
 }
 
@@ -5568,9 +6322,10 @@ mod tests {
         // 55 个 P0 变体 + UI V2 的 18 个（历史导入 / 脚手架 / Office / 浏览器 4 个
         // / 自动化 CRUD 4 个 / 仓库连接 3 个 / 分页 / 委托 3 个）+ UI P1 的 15 个
         // （多标签 3 / 分支 3 / 丢弃待办 / 自动化历史 / 看板列数 / Office 切表与
-        // 系统打开 2 / 自定义 Agent 3 / 备份恢复）。
+        // 系统打开 2 / 自定义 Agent 3 / 备份恢复）+ R4 的 8 个（交接 / 安装 /
+        // 升级 / 消息处分叉 / 导出 / 暂停 / 继续 / 清屏）。
         // 以源码为真源钉住数量：新增变体时 `execute` 的穷尽 match 会先编译失败。
-        assert_eq!(effect_inventory().len(), 88);
+        assert_eq!(effect_inventory().len(), 96);
     }
 
     #[test]
@@ -7644,15 +8399,17 @@ mod p1_tests {
     fn automation_vm_carries_prompt_and_next_run() -> TestResult {
         let row = agents_db::Automation::new("w", "九点", "0 9 * * *");
         let next = automation_next_run(&row, agents_db::now_ms())?;
-        let vm = convert::automation_vm(&row, next);
+        let vm = convert::automation_vm(&row, next, false);
         assert_eq!(vm.cron, "0 9 * * *");
         assert!(vm.prompt.is_none(), "空 composer 时 prompt 为空");
         assert!(vm.next_run_at.is_some(), "启用的自动化要有下次运行时间");
+        assert!(!vm.running, "没在运行时 running 必须是 false");
 
         let mut row = row;
         row.composer_json = Some(serde_json::json!({"prompt": "整理日志"}).to_string());
-        let vm = convert::automation_vm(&row, None);
+        let vm = convert::automation_vm(&row, None, true);
         assert_eq!(vm.prompt.as_deref(), Some("整理日志"));
+        assert!(vm.running, "运行中的自动化要带上 running 标记");
         Ok(())
     }
 
@@ -8224,5 +8981,682 @@ mod p1_tests {
         let note = crate::app::unpriced_note(&[priced, unpriced]);
         assert!(note.contains("未定价"), "{note}");
         assert!(note.contains("mystery-model"), "要点名：{note}");
+    }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// R4：交接 / 安装 / 分叉 / 导出 / 暂停恢复 / 清屏 / 自动化互斥
+// ═══════════════════════════════════════════════════════════════════════════
+
+#[cfg(test)]
+mod r4_tests {
+    use super::*;
+    use crate::test_support::TestRig;
+    use agents_db::Workspace;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    fn context(rig: &TestRig) -> EffectContext {
+        EffectContext {
+            settings: crate::settings::Settings::default(),
+            authorized_dirs: vec![rig.authorized.path().to_path_buf()],
+            workspace_id: None,
+            workspace_root: None,
+            active_session: None,
+        }
+    }
+
+    fn errors(updates: &[ViewUpdate]) -> String {
+        updates
+            .iter()
+            .filter_map(|update| match update {
+                ViewUpdate::Error { message } => Some(message.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn seed_session(rig: &TestRig, title: &str) -> Result<(Workspace, Session), String> {
+        // 每个会话一个独立工作区目录：`workspaces.root_path` 是唯一的。
+        let root = rig.authorized_subdir(title)?;
+        let workspace = rig.add_workspace_blocking(title, &root)?;
+        let session = Session::new(&workspace.id, "claude-code", title);
+        rig.services
+            .repos
+            .sessions
+            .insert(&session)
+            .map_err(|error| error.to_string())?;
+        Ok((workspace, session))
+    }
+
+    fn push_message(
+        rig: &TestRig,
+        session: &Session,
+        role: MessageRole,
+        content: &str,
+        at: i64,
+    ) -> Result<Message, String> {
+        let mut message = Message::new(&session.id, role, content);
+        message.created_at = at;
+        rig.services
+            .repos
+            .messages
+            .insert(&message)
+            .map_err(|error| error.to_string())?;
+        Ok(message)
+    }
+
+    fn handoff_status(updates: &[ViewUpdate]) -> Option<(String, String, String)> {
+        updates.iter().find_map(|update| match update {
+            ViewUpdate::HandoffCreated {
+                session_id,
+                target_agent,
+                message,
+            } => Some((session_id.clone(), target_agent.clone(), message.clone())),
+            _ => None,
+        })
+    }
+
+    /// 安装结果五元组（id / installed / version / capabilities / message）。
+    type InstallStatus = (String, bool, Option<String>, Vec<String>, String);
+
+    fn install_status(updates: &[ViewUpdate]) -> Vec<InstallStatus> {
+        updates
+            .iter()
+            .filter_map(|update| match update {
+                ViewUpdate::AgentInstallStatus {
+                    agent_id,
+                    installed,
+                    version,
+                    capabilities,
+                    message,
+                } => Some((
+                    agent_id.clone(),
+                    *installed,
+                    version.clone(),
+                    capabilities.clone(),
+                    message.clone(),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn handoff_creates_a_session_with_the_context_prompt() -> TestResult {
+        let mut rig = TestRig::new()?;
+        let (_workspace, source) = seed_session(&rig, "源会话")?;
+        push_message(&rig, &source, MessageRole::User, "先做 A", 1_000)?;
+        push_message(&rig, &source, MessageRole::Assistant, "A 已做", 2_000)?;
+
+        handoff_session(&rig.services, &source.id, "codex").await;
+        let bus_messages = rig.messages();
+        let updates: Vec<ViewUpdate> = bus_messages
+            .iter()
+            .filter_map(|message| match message {
+                Msg::Update(update) => Some(update.clone()),
+                _ => None,
+            })
+            .collect();
+        let (child_id, target, message) = handoff_status(&updates).ok_or("没有 HandoffCreated")?;
+        assert_eq!(target, "codex");
+        assert!(message.contains("保留"), "{message}");
+
+        let child = rig
+            .services
+            .repos
+            .sessions
+            .get(&child_id)?
+            .ok_or("交接会话没有落库")?;
+        assert_eq!(child.parent_session_id.as_deref(), Some(source.id.as_str()));
+        assert_eq!(child.agent_id, "codex");
+        assert!(child.title.starts_with("交接："), "{}", child.title);
+        assert_eq!(child.workspace_id, source.workspace_id);
+
+        let messages = rig.services.repos.messages.list_page(&child.id, 0, 10)?;
+        assert_eq!(messages.len(), 1, "交接会话应只有一条上下文消息");
+        assert_eq!(messages[0].role, MessageRole::User);
+        assert!(
+            messages[0].content_md.contains("会话交接"),
+            "首条必须是交接 prompt：{}",
+            messages[0].content_md
+        );
+        assert!(messages[0].content_md.contains("先做 A"));
+        assert!(
+            bus_messages
+                .iter()
+                .any(|message| matches!(message, Msg::Reload(ReloadWhat::Sessions))),
+            "交接后要刷新会话列表"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn handoff_refuses_empty_sources_and_unknown_targets() -> TestResult {
+        let mut rig = TestRig::new()?;
+        let (_workspace, source) = seed_session(&rig, "空的")?;
+
+        handoff_session(&rig.services, &source.id, "codex").await;
+        let updates = rig.updates();
+        assert!(
+            errors(&updates).contains("没有可交接的消息"),
+            "{}",
+            errors(&updates)
+        );
+
+        push_message(&rig, &source, MessageRole::User, "有内容了", 1_000)?;
+        handoff_session(&rig.services, &source.id, "no-such-agent").await;
+        let updates = rig.updates();
+        assert!(
+            errors(&updates).contains("交接目标不可用"),
+            "{}",
+            errors(&updates)
+        );
+        assert_eq!(
+            rig.services.repos.sessions.count()?,
+            1,
+            "失败的交接不能留下半个会话"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fork_at_copies_the_window_and_seeds_only_the_first_prompt() -> TestResult {
+        let rig = TestRig::new()?;
+        let (workspace, source) = seed_session(&rig, "主线")?;
+        let first = push_message(&rig, &source, MessageRole::User, "第 1 条", 1_000)?;
+        let second = push_message(&rig, &source, MessageRole::User, "第 2 条", 2_000)?;
+        push_message(&rig, &source, MessageRole::User, "第 3 条", 3_000)?;
+
+        fork_session_at(&rig.services, &source.id, &second.id).await;
+        let children: Vec<Session> = rig
+            .services
+            .repos
+            .sessions
+            .list_by_workspace(&workspace.id, 0, 10)?
+            .into_iter()
+            .filter(|session| session.parent_session_id.as_deref() == Some(source.id.as_str()))
+            .collect();
+        assert_eq!(children.len(), 1, "分叉只建一个会话");
+        let child = &children[0];
+        assert!(child.title.starts_with("分支："), "{}", child.title);
+        assert_eq!(child.agent_id, source.agent_id);
+
+        let copies = rig.services.repos.messages.list_page(&child.id, 0, 10)?;
+        assert_eq!(copies.len(), 2, "只复制截至分叉点的两条");
+        assert_eq!(copies[0].content_md, "第 1 条");
+        assert_eq!(copies[1].content_md, "第 2 条");
+        assert_ne!(copies[0].id, first.id, "复制品必须是新 id");
+        assert!(copies.iter().all(|message| message.session_id == child.id));
+
+        let seed = rig
+            .services
+            .take_pending_seed(&child.id)
+            .ok_or("缺少分叉种子")?;
+        assert!(
+            seed.contains("第 1 条") && seed.contains("第 2 条"),
+            "{seed}"
+        );
+        assert!(!seed.contains("第 3 条"), "分叉点之后的消息不能进种子");
+        assert!(
+            rig.services.take_pending_seed(&child.id).is_none(),
+            "种子只能消费一次"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fork_at_refuses_a_message_from_another_session() -> TestResult {
+        let mut rig = TestRig::new()?;
+        let (_workspace, source) = seed_session(&rig, "源")?;
+        let (_other_workspace, other) = seed_session(&rig, "别的会话")?;
+        let foreign = push_message(&rig, &other, MessageRole::User, "别人的消息", 1_000)?;
+
+        fork_session_at(&rig.services, &source.id, &foreign.id).await;
+        let updates = rig.updates();
+        assert!(
+            errors(&updates).contains("分叉点不在当前会话里"),
+            "{}",
+            errors(&updates)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn export_writes_markdown_with_roles_thinking_and_tools() -> TestResult {
+        let mut rig = TestRig::new()?;
+        let (_workspace, session) = seed_session(&rig, "导出测试")?;
+        push_message(&rig, &session, MessageRole::User, "帮我看下", 1_000)?;
+        let mut assistant = Message::new(&session.id, MessageRole::Assistant, "看过了");
+        assistant.created_at = 2_000;
+        assistant.thinking_md = Some("先读文件".to_string());
+        assistant.tool_calls_json = Some(
+            serde_json::json!([
+                {"id": "t1", "name": "read_file", "status": "success", "summary": "src/main.rs"}
+            ])
+            .to_string(),
+        );
+        rig.services.repos.messages.insert(&assistant)?;
+
+        export_conversation(&rig.services, &session.id).await;
+        let updates = rig.updates();
+        let path = updates
+            .iter()
+            .find_map(|update| match update {
+                ViewUpdate::ConversationExported { path, .. } => Some(path.clone()),
+                _ => None,
+            })
+            .ok_or("没有 ConversationExported")?;
+        assert!(
+            path.starts_with(&rig.services.env.config_dir().to_string_lossy().to_string()),
+            "{path}"
+        );
+        assert!(path.ends_with(".md"), "{path}");
+        let text = std::fs::read_to_string(&path)?;
+        assert!(text.contains("# 导出测试"), "{text}");
+        assert!(text.contains("## 用户") && text.contains("## 助手"));
+        assert!(text.contains("帮我看下"));
+        assert!(text.contains("<details><summary>思考过程</summary>"));
+        assert!(text.contains("先读文件"));
+        assert!(text.contains("read_file") && text.contains("src/main.rs"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn export_pages_through_long_sessions() -> TestResult {
+        let mut rig = TestRig::new()?;
+        let (_workspace, session) = seed_session(&rig, "超长导出")?;
+        let rows: Vec<Message> = (0..505)
+            .map(|index| {
+                let mut message =
+                    Message::new(&session.id, MessageRole::User, format!("第 {index} 条"));
+                message.created_at = 1_000 + index;
+                message
+            })
+            .collect();
+        rig.services.repos.messages.insert_many(&rows)?;
+
+        export_conversation(&rig.services, &session.id).await;
+        let updates = rig.updates();
+        let (path, message) = updates
+            .iter()
+            .find_map(|update| match update {
+                ViewUpdate::ConversationExported { path, message } => {
+                    Some((path.clone(), message.clone()))
+                }
+                _ => None,
+            })
+            .ok_or("没有 ConversationExported")?;
+        assert!(
+            message.contains("505"),
+            "仓储单页 500，长会话必须分页读完：{message}"
+        );
+        let text = std::fs::read_to_string(path)?;
+        assert!(text.contains("第 504 条"), "最后一条必须被导出");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pause_and_resume_move_the_todo_between_queued_and_paused() -> TestResult {
+        let mut rig = TestRig::new()?;
+        let workspace = rig.add_workspace_blocking("待办", rig.authorized.path())?;
+        let todo = Todo::new(&workspace.id, "可暂停");
+        rig.services.repos.todos.insert(&todo)?;
+
+        set_todo_paused(&rig.services, &todo.id, true).await;
+        assert_eq!(
+            rig.services
+                .repos
+                .todos
+                .get(&todo.id)?
+                .map(|row| row.status),
+            Some(TodoStatus::Paused)
+        );
+        assert!(
+            rig.messages()
+                .iter()
+                .any(|message| matches!(message, Msg::Reload(ReloadWhat::Todos))),
+            "暂停后要刷新待办列表"
+        );
+
+        set_todo_paused(&rig.services, &todo.id, false).await;
+        assert_eq!(
+            rig.services
+                .repos
+                .todos
+                .get(&todo.id)?
+                .map(|row| row.status),
+            Some(TodoStatus::Queued)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pausing_a_running_todo_is_refused() -> TestResult {
+        let mut rig = TestRig::new()?;
+        let workspace = rig.add_workspace_blocking("待办", rig.authorized.path())?;
+        let todo = Todo::new(&workspace.id, "正在跑");
+        rig.services.repos.todos.insert(&todo)?;
+        rig.services
+            .repos
+            .todos
+            .transition(&todo.id, TodoStatus::Running)?;
+
+        set_todo_paused(&rig.services, &todo.id, true).await;
+        let updates = rig.updates();
+        assert!(
+            errors(&updates).contains("请先取消"),
+            "{}",
+            errors(&updates)
+        );
+        assert_eq!(
+            rig.services
+                .repos
+                .todos
+                .get(&todo.id)?
+                .map(|row| row.status),
+            Some(TodoStatus::Running),
+            "被拒绝的暂停不能改状态"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn startup_recovery_requeues_running_todos_and_notifies() -> TestResult {
+        let mut rig = TestRig::new()?;
+        let workspace = rig.add_workspace_blocking("待办", rig.authorized.path())?;
+        let running = Todo::new(&workspace.id, "上次没跑完");
+        let paused = Todo::new(&workspace.id, "用户暂停的");
+        rig.services.repos.todos.insert(&running)?;
+        rig.services.repos.todos.insert(&paused)?;
+        rig.services
+            .repos
+            .todos
+            .transition(&running.id, TodoStatus::Running)?;
+        rig.services
+            .repos
+            .todos
+            .transition(&paused.id, TodoStatus::Paused)?;
+
+        let count = recover_interrupted_todos(&rig.services).await;
+        assert_eq!(count, 1, "只恢复 running，不碰 paused");
+        assert_eq!(
+            rig.services
+                .repos
+                .todos
+                .get(&running.id)?
+                .map(|row| row.status),
+            Some(TodoStatus::Queued)
+        );
+        assert_eq!(
+            rig.services
+                .repos
+                .todos
+                .get(&paused.id)?
+                .map(|row| row.status),
+            Some(TodoStatus::Paused)
+        );
+
+        let mut saw_todos = false;
+        let mut saw_notice = false;
+        for message in rig.messages() {
+            match message {
+                Msg::Reload(ReloadWhat::Todos) => saw_todos = true,
+                Msg::Notice { title, .. } if title.contains("恢复") => saw_notice = true,
+                _ => {}
+            }
+        }
+        assert!(saw_todos, "恢复后要重推待办列表");
+        assert!(saw_notice, "恢复后要给用户一条通知");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn clear_terminal_reports_unknown_panes() -> TestResult {
+        let mut rig = TestRig::new()?;
+        execute(
+            &rig.services,
+            &context(&rig),
+            Effect::ClearTerminal {
+                pane_id: "term-404".to_string(),
+            },
+        )
+        .await;
+        let updates = rig.updates();
+        assert!(
+            errors(&updates).contains("无法清屏"),
+            "{}",
+            errors(&updates)
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn clear_terminal_writes_to_a_running_pane() -> TestResult {
+        let mut rig = TestRig::new()?;
+        let spec = agents_runtime::pty::PtySpec::new(rig.authorized.path(), "/bin/cat");
+        let pane = rig.services.pty.spawn(spec, rig.services.tx.clone())?;
+        execute(
+            &rig.services,
+            &context(&rig),
+            Effect::ClearTerminal {
+                pane_id: pane.pane_id.clone(),
+            },
+        )
+        .await;
+        let updates = rig.updates();
+        assert!(errors(&updates).is_empty(), "{}", errors(&updates));
+        assert!(rig.services.pty.clear(&pane.pane_id));
+        rig.services.pty.remove(&pane.pane_id)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn automation_run_now_is_refused_while_the_same_automation_runs() -> TestResult {
+        let mut rig = TestRig::new()?;
+        let workspace = rig.add_workspace_blocking("自动化", rig.authorized.path())?;
+        let mut automation = Automation::new(&workspace.id, "每五分钟", "*/5 * * * *");
+        automation.composer_json =
+            Some(serde_json::json!({"prompt": "跑一遍", "agent": "claude-code"}).to_string());
+        rig.services.repos.automations.insert(&automation)?;
+        assert!(rig.services.try_begin_automation(&automation.id));
+
+        execute(
+            &rig.services,
+            &context(&rig),
+            Effect::AutomationRunNow {
+                id: automation.id.clone(),
+            },
+        )
+        .await;
+        let updates = rig.updates();
+        assert!(
+            errors(&updates).contains("正在运行"),
+            "{}",
+            errors(&updates)
+        );
+        assert_eq!(
+            rig.services
+                .repos
+                .sessions
+                .count_by_workspace(&workspace.id)?,
+            0,
+            "被拒绝的触发不能建会话"
+        );
+        assert!(rig.services.is_automation_running(&automation.id));
+        rig.services.end_automation(&automation.id);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn install_command_success_and_failure_keep_the_stderr_tail() -> TestResult {
+        let rig = TestRig::new()?;
+        let ok = InstallCommand::new("/bin/sh", ["-c", "echo installed"]);
+        run_install_command(&rig.services, &ok, &std::collections::BTreeMap::new())
+            .await
+            .map_err(|error| format!("成功命令不应报错：{error}"))?;
+
+        let bad = InstallCommand::new("/bin/sh", ["-c", "echo '包下载失败' >&2; exit 7"]);
+        let error = run_install_command(&rig.services, &bad, &std::collections::BTreeMap::new())
+            .await
+            .err()
+            .ok_or("失败命令必须返回错误")?;
+        assert!(error.contains("退出码"), "{error}");
+        assert!(error.contains("包下载失败"), "要带 stderr 尾部：{error}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn install_reports_unsupported_presets_in_chinese() -> TestResult {
+        let mut rig = TestRig::new()?;
+        let unsupported = AgentPreset {
+            id: "empty-package".to_string(),
+            name: "空包".to_string(),
+            description: String::new(),
+            command: String::new(),
+            args: Vec::new(),
+            env: std::collections::BTreeMap::new(),
+            distribution: agents_acp::Distribution {
+                kind: DistributionKind::Npx,
+                package: String::new(),
+                args: Vec::new(),
+                version: None,
+                extra: serde_json::Map::new(),
+            },
+            website: String::new(),
+            docs_url: String::new(),
+        };
+        install_preset(&rig.services, &unsupported, false).await;
+        let missing_binary = AgentPreset {
+            id: "missing-binary".to_string(),
+            name: "没装的二进制".to_string(),
+            distribution: agents_acp::Distribution::binary("/definitely/not/here-cli"),
+            website: "https://example.com/download".to_string(),
+            ..unsupported
+        };
+        install_preset(&rig.services, &missing_binary, true).await;
+
+        let updates = rig.updates();
+        let statuses = install_status(&updates);
+        let empty = statuses
+            .iter()
+            .find(|status| status.0 == "empty-package")
+            .ok_or("空包没有结果")?;
+        assert!(!empty.1);
+        assert!(empty.4.contains("不支持自动安装"), "{}", empty.4);
+        let missing = statuses
+            .iter()
+            .find(|status| status.0 == "missing-binary")
+            .ok_or("缺二进制没有结果")?;
+        assert!(!missing.1);
+        assert!(
+            missing.4.contains("原生二进制不支持自动升级"),
+            "{}",
+            missing.4
+        );
+        assert!(
+            missing.4.contains("example.com"),
+            "要给出下载地址：{}",
+            missing.4
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn install_confirms_an_installed_binary_and_caches_the_version() -> TestResult {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mut rig = TestRig::new()?;
+        let script = rig.authorized.path().join("fake-agent.sh");
+        std::fs::write(&script, "#!/bin/sh\necho \"fake-agent 1.2.3\"\n")?;
+        let mut permissions = std::fs::metadata(&script)?.permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&script, permissions)?;
+
+        let row = agents_db::CustomAgent::new("假 Agent", script.to_string_lossy().to_string());
+        rig.services.repos.custom_agents.insert(&row)?;
+        install_agent(&rig.services, &row.id, false).await;
+
+        let updates = rig.updates();
+        let status = install_status(&updates)
+            .into_iter()
+            .find(|status| status.0 == row.id)
+            .ok_or("没有 AgentInstallStatus")?;
+        assert!(status.1);
+        assert!(
+            status
+                .2
+                .as_deref()
+                .unwrap_or_default()
+                .contains("fake-agent"),
+            "{:?}",
+            status.2
+        );
+        let cached = rig
+            .services
+            .agent_status(&row.id)
+            .ok_or("安装结果要写缓存")?;
+        assert!(cached.installed);
+        assert_eq!(cached.version.as_deref(), Some("fake-agent 1.2.3"));
+        assert!(updates
+            .iter()
+            .any(|update| matches!(update, ViewUpdate::CustomAgents { .. })));
+
+        // 缓存要体现在下一次列表刷新里。
+        push_custom_agents(&rig.services).await;
+        let updates = rig.updates();
+        let vms = updates
+            .iter()
+            .find_map(|update| match update {
+                ViewUpdate::CustomAgents { items } => Some(items.clone()),
+                _ => None,
+            })
+            .ok_or("没有 CustomAgents")?;
+        let vm = vms
+            .iter()
+            .find(|vm| vm.id == row.id)
+            .ok_or("自定义 Agent 不在列表里")?;
+        assert!(vm.installed);
+        assert_eq!(vm.version.as_deref(), Some("fake-agent 1.2.3"));
+        assert!(
+            vm.capabilities
+                .iter()
+                .any(|item| item.contains("stdio ACP")),
+            "{:?}",
+            vm.capabilities
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn install_unknown_agent_is_reported() -> TestResult {
+        let mut rig = TestRig::new()?;
+        install_agent(&rig.services, "no-such-agent", false).await;
+        let updates = rig.updates();
+        assert!(errors(&updates).contains("不存在"), "{}", errors(&updates));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn paused_todos_are_skipped_by_the_runtime_queue() -> TestResult {
+        let rig = TestRig::new()?;
+        let workspace = rig.add_workspace_blocking("队列", rig.authorized.path())?;
+        let queued = Todo::new(&workspace.id, "排队");
+        let paused = Todo::new(&workspace.id, "暂停");
+        rig.services.repos.todos.insert(&queued)?;
+        rig.services.repos.todos.insert(&paused)?;
+        rig.services
+            .repos
+            .todos
+            .transition(&paused.id, TodoStatus::Paused)?;
+
+        let store = crate::adapters::DbTodoStore::new(rig.services.repos.clone());
+        let ready = agents_runtime::todos::TodoStore::list_ready(&store, 20).await?;
+        assert_eq!(ready.len(), 1, "只应领到排队中的那一张");
+        assert_eq!(ready[0].id, queued.id);
+        Ok(())
     }
 }

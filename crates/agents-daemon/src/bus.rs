@@ -9,7 +9,7 @@
 //! - 后台任务需要的外部能力收敛在 [`Services`] 里：全部是 `Clone` 的句柄
 //!   （数据库、仓储、PTY、ACP 管理器、发送端、取消标记）。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -168,6 +168,21 @@ pub enum Msg {
     SelectWorkspace(String),
 }
 
+/// 一个 Agent 的安装态快照（进程内缓存）。
+///
+/// 内置预设的 `installed` 可以现场探测（PATH 上有没有那个程序），但版本要起
+/// 子进程、能力摘要要读注册表，都不适合每次推 `CustomAgents` 时重算 26 遍。
+/// 安装/升级成功后把结果记在这里，列表刷新直接读缓存。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AgentStatus {
+    /// 是否已装到本机。
+    pub installed: bool,
+    /// 已安装版本（探测不到时为 `None`）。
+    pub version: Option<String>,
+    /// 能力名列表。
+    pub capabilities: Vec<String>,
+}
+
 /// daemon 私有状态（不放在 SQLite 里：它不是业务实体，只是「会话 → worktree」
 /// 这种进程级映射，host 的 14 张表没有对应列）。
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -218,6 +233,12 @@ pub struct Services {
     pub file_tabs: crate::file_tabs::FileTabs,
     /// 已打开文件的磁盘快照（保存时用来挡「未打开 / 只读 / 外部修改」）。
     pub open_files: crate::open_files::OpenFiles,
+    /// Agent 安装态缓存（id → 安装结果，进程内有效）。
+    pub agent_status: Arc<Mutex<BTreeMap<String, AgentStatus>>>,
+    /// 正在运行的自动化（id → 它创建的会话；分派阶段会话 id 还是 `None`）。
+    pub automation_running: Arc<Mutex<BTreeMap<String, Option<String>>>>,
+    /// 分叉会话的「首条提示词种子」（会话 id → 前置上下文，只消费一次）。
+    pub pending_seeds: Arc<Mutex<BTreeMap<String, String>>>,
 }
 
 impl Services {
@@ -424,5 +445,97 @@ impl Services {
         if let Ok(mut pages) = self.message_pages.lock() {
             pages.remove(session_id);
         }
+    }
+
+    /// 读一个 Agent 的安装态缓存。
+    pub fn agent_status(&self, agent_id: &str) -> Option<AgentStatus> {
+        self.agent_status
+            .lock()
+            .ok()
+            .and_then(|map| map.get(agent_id).cloned())
+    }
+
+    /// 记下一个 Agent 的安装态（安装/升级成功后由 effects 写入）。
+    pub fn set_agent_status(&self, agent_id: &str, status: AgentStatus) {
+        if let Ok(mut map) = self.agent_status.lock() {
+            map.insert(agent_id.to_string(), status);
+        }
+    }
+
+    /// 抢占一个自动化的「运行中」名额；已在运行返回 `false`。
+    ///
+    /// 锁被污染时返回 `false`：宁可拒绝一次手动触发，也不要并发跑两遍。
+    pub fn try_begin_automation(&self, automation_id: &str) -> bool {
+        match self.automation_running.lock() {
+            Ok(mut map) => map.insert(automation_id.to_string(), None).is_none(),
+            Err(_) => false,
+        }
+    }
+
+    /// 把自动化与它创建的会话绑定：回合结束时靠会话 id 找回这条记录。
+    pub fn bind_automation_session(&self, automation_id: &str, session_id: &str) {
+        if let Ok(mut map) = self.automation_running.lock() {
+            if let Some(slot) = map.get_mut(automation_id) {
+                *slot = Some(session_id.to_string());
+            }
+        }
+    }
+
+    /// 清除一个自动化的运行中标记；返回它之前是否在运行。
+    pub fn end_automation(&self, automation_id: &str) -> bool {
+        self.automation_running
+            .lock()
+            .map(|mut map| map.remove(automation_id).is_some())
+            .unwrap_or(false)
+    }
+
+    /// 某个自动化是否正在运行。
+    pub fn is_automation_running(&self, automation_id: &str) -> bool {
+        self.automation_running
+            .lock()
+            .map(|map| map.contains_key(automation_id))
+            .unwrap_or(false)
+    }
+
+    /// 当前全部运行中的自动化 id（推 `Automations` 时算 `running` 字段）。
+    pub fn automation_running_set(&self) -> BTreeSet<String> {
+        self.automation_running
+            .lock()
+            .map(|map| map.keys().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// 一个回合结束：把所有绑定到该会话的自动化标记为已结束。
+    ///
+    /// 返回是否有变化，调用方据此决定要不要重推 `Automations`。
+    pub fn end_automations_for_session(&self, session_id: &str) -> bool {
+        let Ok(mut map) = self.automation_running.lock() else {
+            return false;
+        };
+        let ids: Vec<String> = map
+            .iter()
+            .filter(|(_, bound)| bound.as_deref() == Some(session_id))
+            .map(|(id, _)| id.clone())
+            .collect();
+        let changed = !ids.is_empty();
+        for id in ids {
+            map.remove(&id);
+        }
+        changed
+    }
+
+    /// 记下分叉会话的首条提示词种子。
+    pub fn set_pending_seed(&self, session_id: &str, seed: String) {
+        if let Ok(mut seeds) = self.pending_seeds.lock() {
+            seeds.insert(session_id.to_string(), seed);
+        }
+    }
+
+    /// 取走分叉会话的首条提示词种子（只返回一次）。
+    pub fn take_pending_seed(&self, session_id: &str) -> Option<String> {
+        self.pending_seeds
+            .lock()
+            .ok()
+            .and_then(|mut seeds| seeds.remove(session_id))
     }
 }

@@ -327,6 +327,8 @@ impl Tag {
 pub enum TodoStatus {
     /// 排队中。
     Queued,
+    /// 已暂停（排队中被用户挂起；**不是**「执行中挂起」，运行中的任务要先取消）。
+    Paused,
     /// 执行中。
     Running,
     /// 待评审（有 diff 待合并）。
@@ -341,8 +343,9 @@ pub enum TodoStatus {
 
 impl TodoStatus {
     /// 全部取值。
-    pub const ALL: [TodoStatus; 6] = [
+    pub const ALL: [TodoStatus; 7] = [
         TodoStatus::Queued,
+        TodoStatus::Paused,
         TodoStatus::Running,
         TodoStatus::Review,
         TodoStatus::Merged,
@@ -354,6 +357,7 @@ impl TodoStatus {
     pub fn as_str(self) -> &'static str {
         match self {
             TodoStatus::Queued => "queued",
+            TodoStatus::Paused => "paused",
             TodoStatus::Running => "running",
             TodoStatus::Review => "review",
             TodoStatus::Merged => "merged",
@@ -366,6 +370,7 @@ impl TodoStatus {
     pub fn parse(value: &str) -> Option<Self> {
         match value {
             "queued" => Some(TodoStatus::Queued),
+            "paused" => Some(TodoStatus::Paused),
             "running" => Some(TodoStatus::Running),
             "review" => Some(TodoStatus::Review),
             "merged" => Some(TodoStatus::Merged),
@@ -378,8 +383,10 @@ impl TodoStatus {
     /// 该状态是否允许流转到 `next`（[`crate::TodoRepo::transition`] 的守卫）。
     ///
     /// 只有「接下来真的可能发生的动作」才算合法：
-    /// - 排队 → 开始 / 取消；
-    /// - 执行 → 待评审 / 失败 / 取消；
+    /// - 排队 → 开始 / 暂停 / 取消；
+    /// - 暂停 → 重新排队 / 直接开始 / 取消；
+    /// - 执行 → 待评审 / 失败 / 取消（**不能直接暂停**：运行中的任务要先取消，
+    ///   否则进程还在跑、状态却写着「已暂停」，两边对不上）；
     /// - 待评审 → 合并 / 失败 / 打回重跑 / 取消；
     /// - 失败 → 重新排队 / 取消；
     /// - 已取消 → 重新排队；
@@ -388,7 +395,14 @@ impl TodoStatus {
         match (self, next) {
             (TodoStatus::Merged, _) => false,
             (current, target) if current == target => false,
-            (TodoStatus::Queued, TodoStatus::Running | TodoStatus::Cancelled) => true,
+            (
+                TodoStatus::Queued,
+                TodoStatus::Running | TodoStatus::Paused | TodoStatus::Cancelled,
+            ) => true,
+            (
+                TodoStatus::Paused,
+                TodoStatus::Queued | TodoStatus::Running | TodoStatus::Cancelled,
+            ) => true,
             (
                 TodoStatus::Running,
                 TodoStatus::Review | TodoStatus::Failed | TodoStatus::Cancelled,
@@ -407,7 +421,7 @@ impl TodoStatus {
     }
 
     /// 全部合法字面量，用于错误信息。
-    pub const NAMES: &'static str = "queued, running, review, merged, failed, cancelled";
+    pub const NAMES: &'static str = "queued, paused, running, review, merged, failed, cancelled";
 }
 
 impl std::fmt::Display for TodoStatus {

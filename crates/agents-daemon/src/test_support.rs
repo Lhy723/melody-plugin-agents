@@ -90,6 +90,9 @@ impl TestRig {
             message_pages: Arc::new(Mutex::new(BTreeMap::new())),
             file_tabs: crate::file_tabs::FileTabs::new(),
             open_files: crate::open_files::OpenFiles::new(),
+            agent_status: Arc::new(Mutex::new(BTreeMap::new())),
+            automation_running: Arc::new(Mutex::new(BTreeMap::new())),
+            pending_seeds: Arc::new(Mutex::new(BTreeMap::new())),
         };
         Ok(Self {
             services,

@@ -18,7 +18,10 @@ const MAX_TOOL_CARDS: usize = 6;
 impl AgentsView {
     /// 对话页根节点。
     pub(crate) fn build_conversation(&self) -> ViewNode {
-        let mut children = vec![self.build_conversation_toolbar()];
+        let mut children = vec![
+            self.build_conversation_toolbar(),
+            self.build_handoff_result(),
+        ];
         // 「加载更早」放在 `VirtualList` 外面：放进列表里会跟着消息一起滚走，
         // 用户往上翻到顶反而看不到它。
         if self.active_session_has_more() {
@@ -143,7 +146,40 @@ impl AgentsView {
         if session.is_some() {
             header.push(small_button(CONV_FORK, "分叉", Some("git-branch")));
             header.push(small_button(CONV_WORKTREE, "工作树", Some("folder-plus")));
+            header.push(small_button(CONV_EXPORT, "导出", Some("download")));
             header.push(small_button(CONV_CLOSE, "关闭", Some("x")));
+        }
+
+        // 交接行：选一个 Agent 把这个会话交出去。目标为 `None`（注册表还没到）
+        // 时按钮禁用 —— 没有目标就没有可发的意图。
+        let handoff = self.handoff_target();
+        let mut handoff_row = vec![
+            muted_text("交接给"),
+            select(
+                CONV_HANDOFF_AGENT,
+                None,
+                self.agents.clone(),
+                handoff.as_deref().unwrap_or_default(),
+            ),
+            ViewNode::Button {
+                id: CONV_HANDOFF.to_string(),
+                label: "交接".to_string(),
+                style: ButtonStyle::Secondary,
+                disabled: session.is_none() || handoff.is_none(),
+                icon: Some("arrow-right-left".to_string()),
+                tooltip: Some(if session.is_none() {
+                    "先选中一个会话".to_string()
+                } else if handoff.is_none() {
+                    "还没有可交接的 Agent".to_string()
+                } else {
+                    "让目标 Agent 接手这个会话的上下文".to_string()
+                }),
+                loading: false,
+                size: ControlSize::Sm,
+            },
+        ];
+        if session.is_none() {
+            handoff_row.clear();
         }
 
         let mut tag_row = vec![ViewNode::Input {
@@ -163,11 +199,28 @@ impl AgentsView {
             ));
         }
 
-        boxed(
-            CONV_TOOLBAR,
-            Spacing::None,
-            vstack_gap(Spacing::Xs, vec![hstack(header), hstack_wrap(tag_row)]),
-        )
+        let mut bars = vec![hstack(header)];
+        if !handoff_row.is_empty() {
+            bars.push(hstack_wrap(handoff_row));
+        }
+        bars.push(hstack_wrap(tag_row));
+        boxed(CONV_TOOLBAR, Spacing::None, vstack_gap(Spacing::Xs, bars))
+    }
+
+    /// 最近一次交接的结果（成功才出现）。
+    ///
+    /// 容器始终在树上，这样 `HandoffCreated` 到达时可以整块替换，而不是先插入
+    /// 一个新节点（插入位置在不同的渲染帧里并不稳定）。
+    pub(crate) fn build_handoff_result(&self) -> ViewNode {
+        let body = match &self.handoff_result {
+            Some((agent, message)) => alert(
+                format!("已交接给 {}", crate::text::truncate_chars(agent, 40)),
+                Some(crate::text::truncate_chars(message, 240)),
+                ColorToken::Success,
+            ),
+            None => ViewNode::Spacer,
+        };
+        boxed(CONV_HANDOFF_RESULT, Spacing::None, body)
     }
 
     /// 消息区：加载态 / 空态 / 虚拟列表。
@@ -232,8 +285,7 @@ impl AgentsView {
             message.author.clone()
         };
 
-        let mut body: Vec<ViewNode> = Vec::new();
-        body.push(hstack(vec![
+        let mut head = vec![
             ViewNode::Avatar {
                 name: author.clone(),
                 size: 26.0,
@@ -248,7 +300,19 @@ impl AgentsView {
             },
             ViewNode::Spacer,
             muted_text(message.time_label.clone()),
-        ]));
+        ];
+        // 「从这里分叉」只对用户与 Agent 的消息有意义：系统提示与工具结果不是
+        // 一段可续写的上下文，拿它们当分叉点只会得到一个空会话。
+        if matches!(message.role, MessageRole::User | MessageRole::Assistant) {
+            head.push(icon_button(
+                &ids.fork,
+                "git-branch",
+                "以这条消息为界开一个新会话（只带这条及之前的内容）",
+            ));
+        }
+
+        let mut body: Vec<ViewNode> = Vec::new();
+        body.push(hstack(head));
 
         body.push(ViewNode::Widget {
             kind: "markdown-preview".to_string(),

@@ -333,64 +333,114 @@ impl AgentsView {
         boxed(RESTORE_RESULT, Spacing::None, body)
     }
 
-    /// 「Agent 管理」：内置预设 + 自定义 Agent + 新建表单。
+    /// 内置预设表的一行：展示字段 + 行内「安装 / 升级」按钮。
     ///
-    /// 宿主 `Table` 的单元格只能是字符串，放不下按钮，所以「测试 / 删除」拆成
-    /// 表格下面的一行行操作，与自动化页同一套做法（见 `automations.rs`）。
-    fn build_agents_section(&self) -> ViewNode {
-        let builtin: Vec<CustomAgentVm> = self
+    /// 数据来自两处：有注册表时取 `custom_agents` 里的 `builtin` 行（带安装态），
+    /// 没有时退回 composer 的 Agent 下拉（只有 id 与名字）。两条路径最后都归一成
+    /// 这个结构，表格与按钮就不会各读一处、互相错位。
+    fn preset_rows(&self) -> Vec<PresetRow> {
+        let builtins: Vec<(usize, &CustomAgentVm)> = self
             .custom_agents
             .iter()
-            .filter(|agent| agent.builtin)
-            .cloned()
+            .enumerate()
+            .filter(|(_, agent)| agent.builtin)
             .collect();
+        if !builtins.is_empty() {
+            return builtins
+                .into_iter()
+                .take(MAX_CUSTOM_AGENTS)
+                .map(|(index, agent)| PresetRow {
+                    name: agent.name.clone(),
+                    command: agent.command.clone(),
+                    install: self.agent_install_state(Some(agent), &agent.id),
+                    loading: self.agent_installing(&agent.id),
+                    action: indexed(CUSTOM_AGENT_INSTALL_PREFIX, index),
+                })
+                .collect();
+        }
+        self.agents
+            .iter()
+            .take(MAX_CUSTOM_AGENTS)
+            .enumerate()
+            .map(|(index, option)| PresetRow {
+                name: option.label.clone(),
+                // 兜底列表里没有命令，写「—」而不是编一个假命令。
+                command: "—".to_string(),
+                install: self.agent_install_state(None, &option.value),
+                loading: self.agent_installing(&option.value),
+                action: indexed(AGENT_PRESET_INSTALL_PREFIX, index),
+            })
+            .collect()
+    }
+
+    /// 「Agent 管理」：内置预设 + 自定义 Agent + 新建表单。
+    ///
+    /// 宿主 `Table` 的单元格只能是字符串，放不下按钮，所以「安装 / 升级 / 测试 /
+    /// 删除」拆成表格下面的一行行操作，与自动化页同一套做法（见 `automations.rs`）。
+    fn build_agents_section(&self) -> ViewNode {
         let custom: Vec<CustomAgentVm> = self
             .custom_agents
             .iter()
             .filter(|agent| !agent.builtin)
             .cloned()
             .collect();
+        let presets = self.preset_rows();
 
         let mut rows: Vec<ViewNode> = Vec::new();
         rows.push(text("内置预设"));
-        if builtin.is_empty() {
-            // daemon 还没推注册表时也要有内容：兜底列表来自 model，
-            // 命令列写「—」而不是编一个假命令。
-            let fallback_rows: Vec<Vec<String>> = self
-                .agents
-                .iter()
-                .take(MAX_CUSTOM_AGENTS)
-                .map(|option| {
-                    vec![
-                        crate::text::truncate_chars(&option.label, 40),
-                        "—".to_string(),
-                        "内置".to_string(),
-                    ]
-                })
-                .collect();
-            if fallback_rows.is_empty() {
-                rows.push(muted_text("还没有可用的内置 Agent"));
-            } else {
-                rows.push(ViewNode::Table {
-                    headers: vec!["名称".to_string(), "命令".to_string(), "来源".to_string()],
-                    rows: fallback_rows,
-                });
-            }
+        if presets.is_empty() {
+            rows.push(muted_text("还没有可用的内置 Agent"));
         } else {
             rows.push(ViewNode::Table {
-                headers: vec!["名称".to_string(), "命令".to_string(), "来源".to_string()],
-                rows: builtin
+                headers: vec![
+                    "名称".to_string(),
+                    "命令".to_string(),
+                    "已安装".to_string(),
+                    "版本".to_string(),
+                    "能力".to_string(),
+                ],
+                rows: presets
                     .iter()
-                    .take(MAX_CUSTOM_AGENTS)
-                    .map(|agent| {
+                    .map(|row| {
                         vec![
-                            crate::text::truncate_chars(&agent.name, 40),
-                            crate::text::truncate_chars(&agent.command, 60),
-                            "内置".to_string(),
+                            crate::text::truncate_chars(&row.name, 40),
+                            crate::text::truncate_chars(&row.command, 60),
+                            if row.install.installed {
+                                "已安装".to_string()
+                            } else {
+                                "未安装".to_string()
+                            },
+                            row.install
+                                .version
+                                .as_deref()
+                                .map(|version| crate::text::truncate_chars(version, 32))
+                                .unwrap_or_else(|| "—".to_string()),
+                            capabilities_label(&row.install.capabilities),
                         ]
                     })
                     .collect(),
             });
+            // 行操作与表格同序（下标都是**原始**列表位置），否则事件会打在别的行。
+            for row in &presets {
+                let mut actions = vec![
+                    ViewNode::Text {
+                        content: crate::text::truncate_chars(&row.name, 32),
+                        style: agents_protocol::TextStyle {
+                            size: agents_protocol::TextSize::Sm,
+                            ..agents_protocol::TextStyle::default()
+                        },
+                    },
+                    ViewNode::Spacer,
+                ];
+                if let Some(version) = &row.install.version {
+                    actions.push(muted_text(format!(
+                        "版本 {}",
+                        crate::text::truncate_chars(version, 24)
+                    )));
+                }
+                actions.push(install_action(row));
+                rows.push(hstack_wrap(actions));
+            }
         }
 
         rows.push(divider());
@@ -504,5 +554,74 @@ impl AgentsView {
             },
         ]));
         vstack_gap(Spacing::Sm, rows)
+    }
+}
+
+/// 内置预设表的一行（展示字段 + 行内动作按钮 id）。
+struct PresetRow {
+    /// 展示名。
+    name: String,
+    /// 启动命令（兜底列表没有，写「—」）。
+    command: String,
+    /// 安装态。
+    install: AgentInstallHint,
+    /// 是否正在安装 / 升级。
+    loading: bool,
+    /// 行内「安装 / 升级」按钮 id。
+    action: String,
+}
+
+/// 「安装 / 升级」按钮。
+///
+/// 未安装 → 蓝色「安装」；已安装 → 次要件「升级」。安装中按钮 loading 且禁用，
+/// 避免连点发出两个安装意图。
+fn install_action(row: &PresetRow) -> ViewNode {
+    let installed = row.install.installed;
+    ViewNode::Button {
+        id: row.action.clone(),
+        label: if installed { "升级" } else { "安装" }.to_string(),
+        style: if installed {
+            ButtonStyle::Secondary
+        } else {
+            ButtonStyle::Primary
+        },
+        disabled: row.loading,
+        icon: Some(
+            if installed {
+                "arrow-up-circle"
+            } else {
+                "download"
+            }
+            .to_string(),
+        ),
+        tooltip: Some(if row.loading {
+            "正在处理，请稍候".to_string()
+        } else if installed {
+            "检查并升级到最新版本".to_string()
+        } else {
+            "安装到本机".to_string()
+        }),
+        loading: row.loading,
+        size: ControlSize::Sm,
+    }
+}
+
+/// 「能力」列：最多展示 4 项，其余折叠成「等 N 项」。
+///
+/// `Table` 的单元格是单行字符串：能力一多，整行会被拉宽到看不清名称列。
+fn capabilities_label(capabilities: &[String]) -> String {
+    if capabilities.is_empty() {
+        return "—".to_string();
+    }
+    let shown: Vec<String> = capabilities
+        .iter()
+        .take(4)
+        .map(|capability| crate::text::truncate_chars(capability, 16))
+        .collect();
+    let joined = shown.join("、");
+    if capabilities.len() > shown.len() {
+        format!("{joined} 等 {} 项", capabilities.len())
+    } else {
+        joined
     }
 }

@@ -22,6 +22,7 @@ mod distribution;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -30,6 +31,40 @@ pub use distribution::{Distribution, DistributionKind};
 
 use crate::error::{AcpError, AcpResult};
 use crate::process::LaunchCommand;
+
+/// 一条可执行的「获取/安装」命令（程序 + 参数）。
+///
+/// 只做结构化表达，不拼 shell：真正执行请直接用 `program` / `args` 调
+/// [`std::process::Command`]，避免包名里的引号、空格被二次解释。
+/// [`Self::display`] 只用于界面展示与复制。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstallCommand {
+    /// 程序名（`npx` / `uvx` / 可执行文件名）。
+    pub program: String,
+    /// 参数。
+    pub args: Vec<String>,
+}
+
+impl InstallCommand {
+    /// 构造一条命令。
+    pub fn new(
+        program: impl Into<String>,
+        args: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        Self {
+            program: program.into(),
+            args: args.into_iter().map(Into::into).collect(),
+        }
+    }
+
+    /// 一行展示（空格分隔，不做 shell 转义）。
+    pub fn display(&self) -> String {
+        let mut parts = Vec::with_capacity(self.args.len() + 1);
+        parts.push(self.program.clone());
+        parts.extend(self.args.iter().cloned());
+        parts.join(" ")
+    }
+}
 
 /// 一个内置（或内置被覆写后）的 Agent 预设。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -95,6 +130,137 @@ impl AgentPreset {
     /// 「版本不符」判定要靠 `--version` 探测或 `initialize` 握手，见 docs/07 §3.1。
     pub fn is_installed(&self) -> bool {
         self.resolved_program().is_some()
+    }
+
+    /// 跑一次 `--version` 探测版本：取输出的首个非空行，失败返回 `None`。
+    ///
+    /// - 程序不在 PATH 上 → 直接 `None`（不白起一个进程）；
+    /// - 超过 `timeout` 仍在跑 → 杀进程并 `None`，不会拖住 UI；
+    /// - 退出码非 0 → `None`（打印了什么都不算探测成功）；
+    /// - 优先读 stdout，stdout 为空时退回 stderr（部分 CLI 把版本写到 stderr）。
+    ///
+    /// 注意：`npx` / `uvx` 预设探测到的是**启动器**的版本（`npx --version`），
+    /// 不是包的版本；包的真实版本要等 `initialize` 握手，见 docs/07 §3.1。
+    pub fn detect_version(&self, timeout: Duration) -> Option<String> {
+        let program = self.resolved_program()?;
+        let mut command = std::process::Command::new(program);
+        command
+            .args(self.version_probe_args())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        for (key, value) in &self.env {
+            command.env(key, value);
+        }
+        let mut child = command.spawn().ok()?;
+        let deadline = std::time::Instant::now() + timeout;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {
+                    if std::time::Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return None;
+                    }
+                    // 20ms 足够细，又不会让探测线程空转。
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+            }
+        };
+        if !status.success() {
+            return None;
+        }
+        let output = child.wait_with_output().ok()?;
+        first_non_empty_line(&output.stdout).or_else(|| first_non_empty_line(&output.stderr))
+    }
+
+    /// 按分发方式给出「怎么获取这个 Agent」的可执行命令。
+    ///
+    /// - `npx`：`npx -y <package>[@version] <distribution args…>`（首次运行会下载）；
+    /// - `uvx`：`uvx <package>[@version] <distribution args…>`；
+    /// - `binary`：直接返回程序名与分发参数 —— 原生二进制没有通用安装器，
+    ///   界面应配合 [`Self::website`] / [`Self::docs_url`] 提示用户自行下载安装。
+    ///
+    /// 包名为空（未知/不支持的分发）时返回 `None`：宁可让 UI 显示「无法安装」，
+    /// 也不拼一条注定失败的命令。
+    pub fn install_command(&self) -> Option<InstallCommand> {
+        let distribution = &self.distribution;
+        let package = distribution.package.trim();
+        if package.is_empty() {
+            return None;
+        }
+        let pinned = match &distribution.version {
+            Some(version) => format!("{package}@{version}"),
+            None => package.to_string(),
+        };
+        let command = match distribution.kind {
+            DistributionKind::Npx => {
+                let mut args = vec!["-y".to_string(), pinned];
+                args.extend(distribution.args.iter().cloned());
+                InstallCommand::new("npx", args)
+            }
+            DistributionKind::Uvx => {
+                let mut args = vec![pinned];
+                args.extend(distribution.args.iter().cloned());
+                InstallCommand::new("uvx", args)
+            }
+            DistributionKind::Binary => {
+                InstallCommand::new(package, distribution.args.iter().cloned())
+            }
+        };
+        Some(command)
+    }
+
+    /// 面向界面的能力/依赖摘要（中文，逐条去重）。
+    ///
+    /// 只从**已声明的元数据**推导：分发方式（npx/uvx/binary）、包名、版本锁定、
+    /// 环境变量键名。不猜 MCP、多模态、模型列表这类预设里没有声明的能力。
+    pub fn capabilities_summary(&self) -> Vec<String> {
+        let mut summary = vec!["stdio ACP（子进程 JSON-RPC）".to_string()];
+        match self.distribution.kind {
+            DistributionKind::Npx => {
+                push_unique(&mut summary, "需要 Node.js（npx 启动）".to_string());
+                push_unique(
+                    &mut summary,
+                    format!(
+                        "首次运行需要联网下载 npm 包 `{}`",
+                        self.distribution.package
+                    ),
+                );
+            }
+            DistributionKind::Uvx => {
+                push_unique(&mut summary, "需要 Python（uvx 启动）".to_string());
+                push_unique(
+                    &mut summary,
+                    format!(
+                        "首次运行需要联网下载 Python 包 `{}`",
+                        self.distribution.package
+                    ),
+                );
+            }
+            DistributionKind::Binary => {
+                push_unique(
+                    &mut summary,
+                    format!("直接执行本地二进制 `{}`", self.program_name()),
+                );
+            }
+        }
+        if let Some(version) = &self.distribution.version {
+            push_unique(&mut summary, format!("锁定版本 {version}"));
+        }
+        if !self.env.is_empty() {
+            let mut keys: Vec<&str> = self.env.keys().map(String::as_str).collect();
+            keys.sort_unstable();
+            // 只列键名，绝不把值（可能是 token）带进摘要。
+            push_unique(&mut summary, format!("需要环境变量：{}", keys.join("、")));
+        }
+        summary
     }
 
     /// 探测版本用的参数（几乎所有 CLI 都支持 `--version`）。
@@ -395,6 +561,22 @@ pub fn resolve_program(program: &str) -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// 输出字节里的首个非空行（按 UTF-8 有损解码，版本号不会是二进制）。
+fn first_non_empty_line(bytes: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(bytes);
+    text.lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(str::to_string)
+}
+
+/// 追加一条摘要，已存在则跳过（保证 `capabilities_summary` 不含重复项）。
+fn push_unique(items: &mut Vec<String>, item: String) {
+    if !items.contains(&item) {
+        items.push(item);
+    }
 }
 
 fn is_executable_file(path: &Path) -> bool {
@@ -814,5 +996,223 @@ mod tests {
             assert!(validate_agent_id(id).is_err(), "应拒绝 id `{id}`");
         }
         assert!(validate_agent_id("claude-code_2.0").is_ok());
+    }
+
+    /// 临时目录（不引 tempfile：acp 的 dev 依赖里没有它）。
+    fn temp_dir(tag: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let dir =
+            std::env::temp_dir().join(format!("melody-acp-{tag}-{}-{stamp}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        Ok(dir)
+    }
+
+    /// 写一个可执行的 shell 脚本（unix 才需要 chmod）。
+    #[cfg(unix)]
+    fn write_executable(
+        directory: &Path,
+        name: &str,
+        body: &str,
+    ) -> Result<PathBuf, Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = directory.join(name);
+        std::fs::write(&path, body)?;
+        let mut permissions = std::fs::metadata(&path)?.permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&path, permissions)?;
+        Ok(path)
+    }
+
+    /// 一个 command 显式、distribution 为 binary 的预设。
+    fn command_preset(command: &str) -> AgentPreset {
+        AgentPreset {
+            id: "fake".to_string(),
+            name: "Fake".to_string(),
+            description: String::new(),
+            command: command.to_string(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            distribution: Distribution::binary(command),
+            website: String::new(),
+            docs_url: String::new(),
+        }
+    }
+
+    /// 一个没有显式 command、完全由 distribution 推导的预设。
+    fn distribution_preset(distribution: Distribution) -> AgentPreset {
+        AgentPreset {
+            id: "fake".to_string(),
+            name: "Fake".to_string(),
+            description: String::new(),
+            command: String::new(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            distribution,
+            website: String::new(),
+            docs_url: String::new(),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn is_installed_accepts_executable_paths_and_rejects_missing_programs(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = temp_dir("installed")?;
+        let script = write_executable(&dir, "fake-agent", "#!/bin/sh\nexit 0\n")?;
+        let mut preset = command_preset(&script.to_string_lossy());
+        assert!(preset.is_installed(), "可执行的绝对路径应算已安装");
+
+        preset.command = dir.join("missing-agent").to_string_lossy().into_owned();
+        assert!(!preset.is_installed(), "不存在的路径必须算未安装");
+
+        let mut unknown = command_preset("melody-acp-not-on-path-xyz");
+        unknown.distribution = Distribution::binary("melody-acp-not-on-path-xyz");
+        assert!(!unknown.is_installed(), "PATH 上找不到的名字必须算未安装");
+
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detect_version_takes_first_line_and_gives_up_on_failure(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = temp_dir("version")?;
+        let script = write_executable(
+            &dir,
+            "fake-agent",
+            "#!/bin/sh\necho 'fake-agent 9.9.9'\necho 'noise line'\n",
+        )?;
+        let preset = command_preset(&script.to_string_lossy());
+        assert_eq!(
+            preset.detect_version(Duration::from_secs(5)).as_deref(),
+            Some("fake-agent 9.9.9")
+        );
+
+        let failing = write_executable(&dir, "failing-agent", "#!/bin/sh\nexit 3\n")?;
+        assert_eq!(
+            command_preset(&failing.to_string_lossy()).detect_version(Duration::from_secs(5)),
+            None,
+            "非 0 退出码必须算探测失败"
+        );
+
+        // `exec` 让 sleep 顶替 shell，超时被杀时不会留下孤儿子进程。
+        let slow = write_executable(&dir, "slow-agent", "#!/bin/sh\nexec sleep 5\n")?;
+        let started = std::time::Instant::now();
+        assert_eq!(
+            command_preset(&slow.to_string_lossy()).detect_version(Duration::from_millis(150)),
+            None,
+            "超时必须返回 None"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "超时探测必须真的掐断子进程"
+        );
+
+        assert_eq!(
+            command_preset("/definitely/not/installed/agent")
+                .detect_version(Duration::from_secs(1)),
+            None,
+            "未安装时不该起进程"
+        );
+
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn install_commands_cover_all_three_distribution_kinds(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let npx = distribution_preset(Distribution::npx("@scope/agent").with_version("1.2.3"));
+        let command = npx.install_command().ok_or("npx 必须给出安装命令")?;
+        assert_eq!(command.program, "npx");
+        assert_eq!(command.args, vec!["-y", "@scope/agent@1.2.3"]);
+        assert_eq!(command.display(), "npx -y @scope/agent@1.2.3");
+
+        let uvx = distribution_preset(
+            Distribution::uvx("openhands-ai")
+                .with_version("0.9.0")
+                .with_args(["--from", "openhands-ai"]),
+        );
+        let command = uvx.install_command().ok_or("uvx 必须给出安装命令")?;
+        assert_eq!(command.program, "uvx");
+        assert_eq!(
+            command.args,
+            vec!["openhands-ai@0.9.0", "--from", "openhands-ai"]
+        );
+
+        let binary =
+            distribution_preset(Distribution::binary("gemini").with_args(["--experimental-acp"]));
+        let command = binary.install_command().ok_or("binary 必须给出真实命令")?;
+        assert_eq!(command.program, "gemini");
+        assert_eq!(command.args, vec!["--experimental-acp"]);
+
+        let empty = distribution_preset(Distribution::binary("   "));
+        assert!(
+            empty.install_command().is_none(),
+            "没有包名时不能编造安装命令"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn capabilities_summary_is_truthful_and_deduplicated() {
+        for preset in AgentRegistry::builtin().list() {
+            let summary = preset.capabilities_summary();
+            assert!(!summary.is_empty(), "`{}` 的能力摘要不能为空", preset.id);
+            let mut seen = std::collections::HashSet::new();
+            for item in &summary {
+                assert!(
+                    seen.insert(item.clone()),
+                    "`{}` 摘要重复：{item}",
+                    preset.id
+                );
+            }
+            assert!(
+                summary.iter().any(|item| item.contains("stdio ACP")),
+                "所有预设都走 stdio ACP"
+            );
+        }
+
+        let npx = distribution_preset(Distribution::npx("@scope/agent"));
+        let summary = npx.capabilities_summary();
+        assert!(summary.iter().any(|item| item.contains("需要 Node.js")));
+        assert!(summary.iter().any(|item| item.contains("需要联网")));
+        assert!(!summary.iter().any(|item| item.contains("需要 Python")));
+
+        let uvx = distribution_preset(Distribution::uvx("openhands-ai"));
+        let summary = uvx.capabilities_summary();
+        assert!(summary.iter().any(|item| item.contains("需要 Python")));
+        assert!(!summary.iter().any(|item| item.contains("需要 Node.js")));
+
+        let binary = distribution_preset(Distribution::binary("gemini"));
+        let summary = binary.capabilities_summary();
+        assert!(summary
+            .iter()
+            .any(|item| item.contains("直接执行本地二进制")));
+        assert!(!summary.iter().any(|item| item.contains("需要联网")));
+
+        let mut with_env = distribution_preset(Distribution::binary("corp-agent"));
+        with_env
+            .env
+            .insert("CORP_TOKEN".to_string(), "secret-value".to_string());
+        with_env
+            .env
+            .insert("CORP_REGION".to_string(), "cn".to_string());
+        let summary = with_env.capabilities_summary();
+        assert!(
+            summary
+                .iter()
+                .any(|item| item == "需要环境变量：CORP_REGION、CORP_TOKEN"),
+            "环境变量要按键名排序列出：{summary:?}"
+        );
+        assert!(
+            !summary.iter().any(|item| item.contains("secret-value")),
+            "摘要绝不能泄露环境变量的值"
+        );
     }
 }

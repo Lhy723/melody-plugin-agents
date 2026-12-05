@@ -191,6 +191,25 @@ impl TodoRepo {
         })
     }
 
+    /// 把所有「执行中」的任务退回「排队中」，返回被改动的条数。
+    ///
+    /// 用途：daemon 重启后，上一次进程留下的 `running` 已经没有对应的子进程，
+    /// 不收回就会永远卡在「执行中」。状态与 `updated_at` 在同一条 UPDATE 里改，
+    /// 要么全改要么全不改；其它状态（含 `paused` / `review`）一律不碰。
+    pub fn requeue_running(&self) -> DbResult<usize> {
+        self.db.with_conn(|conn| {
+            execute(
+                conn,
+                "UPDATE todos SET status = ?1, updated_at = ?2 WHERE status = ?3",
+                params![
+                    TodoStatus::Queued.as_str(),
+                    now_ms(),
+                    TodoStatus::Running.as_str()
+                ],
+            )
+        })
+    }
+
     /// 删除任务。
     pub fn delete(&self, id: &str) -> DbResult<bool> {
         self.db.with_conn(|conn| {
@@ -214,5 +233,128 @@ impl TodoRepo {
                 params![workspace_id, status],
             )
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Workspace;
+
+    fn memory_db() -> DbResult<Db> {
+        let db = Db::open_in_memory()?;
+        db.migrate()?;
+        Ok(db)
+    }
+
+    fn workspace(db: &Db) -> DbResult<Workspace> {
+        let workspace = Workspace::new("待办", "/tmp/todos");
+        crate::repo::WorkspaceRepo::new(db.clone()).insert(&workspace)?;
+        Ok(workspace)
+    }
+
+    #[test]
+    fn paused_state_transitions_follow_the_queue_rules() {
+        assert_eq!(TodoStatus::ALL.len(), 7);
+        assert_eq!(TodoStatus::Paused.as_str(), "paused");
+        assert_eq!(TodoStatus::parse("paused"), Some(TodoStatus::Paused));
+        assert!(TodoStatus::NAMES.contains("paused"));
+
+        assert!(TodoStatus::Queued.can_transition_to(TodoStatus::Paused));
+        assert!(TodoStatus::Paused.can_transition_to(TodoStatus::Queued));
+        assert!(TodoStatus::Paused.can_transition_to(TodoStatus::Running));
+        assert!(TodoStatus::Paused.can_transition_to(TodoStatus::Cancelled));
+
+        // 运行中不能直接暂停（要先取消），暂停态也不能直接跳终态。
+        assert!(!TodoStatus::Running.can_transition_to(TodoStatus::Paused));
+        assert!(!TodoStatus::Paused.can_transition_to(TodoStatus::Paused));
+        assert!(!TodoStatus::Paused.can_transition_to(TodoStatus::Merged));
+        assert!(!TodoStatus::Paused.can_transition_to(TodoStatus::Review));
+        assert!(!TodoStatus::Merged.can_transition_to(TodoStatus::Paused));
+        assert!(!TodoStatus::Failed.can_transition_to(TodoStatus::Paused));
+        assert!(!TodoStatus::Cancelled.can_transition_to(TodoStatus::Paused));
+    }
+
+    #[test]
+    fn paused_is_persisted_and_running_cannot_pause() -> Result<(), Box<dyn std::error::Error>> {
+        let db = memory_db()?;
+        let workspace = workspace(&db)?;
+        let repo = TodoRepo::new(db.clone());
+
+        let todo = Todo::new(workspace.id.clone(), "可以暂停");
+        repo.insert(&todo)?;
+
+        assert!(repo.transition(&todo.id, TodoStatus::Paused)?);
+        assert_eq!(
+            repo.get(&todo.id)?.map(|row| row.status),
+            Some(TodoStatus::Paused)
+        );
+
+        assert!(repo.transition(&todo.id, TodoStatus::Running)?);
+        let error = repo
+            .transition(&todo.id, TodoStatus::Paused)
+            .err()
+            .ok_or("运行中的任务不允许暂停")?;
+        assert!(
+            error.to_string().contains("不能从 running 流转到 paused"),
+            "实际错误：{error}"
+        );
+        assert_eq!(
+            repo.get(&todo.id)?.map(|row| row.status),
+            Some(TodoStatus::Running),
+            "被拒绝的流转不能改状态"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn requeue_running_only_touches_running_rows() -> Result<(), Box<dyn std::error::Error>> {
+        let db = memory_db()?;
+        let workspace = workspace(&db)?;
+        let repo = TodoRepo::new(db.clone());
+
+        let queued = Todo::new(workspace.id.clone(), "排队");
+        let running = Todo::new(workspace.id.clone(), "执行中");
+        let paused = Todo::new(workspace.id.clone(), "暂停");
+        let review = Todo::new(workspace.id.clone(), "待评审");
+        let merged = Todo::new(workspace.id.clone(), "已合并");
+        for todo in [&queued, &running, &paused, &review, &merged] {
+            repo.insert(todo)?;
+        }
+        repo.transition(&running.id, TodoStatus::Running)?;
+        repo.transition(&paused.id, TodoStatus::Paused)?;
+        repo.transition(&review.id, TodoStatus::Running)?;
+        repo.transition(&review.id, TodoStatus::Review)?;
+        repo.transition(&merged.id, TodoStatus::Running)?;
+        repo.transition(&merged.id, TodoStatus::Review)?;
+        repo.transition(&merged.id, TodoStatus::Merged)?;
+
+        assert_eq!(repo.requeue_running()?, 1, "只应改掉唯一一条 running");
+
+        assert_eq!(
+            repo.get(&queued.id)?.map(|row| row.status),
+            Some(TodoStatus::Queued)
+        );
+        assert_eq!(
+            repo.get(&running.id)?.map(|row| row.status),
+            Some(TodoStatus::Queued),
+            "running 必须退回 queued"
+        );
+        assert_eq!(
+            repo.get(&paused.id)?.map(|row| row.status),
+            Some(TodoStatus::Paused),
+            "paused 不能被重启恢复顺手放出来"
+        );
+        assert_eq!(
+            repo.get(&review.id)?.map(|row| row.status),
+            Some(TodoStatus::Review)
+        );
+        assert_eq!(
+            repo.get(&merged.id)?.map(|row| row.status),
+            Some(TodoStatus::Merged)
+        );
+
+        assert_eq!(repo.requeue_running()?, 0, "没有 running 时是幂等的");
+        Ok(())
     }
 }

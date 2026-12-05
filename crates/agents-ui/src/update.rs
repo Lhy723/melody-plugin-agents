@@ -351,6 +351,38 @@ pub enum ViewUpdate {
         /// 通知列表（追加）。
         notices: Vec<NoticeVm>,
     },
+    /// 一个 Agent 的安装态变化（安装 / 升级完成）。
+    ///
+    /// `capabilities` 是 daemon 从 Agent 自己的清单里读到的能力名；UI 只负责展示，
+    /// 不按能力名做任何分支 —— 否则「加一个能力」就变成一次 UI 改动。
+    AgentInstallStatus {
+        /// Agent id。
+        agent_id: String,
+        /// 是否已安装。
+        installed: bool,
+        /// 已安装版本（未安装时为 `None`）。
+        version: Option<String>,
+        /// 能力名列表。
+        capabilities: Vec<String>,
+        /// 结果说明（中文，直接展示）。
+        message: String,
+    },
+    /// 会话交接完成（daemon 已为新 Agent 建好会话）。
+    HandoffCreated {
+        /// 新会话 id（daemon 建的那个）。
+        session_id: String,
+        /// 接手的 Agent id。
+        target_agent: String,
+        /// 结果说明（中文）。
+        message: String,
+    },
+    /// 会话导出完成。
+    ConversationExported {
+        /// 导出文件路径。
+        path: String,
+        /// 结果说明（中文，可为空）。
+        message: String,
+    },
     /// 出错。
     Error {
         /// 中文错误文案。

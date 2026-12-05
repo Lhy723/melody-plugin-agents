@@ -16,6 +16,7 @@
 
 use std::path::PathBuf;
 
+use crate::error::{AcpError, AcpResult};
 use crate::parsers::{format_epoch_ms, tool_summary_line};
 use crate::transcript::{truncate_chars, Transcript, TranscriptMessage, TranscriptRole};
 
@@ -225,6 +226,36 @@ pub fn handoff(
     }
 }
 
+/// 带前置校验的交接入口（daemon 面向用户的路径用它）。
+///
+/// [`handoff`] 本身是纯渲染函数：空 transcript 也能产出「一段空上下文」的
+/// prompt，不会报错。但「把空会话交接给另一个 Agent」几乎总是调用方的 bug
+/// （源会话选错、消息还没落库），继续生成只会让目标 Agent 收到一段无意义提示。
+/// 所以这里显式拒绝，并给出可以直接展示的中文原因。
+///
+/// 成功时结果与 [`handoff`] 完全一致（同一个渲染实现）。
+pub fn handoff_checked(
+    transcript: &Transcript,
+    target_agent: &str,
+    mode: HandoffMode,
+    options: &HandoffOptions,
+) -> AcpResult<HandoffBundle> {
+    if target_agent.trim().is_empty() {
+        return Err(AcpError::config("交接目标 Agent 不能为空"));
+    }
+    if transcript.messages.is_empty() {
+        let source = if transcript.agent_id.trim().is_empty() {
+            "未知 Agent"
+        } else {
+            transcript.agent_id.trim()
+        };
+        return Err(AcpError::config(format!(
+            "源会话（{source}）没有可交接的消息"
+        )));
+    }
+    Ok(handoff(transcript, target_agent, mode, options))
+}
+
 /// 保留窗口的起始下标。
 fn retain_start(messages: &[TranscriptMessage], turns: usize) -> usize {
     let turns = turns.max(1);
@@ -410,4 +441,90 @@ fn collect_attachments(
         }
     }
     attachments
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_transcript_is_rejected_with_a_clear_error() -> Result<(), Box<dyn std::error::Error>> {
+        let transcript = Transcript::new("claude-code", "/tmp/nonexistent-transcript.jsonl");
+        let error = handoff_checked(
+            &transcript,
+            "codex",
+            HandoffMode::Continue,
+            &HandoffOptions::default(),
+        )
+        .err()
+        .ok_or("空 transcript 必须被拒绝")?;
+        assert!(
+            error.to_string().contains("没有可交接的消息"),
+            "错误要说清原因：{error}"
+        );
+        assert!(
+            error.to_string().contains("claude-code"),
+            "错误要点名源 Agent：{error}"
+        );
+
+        // 纯渲染入口保持宽容（供预览/历史回放调用），但不产出任何消息。
+        let bundle = handoff(
+            &transcript,
+            "codex",
+            HandoffMode::Continue,
+            &HandoffOptions::default(),
+        );
+        assert_eq!(bundle.retained_messages, 0);
+        assert_eq!(bundle.dropped_messages, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn empty_target_is_rejected() -> Result<(), Box<dyn std::error::Error>> {
+        let transcript = Transcript::from_messages(
+            "claude-code",
+            "交接",
+            vec![("user", "继续修登录", Some(1_000i64))],
+        );
+        let error = handoff_checked(
+            &transcript,
+            "   ",
+            HandoffMode::Continue,
+            &HandoffOptions::default(),
+        )
+        .err()
+        .ok_or("空目标必须被拒绝")?;
+        assert!(error.to_string().contains("目标 Agent 不能为空"));
+        Ok(())
+    }
+
+    #[test]
+    fn non_empty_transcript_hands_off_through_the_same_renderer(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let transcript = Transcript::from_messages(
+            "claude-code",
+            "修登录",
+            vec![
+                ("user", "点提交没反应", Some(1_000i64)),
+                ("assistant", "我先看日志", Some(2_000i64)),
+            ],
+        );
+        let checked = handoff_checked(
+            &transcript,
+            "codex",
+            HandoffMode::Continue,
+            &HandoffOptions::default(),
+        )?;
+        let plain = handoff(
+            &transcript,
+            "codex",
+            HandoffMode::Continue,
+            &HandoffOptions::default(),
+        );
+        assert_eq!(checked.prompt_md, plain.prompt_md);
+        assert_eq!(checked.retained_messages, 2);
+        assert!(checked.prompt_md.contains("点提交没反应"));
+        assert!(checked.prompt_md.contains("继续完成尚未完成的待办"));
+        Ok(())
+    }
 }

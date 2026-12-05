@@ -85,7 +85,9 @@ pub fn task_from_row(todo: &Todo, workspace_root: &Path) -> TodoTask {
 
 fn runtime_status(status: TodoStatus) -> RuntimeTodoStatus {
     match status {
-        TodoStatus::Queued => RuntimeTodoStatus::Queued,
+        // `paused` 是调度层状态：runtime 的队列只认「跑不跑」，暂停项不会被
+        // `list_ready` 领走（它只查 `queued`），所以映射成 `queued` 不会误跑。
+        TodoStatus::Queued | TodoStatus::Paused => RuntimeTodoStatus::Queued,
         TodoStatus::Running => RuntimeTodoStatus::Running,
         TodoStatus::Review => RuntimeTodoStatus::Review,
         TodoStatus::Merged => RuntimeTodoStatus::Merged,
@@ -709,31 +711,15 @@ pub fn build_registry(db: &agents_db::Db) -> agents_acp::AgentRegistry {
         }
     };
     for row in rows {
-        let args: Vec<String> = row
-            .args_json
-            .as_deref()
-            .and_then(|text| serde_json::from_str(text).ok())
-            .unwrap_or_default();
-        let env: std::collections::BTreeMap<String, String> = row
-            .env_json
-            .as_deref()
-            .and_then(|text| serde_json::from_str(text).ok())
-            .unwrap_or_default();
-        let distribution = row
-            .distribution_json
-            .as_deref()
-            .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
-            .and_then(|value| agents_acp::Distribution::from_json(&value).ok());
-        let spec = agents_acp::CustomAgentSpec {
-            id: row.id.clone(),
-            name: row.name.clone(),
-            description: String::new(),
-            command: row.command.clone(),
-            args,
-            env,
-            distribution,
-            website: String::new(),
-            docs_url: String::new(),
+        let spec = match custom_spec_from_row(&row) {
+            Ok(spec) => spec,
+            Err(error) => {
+                eprintln!(
+                    "melody.agents：自定义 Agent `{}` 读取失败，已跳过：{error}",
+                    row.id
+                );
+                continue;
+            }
         };
         if let Err(error) = registry.register_custom(spec) {
             eprintln!(
@@ -743,6 +729,50 @@ pub fn build_registry(db: &agents_db::Db) -> agents_acp::AgentRegistry {
         }
     }
     registry
+}
+
+/// 数据库行 → `CustomAgentSpec`（注册表与安装/升级探测共用同一套解析）。
+fn custom_spec_from_row(
+    row: &agents_db::CustomAgent,
+) -> agents_acp::AcpResult<agents_acp::CustomAgentSpec> {
+    let args: Vec<String> = row
+        .args_json
+        .as_deref()
+        .and_then(|text| serde_json::from_str(text).ok())
+        .unwrap_or_default();
+    let env: std::collections::BTreeMap<String, String> = row
+        .env_json
+        .as_deref()
+        .and_then(|text| serde_json::from_str(text).ok())
+        .unwrap_or_default();
+    let distribution = row
+        .distribution_json
+        .as_deref()
+        .map(|text| {
+            serde_json::from_str::<serde_json::Value>(text)
+                .map_err(|error| agents_acp::AcpError::registry(format!("分发表无法解析：{error}")))
+        })
+        .transpose()?
+        .map(|value| agents_acp::Distribution::from_json(&value))
+        .transpose()?;
+    Ok(agents_acp::CustomAgentSpec {
+        id: row.id.clone(),
+        name: row.name.clone(),
+        description: String::new(),
+        command: row.command.clone(),
+        args,
+        env,
+        distribution,
+        website: String::new(),
+        docs_url: String::new(),
+    })
+}
+
+/// 数据库行 → 已校验的 `AgentPreset`（新创建、还没进注册表的自定义 Agent 用）。
+pub fn preset_from_custom_row(
+    row: &agents_db::CustomAgent,
+) -> agents_acp::AcpResult<agents_acp::AgentPreset> {
+    custom_spec_from_row(row)?.into_preset()
 }
 
 /// 给 `Bridge` / `Server` 用的默认并发（与 settings 默认值一致）。

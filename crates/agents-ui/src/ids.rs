@@ -90,6 +90,16 @@ pub(crate) const CONV_FORK: &str = "conv-fork";
 pub(crate) const CONV_CLOSE: &str = "conv-close";
 /// 主区：为当前会话创建 worktree。
 pub(crate) const CONV_WORKTREE: &str = "conv-worktree";
+/// 主区：导出当前会话。
+pub(crate) const CONV_EXPORT: &str = "conv-export";
+/// 主区：交接目标 Agent 下拉。
+pub(crate) const CONV_HANDOFF_AGENT: &str = "conv-handoff-agent";
+/// 主区：把会话交接出去。
+pub(crate) const CONV_HANDOFF: &str = "conv-handoff";
+/// 主区：交接结果提示容器（始终存在，便于整块替换）。
+pub(crate) const CONV_HANDOFF_RESULT: &str = "conv-handoff-result";
+/// 主区：单条消息「从这里分叉」按钮前缀（后接消息节点段）。
+pub(crate) const MSG_FORK_PREFIX: &str = "msg-fork-";
 
 /// 中间区：代码面板容器。
 pub(crate) const CENTER_CODE_PANE: &str = "center-code-pane";
@@ -210,6 +220,16 @@ pub(crate) const CUSTOM_AGENT_CREATE: &str = "custom-agent-create";
 pub(crate) const CUSTOM_AGENT_TEST_PREFIX: &str = "custom-agent-test-";
 /// 设置：移除 Agent 前缀。
 pub(crate) const CUSTOM_AGENT_REMOVE_PREFIX: &str = "custom-agent-remove-";
+/// 设置：安装 / 升级内置预设前缀（后接 `custom_agents` 的原始下标）。
+///
+/// 与 [`CUSTOM_AGENT_TEST_PREFIX`] 同序：内置预设与自定义 Agent 共用一张表，
+/// 下标必须取原始列表的位置，否则事件会打在别的行上。
+pub(crate) const CUSTOM_AGENT_INSTALL_PREFIX: &str = "custom-agent-install-";
+/// 设置：安装 / 升级预设前缀（后接 `agents` 下拉列表下标）。
+///
+/// daemon 还没推注册表时，预设表退回「composer 的 Agent 下拉」，那一份列表
+/// 与 `custom_agents` 不是同一个数组，所以另起一个前缀，避免下标串台。
+pub(crate) const AGENT_PRESET_INSTALL_PREFIX: &str = "agent-preset-install-";
 
 /// 预览页：工作表下拉。
 pub(crate) const OFFICE_SHEET: &str = "office-sheet";
@@ -395,6 +415,8 @@ pub(crate) const TERMINAL_TABS: &str = "terminal-tabs";
 pub(crate) const TERMINAL_NEW: &str = "terminal-new";
 /// 底部终端：关闭当前。
 pub(crate) const TERMINAL_CLOSE: &str = "terminal-close";
+/// 底部终端：清空当前 pane 的可见输出。
+pub(crate) const TERMINAL_CLEAR: &str = "terminal-clear";
 /// 底部终端：终端槽。
 pub(crate) const TERMINAL_VIEW: &str = "terminal-view";
 
@@ -422,6 +444,10 @@ pub(crate) const BOARD_TODO_RUN_PREFIX: &str = "board-todo-run-";
 pub(crate) const BOARD_TODO_MERGE_PREFIX: &str = "board-todo-merge-";
 /// 看板页：待办取消前缀。
 pub(crate) const BOARD_TODO_CANCEL_PREFIX: &str = "board-todo-cancel-";
+/// 看板页：待办暂停前缀。
+pub(crate) const BOARD_TODO_PAUSE_PREFIX: &str = "board-todo-pause-";
+/// 看板页：待办继续前缀。
+pub(crate) const BOARD_TODO_RESUME_PREFIX: &str = "board-todo-resume-";
 /// 看板页：清理待办 worktree 前缀。
 pub(crate) const BOARD_TODO_CLEAN_PREFIX: &str = "board-todo-clean-";
 

@@ -535,6 +535,12 @@ pub struct TodoVm {
     /// 让一个还没审查的改动被一键合进主分支。
     #[serde(default)]
     pub can_merge: bool,
+    /// 是否已暂停。
+    ///
+    /// 暂停只表示「不再往下跑」：worktree、改动、排队位置都保留。合并 / 丢弃
+    /// 的规则不受它影响 —— 已暂停的改动照样可以审查合并，也可以丢弃。
+    #[serde(default)]
+    pub paused: bool,
 }
 
 /// 看板上的一张会话卡片。
@@ -704,6 +710,12 @@ pub struct AutomationVm {
     /// 下次运行时刻（Unix 秒，UTC）。
     #[serde(default)]
     pub next_run_at: Option<i64>,
+    /// 是否正在运行（手动触发或到点触发都算）。
+    ///
+    /// 运行中的自动化不能再「立即运行」：连点两次等于在同一份工作区里并行跑两遍
+    /// 同一段提示词，产物会互相覆盖。
+    #[serde(default)]
+    pub running: bool,
 }
 
 /// 一个打开的文件标签。
@@ -787,7 +799,25 @@ pub struct CustomAgentVm {
     /// 是否是内置预设（内置项只能测，不能改/删）。
     #[serde(default)]
     pub builtin: bool,
+    /// 是否已装到本机。
+    ///
+    /// 内置预设是「可以选，但不一定装好了」：没装的时候点「安装」才会把命令
+    /// 落到配置里，装好之后才能在会话里真正拉起进程。
+    #[serde(default)]
+    pub installed: bool,
+    /// 已安装版本（未安装时为 `None`）。
+    #[serde(default)]
+    pub version: Option<String>,
+    /// 能力名列表（daemon 从 Agent 自己的清单里读，UI 只展示）。
+    #[serde(default)]
+    pub capabilities: Vec<String>,
 }
+
+/// 「预设 Agent 行」的历史名字。
+///
+/// 内部一直没有独立的 `AgentVm` 类型：预设行就是 [`CustomAgentVm`]（`builtin`
+/// 为真那一批）。这个别名只是把两侧的称呼对齐，免得 daemon 侧再抄一份结构体。
+pub type AgentVm = CustomAgentVm;
 
 /// 一个可调试的浏览器标签页。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -871,6 +901,14 @@ pub struct DelegationVm {
 /// 也不要把「已拒绝」显示成「未知」。
 pub fn status_label(raw: &str) -> String {
     let key = raw.trim();
+    // 带原因的状态值（daemon 可能写成 `failed: …`、`skipped（…）`）：前缀按下面
+    // 的映射表翻译，原因原样保留 —— 否则中文界面里会漏出英文状态词。
+    if let Some(reason) = status_reason(key, "failed:") {
+        return join_status_reason("失败", reason);
+    }
+    if let Some(reason) = status_reason(key, "skipped") {
+        return join_status_reason("已跳过", reason);
+    }
     let label = match key.to_ascii_lowercase().as_str() {
         "open" => "待处理",
         "closed" => "已关闭",
@@ -891,6 +929,32 @@ pub fn status_label(raw: &str) -> String {
         _ => return key.to_string(),
     };
     label.to_string()
+}
+
+/// `key` 以 `prefix`（ASCII、大小写不敏感）开头且紧跟的字符不是标识符字符时，
+/// 返回原始大小写的后缀；`prefix` 后面还有字母/数字/下划线（例如
+/// `skipped_lines`）就不算状态前缀。
+fn status_reason<'a>(key: &'a str, prefix: &str) -> Option<&'a str> {
+    let lowered = key.to_ascii_lowercase();
+    let rest_lower = lowered.strip_prefix(prefix)?;
+    let rest = &key[key.len() - rest_lower.len()..];
+    match rest.chars().next() {
+        None => Some(""),
+        Some(ch) if !ch.is_ascii_alphanumeric() && ch != '_' => Some(rest.trim()),
+        _ => None,
+    }
+}
+
+/// 拼「中文状态 + 原因」：原因本身带中文括号时直接接上，否则用冒号分隔。
+fn join_status_reason(label: &str, reason: &str) -> String {
+    if reason.is_empty() {
+        return label.to_string();
+    }
+    if reason.starts_with('（') || reason.starts_with('(') {
+        format!("{label}{reason}")
+    } else {
+        format!("{label}：{reason}")
+    }
 }
 
 /// 通知级别。
@@ -1239,6 +1303,18 @@ mod tests {
         // 不认识的词原样保留，不把信息抹成「未知」。
         assert_eq!(status_label("waiting-review"), "waiting-review");
         assert_eq!(status_label(""), "未知");
+        // 带原因的状态：前缀翻中文，原因保留，不能漏出英文状态词。
+        assert_eq!(
+            status_label("skipped（上一轮仍在运行）"),
+            "已跳过（上一轮仍在运行）"
+        );
+        assert_eq!(
+            status_label("failed: 会话没能启动 Agent"),
+            "失败：会话没能启动 Agent"
+        );
+        assert_eq!(status_label("FAILED:"), "失败");
+        // 只是前缀相同的标识符不能被当成状态词。
+        assert_eq!(status_label("skipped_lines"), "skipped_lines");
     }
 
     /// 新 VM 的字段可以缺省（daemon 只推它知道的那几列）。

@@ -864,6 +864,9 @@ fn custom_agents() -> Vec<CustomAgentVm> {
             args: String::new(),
             env: String::new(),
             builtin: true,
+            installed: false,
+            version: None,
+            capabilities: Vec::new(),
         },
         CustomAgentVm {
             id: "local-1".to_string(),
@@ -872,6 +875,9 @@ fn custom_agents() -> Vec<CustomAgentVm> {
             args: "run qwen2.5-coder".to_string(),
             env: "OLLAMA_HOST=127.0.0.1".to_string(),
             builtin: false,
+            installed: false,
+            version: None,
+            capabilities: Vec::new(),
         },
     ]
 }
@@ -1029,6 +1035,7 @@ fn a_todo_that_is_not_in_review_cannot_be_merged() {
             worktree_path: "/tmp/wt/todo-9".to_string(),
             diff_summary: "1 个文件 +12 −0".to_string(),
             can_merge: false,
+            paused: false,
         }],
     });
     open_tab(&mut view, "center-tabs", "center-tab-board");
