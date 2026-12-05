@@ -16,12 +16,19 @@ use agents_ui::{
 };
 
 /// 工作区行 → VM。
+///
+/// 三个「界面形态」字段（两个分栏比例 + 打开中的标签）原样带出去：UI 收到
+/// `Workspaces` 时据此恢复版式。数据库里 `None` 的比例序列化成 0.0，UI 把
+/// 0.0 解释为「没保存过」，不会把分栏压成一条线。
 pub fn workspace_vm(row: &Workspace) -> WorkspaceVm {
     WorkspaceVm {
         id: row.id.clone(),
         name: row.name.clone(),
         root_path: row.root_path.clone(),
         default_agent: row.default_agent.clone().unwrap_or_default(),
+        split_ratio: row.split_ratio.unwrap_or(0.0),
+        bottom_ratio: row.bottom_ratio.unwrap_or(0.0),
+        open_tabs: row.open_tabs(),
     }
 }
 
@@ -81,6 +88,13 @@ pub fn message_role(role: MessageRole) -> UiRole {
 }
 
 /// 待办行 → VM。
+///
+/// `can_merge` 是**门禁**而不是展示：只有 `review` 状态才允许一键合进主分支。
+/// 这个判定必须与 `merge_todo` 的服务器侧检查一致（两边都写，是为了防止
+/// 过期事件绕过 UI 的禁用态）。
+///
+/// `diff_summary` 需要读 worktree 的 git 状态，属于 I/O，在 `reload_todos`
+/// 里补；这里给空串。
 pub fn todo_vm(row: &Todo) -> TodoVm {
     TodoVm {
         id: row.id.clone(),
@@ -88,6 +102,8 @@ pub fn todo_vm(row: &Todo) -> TodoVm {
         status: todo_status(row.status),
         agent_id: row.agent_id.clone().unwrap_or_default(),
         worktree_path: row.worktree_path.clone().unwrap_or_default(),
+        diff_summary: String::new(),
+        can_merge: matches!(row.status, TodoStatus::Review),
     }
 }
 
@@ -107,14 +123,30 @@ pub fn todo_status(status: TodoStatus) -> UiTodoStatus {
 }
 
 /// 自动化行 → VM。
-pub fn automation_vm(row: &Automation) -> AutomationVm {
+///
+/// `prompt` 从 `composer_json` 里取（编辑时回填）；`next_run_at` 由调用方用
+/// `CronScheduler` 算好后传入（这个函数保持纯函数，不碰时钟）。
+pub fn automation_vm(row: &Automation, next_run_at: Option<i64>) -> AutomationVm {
     AutomationVm {
         id: row.id.clone(),
         name: row.name.clone(),
         cron: row.cron_expr.clone(),
         enabled: row.enabled,
         last_status: row.last_status.clone().unwrap_or_default(),
+        prompt: composer_prompt(row.composer_json.as_deref()),
+        next_run_at,
     }
+}
+
+/// 从 `composer_json` 里取 prompt（坏 JSON / 缺字段时给 `None`）。
+pub fn composer_prompt(composer_json: Option<&str>) -> Option<String> {
+    let text = composer_json?;
+    let value = serde_json::from_str::<serde_json::Value>(text).ok()?;
+    value
+        .get("prompt")
+        .and_then(|value| value.as_str())
+        .filter(|value| !value.trim().is_empty())
+        .map(str::to_string)
 }
 
 /// 技能行 → VM。

@@ -145,6 +145,94 @@ pub(crate) const RIGHT_COMMIT_OPEN: &str = "right-commit-open";
 /// 右抽屉：仓库面板容器。
 pub(crate) const REPO_BODY: &str = "repo-body";
 
+/// 右抽屉「代码」页：文件标签条容器。
+pub(crate) const RIGHT_FILE_TABS: &str = "right-file-tabs";
+/// 右抽屉「代码」页：单个文件标签前缀（后接序号）。
+pub(crate) const FILE_TAB_PREFIX: &str = "file-tab-";
+/// 右抽屉「代码」页：关闭某个文件标签前缀（后接序号）。
+pub(crate) const FILE_TAB_CLOSE_PREFIX: &str = "file-tab-close-";
+
+/// 仓库页：分支选择下拉。
+pub(crate) const REPO_BRANCH_SELECT: &str = "repo-branch-select";
+/// 仓库页：新分支名输入框。
+pub(crate) const REPO_BRANCH_INPUT: &str = "repo-branch-input";
+/// 仓库页：新建分支。
+pub(crate) const REPO_BRANCH_CREATE: &str = "repo-branch-create";
+/// 仓库页：切换分支。
+pub(crate) const REPO_BRANCH_CHECKOUT: &str = "repo-branch-checkout";
+/// 仓库页：删除分支。
+pub(crate) const REPO_BRANCH_DELETE: &str = "repo-branch-delete";
+
+/// 右抽屉仓库面板：议题 / 拉取请求状态筛选。
+pub(crate) const REPO_FILTER_STATE: &str = "repo-filter-state";
+/// 右抽屉仓库面板：议题 / 拉取请求关键词筛选。
+pub(crate) const REPO_FILTER_QUERY: &str = "repo-filter-query";
+/// 模态：合并拉取请求确认。
+pub(crate) const MODAL_MERGE_PR: &str = "modal-merge-pr";
+/// 模态：合并方式下拉。
+pub(crate) const REPO_MERGE_METHOD: &str = "repo-merge-method";
+/// 模态：确认合并。
+pub(crate) const REPO_MERGE_CONFIRM: &str = "repo-merge-confirm";
+/// 模态：取消合并。
+pub(crate) const REPO_MERGE_CANCEL: &str = "repo-merge-cancel";
+
+/// 自动化页：行内「历史」前缀。
+pub(crate) const AUTOMATIONS_HISTORY_PREFIX: &str = "automations-history-";
+/// 模态：自动化运行历史。
+pub(crate) const MODAL_AUTOMATION_HISTORY: &str = "modal-automation-history";
+/// 模态：关闭运行历史。
+pub(crate) const AUTOMATION_HISTORY_CLOSE: &str = "automation-history-close";
+
+/// 设置：备份恢复目录。
+pub(crate) const SYNC_RESTORE_PATH: &str = "sync-restore-path";
+/// 设置：从备份恢复（打开确认）。
+pub(crate) const SYNC_RESTORE_OPEN: &str = "sync-restore-open";
+/// 模态：从备份恢复确认。
+pub(crate) const MODAL_RESTORE_BACKUP: &str = "modal-restore-backup";
+/// 模态：确认恢复。
+pub(crate) const RESTORE_CONFIRM: &str = "restore-confirm";
+/// 模态：取消恢复。
+pub(crate) const RESTORE_CANCEL: &str = "restore-cancel";
+/// 设置：恢复结果提示容器。
+pub(crate) const RESTORE_RESULT: &str = "restore-result";
+
+/// 设置：自定义 Agent 名称。
+pub(crate) const CUSTOM_AGENT_NAME: &str = "custom-agent-name";
+/// 设置：自定义 Agent 命令。
+pub(crate) const CUSTOM_AGENT_COMMAND: &str = "custom-agent-command";
+/// 设置：自定义 Agent 参数。
+pub(crate) const CUSTOM_AGENT_ARGS: &str = "custom-agent-args";
+/// 设置：自定义 Agent 环境变量。
+pub(crate) const CUSTOM_AGENT_ENV: &str = "custom-agent-env";
+/// 设置：新建自定义 Agent。
+pub(crate) const CUSTOM_AGENT_CREATE: &str = "custom-agent-create";
+/// 设置：测试 Agent 前缀。
+pub(crate) const CUSTOM_AGENT_TEST_PREFIX: &str = "custom-agent-test-";
+/// 设置：移除 Agent 前缀。
+pub(crate) const CUSTOM_AGENT_REMOVE_PREFIX: &str = "custom-agent-remove-";
+
+/// 预览页：工作表下拉。
+pub(crate) const OFFICE_SHEET: &str = "office-sheet";
+/// 预览页：用系统应用打开。
+pub(crate) const OFFICE_OPEN_SYSTEM: &str = "office-open-system";
+
+/// 看板页：列数下拉。
+pub(crate) const BOARD_COLUMNS_SELECT: &str = "board-columns-select";
+/// 看板页：待办丢弃前缀。
+pub(crate) const BOARD_TODO_DISCARD_PREFIX: &str = "board-todo-discard-";
+
+/// 对话页：活动委托条容器。
+pub(crate) const CONV_DELEGATION_BAR: &str = "conv-delegation-bar";
+/// 对话页：委托条上的 Steer 输入框。
+pub(crate) const CONV_DELEGATION_STEER: &str = "conv-delegation-steer";
+/// 对话页：委托条上的 Steer 发送。
+pub(crate) const CONV_DELEGATION_STEER_SEND: &str = "conv-delegation-steer-send";
+/// 对话页：委托条上的取消。
+pub(crate) const CONV_DELEGATION_CANCEL: &str = "conv-delegation-cancel";
+
+/// 底部终端：当前 pane 的运行状态容器。
+pub(crate) const TERMINAL_STATUS: &str = "terminal-status";
+
 /// 右抽屉：标签页。
 pub(crate) const RIGHT_TABS: &str = "right-tabs";
 /// 右抽屉：文件过滤输入框。

@@ -1467,3 +1467,164 @@ fn read_pids(path: &Path) -> Vec<u32> {
         })
         .unwrap_or_default()
 }
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 10. 终端退出码留在视图里（P1）
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// dispatch 一个输入事件（`input_changed` 的字段名与协议一致）。
+fn dispatch_input(
+    daemon: &mut Daemon,
+    request_id: u64,
+    id: &str,
+    value: &str,
+) -> Result<(), Box<dyn Error>> {
+    daemon.send(&serde_json::json!({
+        "type": "dispatch",
+        "request_id": request_id,
+        "event": { "type": "input_changed", "id": id, "value": value },
+        "settings": {},
+    }))?;
+    let ack = daemon
+        .recv_kind("response", Duration::from_secs(10))
+        .map_err(|error| daemon.attach_stderr(error))?;
+    if ack["ok"] != true {
+        return Err(format!("输入事件被拒：{ack}").into());
+    }
+    Ok(())
+}
+
+/// dispatch 一个按钮点击。
+fn dispatch_click(daemon: &mut Daemon, request_id: u64, id: &str) -> Result<(), Box<dyn Error>> {
+    daemon.send(&serde_json::json!({
+        "type": "dispatch",
+        "request_id": request_id,
+        "event": { "type": "button_click", "id": id },
+        "settings": {},
+    }))?;
+    let ack = daemon
+        .recv_kind("response", Duration::from_secs(10))
+        .map_err(|error| daemon.attach_stderr(error))?;
+    if ack["ok"] != true {
+        return Err(format!("按钮事件被拒：{ack}").into());
+    }
+    Ok(())
+}
+
+#[test]
+fn terminal_exit_code_stays_visible_in_the_view() -> TestResult {
+    let config = tempfile::tempdir()?;
+    let authorized = tempfile::tempdir()?;
+    let plugin = tempfile::tempdir()?;
+    let mut daemon = Daemon::spawn(
+        config,
+        authorized,
+        plugin,
+        &[("MELODY_AGENTS_TEST_SHELL", "/bin/sh".to_string())],
+    )?;
+    daemon.start(serde_json::json!({}))?;
+
+    dispatch_click(&mut daemon, 10, "terminal-new")?;
+    // 等 pane 真的建出来再写输入：`new_terminal` 是异步 effect，点完按钮时
+    // PTY 可能还没就绪（并行跑测试时更容易踩到），那时写入会被直接丢掉。
+    wait_render_contains(&mut daemon, "terminal-region", Duration::from_secs(15))
+        .map_err(|error| daemon.attach_stderr(error))?;
+
+    // 进程退出后：状态条显示退出码，pane 不被自动摘掉。
+    // 写法上「发一次输入 + 轮询视图」而不是「发一次 + 死等」：shell 没起来之前
+    // 写进去的字节会被丢弃，重发一次是无害的（进程已经退出时写入只是报错）。
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut view;
+    loop {
+        daemon.send(&serde_json::json!({
+            "type": "terminal_input",
+            "pane_id": "term-1",
+            "bytes": b"exit 7\n".to_vec(),
+        }))?;
+        view = wait_render_contains(&mut daemon, "已退出（7）", Duration::from_secs(2));
+        if view.is_ok() || Instant::now() >= deadline {
+            break;
+        }
+    }
+    let view = view.map_err(|error| daemon.attach_stderr(error))?;
+    assert!(
+        view.to_string().contains("term-1"),
+        "退出后 pane 仍要保留（否则退出码来不及看）：{view}"
+    );
+
+    let status = daemon.shutdown()?;
+    assert_eq!(status.code(), Some(0));
+    Ok(())
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 11. 备份 → 恢复闭环（P1）
+// ═══════════════════════════════════════════════════════════════════════════
+
+#[test]
+fn backup_then_restore_lands_in_a_fresh_config_directory() -> TestResult {
+    let config = tempfile::tempdir()?;
+    let authorized = tempfile::tempdir()?;
+    let plugin = tempfile::tempdir()?;
+    let backup_path = config.path().join("e2e-backup.mab");
+    let mut daemon = Daemon::spawn(
+        config,
+        authorized,
+        plugin,
+        &[(
+            "MELODY_AGENTS_BACKUP_PASSPHRASE",
+            "e2e-passphrase".to_string(),
+        )],
+    )?;
+    daemon.start(serde_json::json!({}))?;
+
+    // 立即备份到一个已知路径。
+    dispatch_input(
+        &mut daemon,
+        20,
+        "sync-backup-path",
+        &backup_path.to_string_lossy(),
+    )?;
+    dispatch_click(&mut daemon, 21, "sync-backup")?;
+    wait_render_contains(&mut daemon, "备份完成", Duration::from_secs(30))
+        .map_err(|error| daemon.attach_stderr(error))?;
+    assert!(
+        backup_path.is_file(),
+        "备份文件应当落盘：{}",
+        backup_path.display()
+    );
+
+    // 从同一份备份恢复：先确认，再执行。
+    dispatch_input(
+        &mut daemon,
+        22,
+        "sync-restore-path",
+        &backup_path.to_string_lossy(),
+    )?;
+    dispatch_click(&mut daemon, 23, "sync-restore-open")?;
+    dispatch_click(&mut daemon, 24, "restore-confirm")?;
+    wait_render_contains(&mut daemon, "备份已恢复", Duration::from_secs(30))
+        .map_err(|error| daemon.attach_stderr(error))?;
+
+    // 恢复目录在配置目录下，且带上了备份里的 agents.db。
+    let config_path = daemon.config_dir.clone();
+    let restored = std::fs::read_dir(&config_path)?
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .map(|name| name.starts_with("restored-"))
+                .unwrap_or(false)
+        })
+        .ok_or("没有找到 restored-* 恢复目录")?;
+    assert!(
+        restored.join("agents.db").is_file(),
+        "恢复目录里要有备份中的 agents.db：{}",
+        restored.display()
+    );
+
+    let status = daemon.shutdown()?;
+    assert_eq!(status.code(), Some(0));
+    Ok(())
+}

@@ -24,34 +24,86 @@ pub(crate) struct OfficePreviewState {
     pub rows: Option<Vec<Vec<String>>>,
     /// 解析器的补充说明。
     pub note: String,
+    /// 可切换的工作表 / 页名（空表示只有一份内容）。
+    pub sheets: Vec<String>,
+    /// 当前展示的工作表。
+    pub active_sheet: String,
 }
 
 impl AgentsView {
     /// 预览页根节点。
     pub(crate) fn build_office_page(&self) -> ViewNode {
         let can_preview = !self.office_path.trim().is_empty();
-        vstack(vec![
-            hstack_wrap(vec![
-                ViewNode::Input {
-                    id: OFFICE_PATH.to_string(),
-                    value: self.office_path.clone(),
-                    label: None,
-                    placeholder: Some("Office / PDF 文件路径".to_string()),
-                    secret: false,
-                },
-                ViewNode::Button {
-                    id: OFFICE_PREVIEW.to_string(),
-                    label: "预览".to_string(),
-                    style: agents_protocol::ButtonStyle::Secondary,
-                    disabled: !can_preview,
-                    icon: Some("eye".to_string()),
-                    tooltip: Some("解析后在这里以 Markdown 或表格展示".to_string()),
-                    loading: false,
-                    size: agents_protocol::ControlSize::Sm,
-                },
-            ]),
-            self.build_office_body(),
-        ])
+        let sheets = self
+            .office
+            .as_ref()
+            .map(|preview| preview.sheets.clone())
+            .unwrap_or_default();
+        let active_sheet = self
+            .office
+            .as_ref()
+            .map(|preview| preview.active_sheet.clone())
+            .unwrap_or_default();
+
+        let mut controls = vec![
+            ViewNode::Input {
+                id: OFFICE_PATH.to_string(),
+                value: self.office_path.clone(),
+                label: None,
+                placeholder: Some("Office / PDF 文件路径".to_string()),
+                secret: false,
+            },
+            ViewNode::Button {
+                id: OFFICE_PREVIEW.to_string(),
+                label: "预览".to_string(),
+                style: agents_protocol::ButtonStyle::Secondary,
+                disabled: !can_preview,
+                icon: Some("eye".to_string()),
+                tooltip: Some("解析后在这里以 Markdown 或表格展示".to_string()),
+                loading: false,
+                size: agents_protocol::ControlSize::Sm,
+            },
+        ];
+        // 只有多份内容时才出现「工作表」下拉：只有一个 sheet 的文档摆一个
+        // 只有一个选项的下拉，只是多一处要点的控件。
+        if sheets.len() > 1 {
+            // 宿主要求选项 value 非空、不重复、≤256 字符：解析器吐出来的表名
+            // 不受我们控制，脏值在这里挡掉，别等到整棵树被拒。
+            let mut seen = std::collections::BTreeSet::new();
+            let options: Vec<ViewSelectOption> = sheets
+                .iter()
+                .filter(|sheet| !sheet.trim().is_empty())
+                .filter(|sheet| seen.insert(sheet.as_str()))
+                .take(agents_protocol::host_api::MAX_VIEW_SELECT_OPTIONS)
+                .map(|sheet| {
+                    option(
+                        crate::text::truncate_chars(sheet, 120),
+                        crate::text::truncate_chars(sheet, 32),
+                    )
+                })
+                .collect();
+            if options.len() > 1 {
+                controls.push(select(OFFICE_SHEET, Some("工作表"), options, &active_sheet));
+            }
+        }
+        let path_hint = self
+            .office
+            .as_ref()
+            .map(|preview| preview.path.clone())
+            .unwrap_or_default();
+        controls.push(ViewNode::Button {
+            id: OFFICE_OPEN_SYSTEM.to_string(),
+            label: "用系统应用打开".to_string(),
+            style: agents_protocol::ButtonStyle::Ghost,
+            // 解析器打不开的格式（透视表、宏）最终还是要交给原生应用。
+            disabled: path_hint.trim().is_empty() && !can_preview,
+            icon: Some("external-link".to_string()),
+            tooltip: Some("交给系统默认应用，插件不再解析".to_string()),
+            loading: false,
+            size: agents_protocol::ControlSize::Sm,
+        });
+
+        vstack(vec![hstack_wrap(controls), self.build_office_body()])
     }
 
     /// 预览主体（带 id 的容器，补丁整块替换它）。
@@ -67,12 +119,19 @@ impl AgentsView {
                 } else {
                     preview.title.clone()
                 };
-                let mut children = vec![hstack_wrap(vec![
+                let mut header = vec![
                     text(crate::text::truncate_chars(&title, 80)),
                     badge(office_kind_label(&preview.kind), ColorToken::Primary),
-                    ViewNode::Spacer,
-                    muted_text(crate::text::truncate_chars(&preview.path, 80)),
-                ])];
+                ];
+                if !preview.active_sheet.trim().is_empty() {
+                    header.push(badge(
+                        crate::text::truncate_chars(&preview.active_sheet, 32),
+                        ColorToken::Muted,
+                    ));
+                }
+                header.push(ViewNode::Spacer);
+                header.push(muted_text(crate::text::truncate_chars(&preview.path, 80)));
+                let mut children = vec![hstack_wrap(header)];
 
                 if let Some(markdown) = &preview.markdown {
                     if !markdown.trim().is_empty() {

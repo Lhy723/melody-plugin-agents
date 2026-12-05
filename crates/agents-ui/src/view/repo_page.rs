@@ -32,7 +32,123 @@ impl AgentsView {
         } else {
             self.build_repo_connections()
         };
-        boxed(REPO_PAGE_BODY, Spacing::None, body)
+        boxed(
+            REPO_PAGE_BODY,
+            Spacing::None,
+            vstack(vec![self.build_branch_section(), divider(), body]),
+        )
+    }
+
+    /// 分支管理：当前分支 + 分支下拉 + 新建 / 切换 / 删除。
+    ///
+    /// 删除与切换都对着「下拉里选中的分支」，删除当前分支是禁用而不是报错 ——
+    /// 让用户点下去再失败，等于把 daemon 的错误信息当成本地校验用。
+    fn build_branch_section(&self) -> ViewNode {
+        // 选项 value 必须非空、不重复：git 输出的分支名一般干净，但脏值在这里
+        // 挡掉，别等到宿主拒绝整棵树。
+        let mut seen = std::collections::BTreeSet::new();
+        let options: Vec<ViewSelectOption> = self
+            .branches
+            .iter()
+            .filter(|branch| !branch.name.trim().is_empty())
+            .filter(|branch| seen.insert(branch.name.as_str()))
+            .take(agents_protocol::host_api::MAX_VIEW_SELECT_OPTIONS)
+            .map(|branch| {
+                option(
+                    crate::text::truncate_chars(&branch.name, 120),
+                    if branch.current {
+                        format!("{}（当前）", crate::text::truncate_chars(&branch.name, 40))
+                    } else {
+                        crate::text::truncate_chars(&branch.name, 40)
+                    },
+                )
+            })
+            .collect();
+        let selected_known = options
+            .iter()
+            .any(|option| option.value == self.branch_selected);
+        let selected = if selected_known {
+            self.branch_selected.clone()
+        } else {
+            self.branch_current.clone()
+        };
+        let can_delete =
+            !selected.is_empty() && selected != self.branch_current && options.len() > 1;
+        let can_switch = !selected.is_empty() && selected != self.branch_current;
+        let can_create = !self.branch_name.trim().is_empty();
+
+        let current = if self.branch_current.trim().is_empty() {
+            "未读取到分支".to_string()
+        } else {
+            format!(
+                "当前分支：{}",
+                crate::text::truncate_chars(&self.branch_current, 48)
+            )
+        };
+
+        vstack_gap(
+            Spacing::Xs,
+            vec![
+                hstack_wrap(vec![
+                    text("分支"),
+                    badge(current, ColorToken::Primary),
+                    ViewNode::Spacer,
+                    muted_text(format!("本地 {} 个", self.branches.len())),
+                ]),
+                hstack_wrap(vec![
+                    select(REPO_BRANCH_SELECT, None, options, &selected),
+                    ViewNode::Input {
+                        id: REPO_BRANCH_INPUT.to_string(),
+                        value: self.branch_name.clone(),
+                        label: None,
+                        placeholder: Some("新分支名".to_string()),
+                        secret: false,
+                    },
+                    ViewNode::Button {
+                        id: REPO_BRANCH_CREATE.to_string(),
+                        label: "新建".to_string(),
+                        style: ButtonStyle::Secondary,
+                        disabled: !can_create,
+                        icon: Some("git-branch".to_string()),
+                        tooltip: Some(if can_create {
+                            "基于当前分支新建".to_string()
+                        } else {
+                            "先输入分支名".to_string()
+                        }),
+                        loading: false,
+                        size: ControlSize::Sm,
+                    },
+                    ViewNode::Button {
+                        id: REPO_BRANCH_CHECKOUT.to_string(),
+                        label: "切换".to_string(),
+                        style: ButtonStyle::Secondary,
+                        disabled: !can_switch,
+                        icon: Some("arrow-left-right".to_string()),
+                        tooltip: Some(if can_switch {
+                            "切到下拉里选中的分支".to_string()
+                        } else {
+                            "已经在这个分支上".to_string()
+                        }),
+                        loading: false,
+                        size: ControlSize::Sm,
+                    },
+                    ViewNode::Button {
+                        id: REPO_BRANCH_DELETE.to_string(),
+                        label: "删除".to_string(),
+                        style: ButtonStyle::Danger,
+                        disabled: !can_delete,
+                        icon: Some("trash-2".to_string()),
+                        tooltip: Some(if can_delete {
+                            "删除下拉里选中的本地分支".to_string()
+                        } else {
+                            "不能删除当前分支".to_string()
+                        }),
+                        loading: false,
+                        size: ControlSize::Sm,
+                    },
+                ]),
+            ],
+        )
     }
 
     /// 未连接时的表单。
@@ -164,18 +280,22 @@ impl AgentsView {
             ));
         }
 
+        // 与右抽屉共用同一份筛选状态：两处看到的是同一批数据，不该一处筛过、
+        // 另一处照旧。
+        let issues = self.visible_issues();
+        let pulls = self.visible_pulls();
         children.push(divider());
         children.push(text("议题"));
-        if self.issues.is_empty() {
+        if issues.is_empty() {
             children.push(muted_text("暂无议题"));
         } else {
-            children.push(repo_issue_table(&self.issues));
+            children.push(repo_issue_table(&issues));
         }
         children.push(text("拉取请求"));
-        if self.pulls.is_empty() {
+        if pulls.is_empty() {
             children.push(muted_text("暂无拉取请求"));
         } else {
-            children.push(repo_pull_table(&self.pulls));
+            children.push(repo_pull_table(&pulls));
         }
 
         vstack_gap(Spacing::Sm, children)

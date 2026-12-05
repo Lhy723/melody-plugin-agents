@@ -8,8 +8,6 @@ use agents_protocol::{ColorToken, Spacing, ViewNode};
 
 use super::*;
 
-/// 看板卡片的列数。
-const BOARD_COLUMNS: u8 = 3;
 /// 卡片上限（`Grid` 硬上限是 120，这里按可读性再收一次）。
 const MAX_CARDS: usize = 60;
 /// 待办行上限。
@@ -19,9 +17,15 @@ impl AgentsView {
     /// 看板页根节点。
     pub(crate) fn build_board(&self) -> ViewNode {
         vstack(vec![
-            hstack(vec![
+            hstack_wrap(vec![
                 text("多 Agent 并行监控"),
                 ViewNode::Spacer,
+                select(
+                    BOARD_COLUMNS_SELECT,
+                    Some("列数"),
+                    board_column_options(),
+                    &self.board_columns.to_string(),
+                ),
                 small_button(BOARD_REFRESH, "刷新", Some("refresh-cw")),
             ]),
             self.build_board_body(),
@@ -54,7 +58,7 @@ impl AgentsView {
                 .map(|(index, card)| self.build_board_card(index, card))
                 .collect();
             children.push(ViewNode::Grid {
-                columns: BOARD_COLUMNS,
+                columns: self.board_columns,
                 gap: Spacing::Sm,
                 children: cards,
             });
@@ -100,10 +104,24 @@ impl AgentsView {
                         },
                     },
                     muted_text(crate::text::truncate_chars(&card.agent_label, 40)),
+                    hstack_wrap(vec![
+                        // 没有工具在跑时给一句「空闲」，不要让这一行空着，
+                        // 否则卡片高度会随状态跳来跳去。
+                        badge(
+                            if card.current_tool.trim().is_empty() {
+                                "空闲".to_string()
+                            } else {
+                                crate::text::truncate_chars(&card.current_tool, 32)
+                            },
+                            ColorToken::Muted,
+                        ),
+                        muted_text(format!("令牌 {}", crate::text::format_count(card.tokens))),
+                    ]),
                     ViewNode::Progress {
                         value: progress,
                         label: Some(crate::text::format_percent(progress)),
                     },
+                    muted_text(crate::text::truncate_chars(&card.recent, 96)),
                     hstack(vec![
                         small_button(
                             &indexed(BOARD_CARD_FOCUS_PREFIX, index),
@@ -173,7 +191,7 @@ impl AgentsView {
         }
         let mut rows = Vec::new();
         for (index, todo) in self.todos.iter().take(MAX_TODO_ROWS).enumerate() {
-            rows.push(hstack(vec![
+            let mut lines = vec![hstack(vec![
                 badge(todo.status.label(), todo_tone(todo.status)),
                 ViewNode::Text {
                     content: crate::text::truncate_chars(&todo.title, 60),
@@ -184,18 +202,41 @@ impl AgentsView {
                 },
                 ViewNode::Spacer,
                 small_button(&indexed(BOARD_TODO_RUN_PREFIX, index), "运行", Some("play")),
-                small_button(
-                    &indexed(BOARD_TODO_MERGE_PREFIX, index),
-                    "合并",
-                    Some("git-merge"),
-                ),
+                // 合并按钮的可用性完全来自 daemon 的 `can_merge`：UI 不按状态猜，
+                // 猜错就是把一个还没审查的改动合进主分支。
+                ViewNode::Button {
+                    id: indexed(BOARD_TODO_MERGE_PREFIX, index),
+                    label: "合并".to_string(),
+                    style: agents_protocol::ButtonStyle::Secondary,
+                    disabled: !todo.can_merge,
+                    icon: Some("git-merge".to_string()),
+                    tooltip: Some(if todo.can_merge {
+                        "把 worktree 里的改动合并回当前分支".to_string()
+                    } else {
+                        "需进入 review 状态".to_string()
+                    }),
+                    loading: false,
+                    size: agents_protocol::ControlSize::Sm,
+                },
                 small_button(&indexed(BOARD_TODO_CANCEL_PREFIX, index), "取消", Some("x")),
                 small_button(
                     &indexed(BOARD_TODO_CLEAN_PREFIX, index),
                     "清理工作树",
                     Some("trash-2"),
                 ),
-            ]));
+                small_button(
+                    &indexed(BOARD_TODO_DISCARD_PREFIX, index),
+                    "丢弃",
+                    Some("trash"),
+                ),
+            ])];
+            if !todo.diff_summary.trim().is_empty() {
+                lines.push(muted_text(crate::text::truncate_chars(
+                    &todo.diff_summary,
+                    120,
+                )));
+            }
+            rows.push(vstack_gap(Spacing::Xs, lines));
         }
         if self.todos.len() > MAX_TODO_ROWS {
             rows.push(muted_text(format!(

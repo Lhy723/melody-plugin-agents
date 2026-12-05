@@ -32,6 +32,86 @@ pub const KEY_GIT_PROVIDER: &str = "git_provider";
 /// 设置键：终端 Shell。
 pub const KEY_TERMINAL_SHELL: &str = "terminal_shell";
 
+/// 插件私有设置键：看板列数。
+///
+/// 它**不在** `plugin.toml` 的 `[[settings]]` 里（宿主设置页没有这一项，列数由
+/// 看板自己的下拉改变），但需要跨重启记住，所以和整份设置一起写进
+/// `$CONFIG_DIR/settings.json`，并在启动时注入回设置快照。
+pub const KEY_BOARD_COLUMNS: &str = "board_columns";
+
+/// 插件持久化的设置文件名。
+pub const SETTINGS_FILE: &str = "settings.json";
+
+/// 设置文件路径。
+pub fn settings_path(config_dir: &std::path::Path) -> std::path::PathBuf {
+    config_dir.join(SETTINGS_FILE)
+}
+
+/// 看起来像密钥的键名（绝不写入 `settings.json`）。
+///
+/// 插件的设置 Schema 目前没有 `secret` 类型的项，但「以后新增一个」不该以
+/// 泄露为代价才发现：这一层用最保守的命名匹配挡住明显的密钥键。
+fn looks_like_secret_key(key: &str) -> bool {
+    let lowered = key.to_ascii_lowercase();
+    [
+        "token",
+        "secret",
+        "password",
+        "api_key",
+        "apikey",
+        "passphrase",
+    ]
+    .iter()
+    .any(|needle| lowered.contains(needle))
+}
+
+/// 读插件持久化的设置（文件不存在 / 坏 JSON 时返回空表）。
+///
+/// 坏文件只影响「记住的值」，不影响启动：调用方拿空表和宿主值合并即可。
+pub fn load_persisted(config_dir: &std::path::Path) -> SettingsValues {
+    let path = settings_path(config_dir);
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return SettingsValues::new();
+    };
+    match serde_json::from_str::<SettingsValues>(&text) {
+        Ok(values) => values,
+        Err(error) => {
+            eprintln!(
+                "melody.agents：设置文件 {} 无法解析，按空设置继续：{error}",
+                path.display()
+            );
+            SettingsValues::new()
+        }
+    }
+}
+
+/// 原子写插件设置（先写临时文件再 rename）。
+///
+/// 返回错误时调用方只需要提示用户，内存里的值已经是新的 —— 「设置生效了但
+/// 没记住」比「设置没生效」好排查得多。
+pub fn save_persisted(config_dir: &std::path::Path, values: &SettingsValues) -> Result<(), String> {
+    let mut safe = SettingsValues::new();
+    for (key, value) in values.iter() {
+        if looks_like_secret_key(key) {
+            continue;
+        }
+        safe.insert(key.clone(), value.clone());
+    }
+    let encoded = serde_json::to_vec_pretty(&safe).map_err(|error| error.to_string())?;
+    let path = settings_path(config_dir);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    let temporary = path.with_extension("json.tmp");
+    std::fs::write(&temporary, encoded).map_err(|error| error.to_string())?;
+    // Windows 的 rename 不能覆盖已存在的目标。
+    #[cfg(windows)]
+    {
+        let _ = std::fs::remove_file(&path);
+    }
+    std::fs::rename(&temporary, &path).map_err(|error| error.to_string())
+}
+
 /// 托管的平台选项（与 `plugin.toml` 的 `options` 逐项一致）。
 fn git_provider_options() -> Vec<ViewSelectOption> {
     vec![
@@ -197,9 +277,78 @@ impl Settings {
         Self { values: merged }
     }
 
+    /// 用「宿主快照 + 插件持久化值」构造。
+    ///
+    /// 裁决（写进汇报，也是这里唯一的真源）：
+    ///
+    /// - 以 Schema 默认值为底；
+    /// - 叠加插件持久化值（`settings.json`，来自插件内嵌设置页的 `SaveSetting`）；
+    /// - **宿主显式值**最后覆盖：只有「与 Schema 默认值不同」的宿主值才算显式 ——
+    ///   宿主总是把整份快照发过来，全量覆盖会让插件刚保存的值在下次启动时被
+    ///   宿主那份「从没改过」的默认值冲掉。
+    ///
+    /// 未知键（两边都可能带）原样保留：插件不认识不等于要丢掉。
+    pub fn from_host_and_persisted(host: SettingsValues, persisted: SettingsValues) -> Self {
+        let schema = schema();
+        let mut merged = SettingsValues::new();
+        for (key, default) in defaults() {
+            let spec = schema.iter().find(|spec| spec.key == key);
+            let persisted_value = persisted.get(key).cloned();
+            let host_value = host.get(key).cloned();
+            let chosen = match (host_value, persisted_value) {
+                (Some(host_value), Some(persisted_value)) => {
+                    let host_is_explicit = spec
+                        .map(|spec| host_value != spec.default_value())
+                        .unwrap_or(true);
+                    if host_is_explicit {
+                        host_value
+                    } else {
+                        persisted_value
+                    }
+                }
+                (Some(host_value), None) => host_value,
+                (None, Some(persisted_value)) => persisted_value,
+                (None, None) => default,
+            };
+            let coerced = spec
+                .map(|spec| {
+                    spec.coerce(chosen.clone())
+                        .unwrap_or_else(|_| spec.default_value())
+                })
+                .unwrap_or(chosen);
+            merged.insert(key, coerced);
+        }
+        for (key, value) in persisted.iter().chain(host.iter()) {
+            if merged.get(key).is_none() {
+                merged.insert(key.clone(), value.clone());
+            }
+        }
+        Self { values: merged }
+    }
+
     /// 底层快照（回推给 UI / 宿主时用）。
     pub fn values(&self) -> &SettingsValues {
         &self.values
+    }
+
+    /// 写入一个插件私有键（不经过 Schema 校验，值必须已经是标量）。
+    pub fn insert_extra(&mut self, key: &str, value: SettingValue) {
+        self.values.insert(key, value);
+    }
+
+    /// 读一个数值型的插件私有键。
+    pub fn extra_number(&self, key: &str) -> Option<f64> {
+        self.values
+            .get(key)
+            .and_then(SettingValue::as_number)
+            .filter(|value| value.is_finite())
+    }
+
+    /// 看板列数（2..=4，默认 3）。
+    pub fn board_columns(&self) -> u8 {
+        self.extra_number(KEY_BOARD_COLUMNS)
+            .map(|value| value.round().clamp(2.0, 4.0) as u8)
+            .unwrap_or(agents_ui::DEFAULT_BOARD_COLUMNS)
     }
 
     /// 底层快照的可变引用。
@@ -418,6 +567,40 @@ mod tests {
         assert!(settings
             .set(KEY_GIT_PROVIDER, SettingValue::Text("gitlab".to_string()))
             .is_ok());
+    }
+
+    #[test]
+    fn persisted_settings_never_write_secret_like_keys() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let mut values = SettingsValues::new();
+        values.insert(KEY_MAX_PARALLEL, SettingValue::Number(6.0));
+        values.insert("github_token", SettingValue::Text("ghp_secret".to_string()));
+        values.insert("webdav_password", SettingValue::Text("hunter2".to_string()));
+        save_persisted(dir.path(), &values)?;
+        let text = std::fs::read_to_string(settings_path(dir.path()))?;
+        assert!(!text.contains("ghp_secret"), "密钥不能落盘：{text}");
+        assert!(!text.contains("hunter2"), "口令不能落盘：{text}");
+        assert!(text.contains("max_parallel"), "普通设置要保留：{text}");
+
+        let loaded = load_persisted(dir.path());
+        assert!(loaded.get("github_token").is_none());
+        assert_eq!(
+            loaded
+                .get(KEY_MAX_PARALLEL)
+                .and_then(SettingValue::as_number),
+            Some(6.0)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn missing_or_broken_settings_file_falls_back_to_empty(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        assert!(load_persisted(dir.path()).is_empty(), "文件不存在按空表");
+        std::fs::write(settings_path(dir.path()), b"{not json")?;
+        assert!(load_persisted(dir.path()).is_empty(), "坏 JSON 也按空表");
+        Ok(())
     }
 
     #[test]

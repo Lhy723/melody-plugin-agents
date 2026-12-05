@@ -110,6 +110,14 @@ impl Delegations {
         self.len() == 0
     }
 
+    /// 非终态（排队 / 运行中）的委托数 —— 并发上限看的是这个，不是历史总数。
+    pub fn active_count(&self) -> usize {
+        self.inner
+            .lock()
+            .map(|rows| rows.iter().filter(|row| !row.terminal()).count())
+            .unwrap_or(0)
+    }
+
     /// 登记一条任务；超出上限时拒绝。
     pub fn register(&self, record: Record) -> Result<(), String> {
         let mut rows = self
@@ -250,10 +258,22 @@ pub async fn start(
     prompt: String,
     agent_id: String,
     workspace_id: String,
+    max_parallel: usize,
 ) {
     let prompt = prompt.trim().to_string();
     if prompt.is_empty() {
         services.error("委托提示词不能为空").await;
+        return;
+    }
+    // 并发上限与设置里的「最大并发任务数」一致：超了就明确拒绝（不静默排队，
+    // 否则用户会以为任务已经开始，实际在队列里等到天荒地老）。
+    let max_parallel = max_parallel.clamp(1, 16);
+    if delegations.active_count() >= max_parallel {
+        services
+            .error(format!(
+                "并发委托已达上限（{max_parallel} 个，来自设置「最大并发任务数」）：请等现有委托结束，或调高该设置"
+            ))
+            .await;
         return;
     }
     let preset = match services.registry.require(&agent_id) {

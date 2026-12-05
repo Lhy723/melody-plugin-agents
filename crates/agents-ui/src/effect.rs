@@ -121,6 +121,21 @@ pub enum Effect {
         /// 文件路径。
         path: String,
     },
+    /// 在新的文件标签里打开一个文件（标签列表由 daemon 落库）。
+    OpenFileTab {
+        /// 文件路径。
+        path: String,
+    },
+    /// 切换到一个已经打开的标签。
+    ActivateFileTab {
+        /// 文件路径。
+        path: String,
+    },
+    /// 关闭一个文件标签（不删磁盘文件）。
+    CloseFileTab {
+        /// 文件路径。
+        path: String,
+    },
     /// 保存文件。
     SaveFile {
         /// 文件路径。
@@ -167,6 +182,21 @@ pub enum Effect {
         /// 选择（`ours` / `theirs` / `both`）。
         choice: String,
     },
+    /// 基于当前分支新建一个本地分支。
+    CreateBranch {
+        /// 新分支名。
+        name: String,
+    },
+    /// 切换到指定分支。
+    CheckoutBranch {
+        /// 目标分支名。
+        name: String,
+    },
+    /// 删除一个本地分支（当前分支由 daemon 再挡一次）。
+    DeleteBranch {
+        /// 目标分支名。
+        name: String,
+    },
     /// 为会话创建 worktree。
     CreateWorktree {
         /// 会话 id。
@@ -203,6 +233,11 @@ pub enum Effect {
         /// 待办 id。
         id: String,
     },
+    /// 丢弃待办：连同它的 worktree 一起删掉，不保留改动。
+    DiscardTodo {
+        /// 待办 id。
+        id: String,
+    },
     /// 刷新仓库面板（议题 / 拉取请求 / 检查）。
     RefreshRepo {
         /// 仓库连接 id。
@@ -223,6 +258,8 @@ pub enum Effect {
         connection_id: String,
         /// 拉取请求编号。
         number: u64,
+        /// 合并方式（`merge` / `squash` / `rebase`）。
+        method: String,
     },
     /// 把议题转成待办。
     IssueToTodo {
@@ -288,6 +325,11 @@ pub enum Effect {
         /// 目标目录。
         path: String,
     },
+    /// 从一个备份目录恢复（覆盖当前数据库，由 daemon 做二次校验）。
+    RestoreBackup {
+        /// 备份目录。
+        path: String,
+    },
     /// 立即同步某个配置。
     SyncNow {
         /// 同步配置 id。
@@ -296,6 +338,27 @@ pub enum Effect {
     /// 开关一条自动化。
     ToggleAutomation {
         /// 自动化 id。
+        id: String,
+    },
+    /// 新建一个自定义 Agent（命令 + 参数 + 环境变量，由 daemon 校验可执行性）。
+    CreateCustomAgent {
+        /// 展示名。
+        name: String,
+        /// 启动命令。
+        command: String,
+        /// 启动参数。
+        args: String,
+        /// 环境变量（`KEY=VALUE`，一行一条）。
+        env: String,
+    },
+    /// 移除一个自定义 Agent（内置预设不可删，由 daemon 再挡一次）。
+    RemoveCustomAgent {
+        /// Agent id。
+        id: String,
+    },
+    /// 测试一个 Agent 能否启动（daemon 起一个空回合后立即退出）。
+    TestCustomAgent {
+        /// Agent id。
         id: String,
     },
     /// 为某个 Agent 安装技能。
@@ -351,6 +414,18 @@ pub enum Effect {
         /// 文件路径。
         path: String,
     },
+    /// 切换 Office 预览到某个工作表 / 页。
+    PreviewOfficeSheet {
+        /// 文件路径。
+        path: String,
+        /// 工作表名。
+        sheet: String,
+    },
+    /// 用系统默认应用打开一个文件（绕开插件自己的预览器）。
+    OpenWithSystem {
+        /// 文件路径。
+        path: String,
+    },
     /// 重新检测可调试浏览器并刷新标签页列表。
     BrowserRefresh,
     /// 在可调试浏览器里打开一个地址。
@@ -403,6 +478,16 @@ pub enum Effect {
     AutomationRunNow {
         /// 自动化 id。
         id: String,
+    },
+    /// 读取一条自动化的运行历史（daemon 回推 [`crate::ViewUpdate::AutomationHistory`]）。
+    RefreshAutomationHistory {
+        /// 自动化 id。
+        id: String,
+    },
+    /// 设置看板列数。
+    SetBoardColumns {
+        /// 列数（2 / 3 / 4）。
+        columns: u8,
     },
     /// 新建仓库连接。
     RepoConnectionCreate {

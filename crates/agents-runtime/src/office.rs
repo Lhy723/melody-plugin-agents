@@ -4,7 +4,8 @@
 //! 1. **预览计划**：识别扩展名 → [`PreviewKind`]，给出缩略图与系统打开命令；
 //! 2. **应用内文本提取**（[`extract_content`]）：纯 Rust 解析 `.docx` / `.xlsx` /
 //!    `.pptx` / `.pdf` 的文本层，产出 Markdown 或表格行 —— 不调任何外部命令，
-//!    不依赖 Office/QuickLook，Linux/Windows/macOS 行为一致；
+//!    不依赖 Office/QuickLook，Linux/Windows/macOS 行为一致；多工作表的 xlsx 用
+//!    [`extract_workbook`]（其它格式退化成一张「工作表 1」）；
 //! 3. **系统打开 / 缩略图**：macOS 用 `qlmanage -t -s 1024 -o <临时目录> <文件>`，
 //!    Windows 交给文件关联（`cmd /C start "" <文件>`），Linux 用 `xdg-open`。
 //!
@@ -456,6 +457,12 @@ fn open_ooxml(path: &Path, format: &str) -> RuntimeResult<ZipArchive<std::fs::Fi
     })
 }
 
+/// 单个 XML 条目解压后的上限（64 MiB）。
+///
+/// 输入文件本身有 50 MiB 上限，但 zip 里的 XML 可以是高度压缩的（1 KiB 压出 1 MiB），
+/// 所以按「解压后字节」再卡一道，避免一份构造过的文档把我们读爆内存。
+const MAX_XML_ENTRY_BYTES: u64 = 64 * 1024 * 1024;
+
 /// 读一个 zip 条目为 UTF-8 字符串；条目不存在返回 `Ok(None)`。
 fn read_zip_text(
     archive: &mut ZipArchive<std::fs::File>,
@@ -464,7 +471,14 @@ fn read_zip_text(
     match archive.by_name(name) {
         Ok(mut entry) => {
             let mut text = String::new();
-            entry.read_to_string(&mut text)?;
+            (&mut entry)
+                .take(MAX_XML_ENTRY_BYTES + 1)
+                .read_to_string(&mut text)?;
+            if text.len() as u64 > MAX_XML_ENTRY_BYTES {
+                return Err(RuntimeError::Unsupported(format!(
+                    "`{name}` 解压后超过 64 MiB，已拒绝解析（文件可能是压缩炸弹）"
+                )));
+            }
             Ok(Some(text))
         }
         Err(zip::result::ZipError::FileNotFound) => Ok(None),
@@ -622,6 +636,304 @@ fn extract_xlsx(path: &Path, title: String) -> RuntimeResult<OfficeContent> {
         rows: Some(parsed.rows),
         note,
     })
+}
+
+// ── 多工作表（xlsx）──────────────────────────────────────────────────────
+
+/// 一个工作簿最多提取的工作表数量。
+pub const MAX_WORKBOOK_SHEETS: usize = 32;
+
+/// 单个工作表。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SheetContent {
+    /// 工作表名（xlsx 里 `<sheet name="…">` 的原文；非 xlsx 固定「工作表 1」）。
+    pub name: String,
+    /// 行列数据（首行通常是表头；每行列数一致）。
+    pub rows: Vec<Vec<String>>,
+}
+
+/// 一个工作簿的提取结果。
+///
+/// xlsx 按 `workbook.xml` 声明的工作表顺序逐个提取；docx / pptx / pdf 只有一张
+/// 「工作表 1」（正文按行拆成单列），这样 UI 用同一张表格就能预览所有格式。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkbookContent {
+    /// 工作表列表（顺序与文件里一致；最多 [`MAX_WORKBOOK_SHEETS`] 个）。
+    pub sheets: Vec<SheetContent>,
+    /// 人话说明：提取了几个表、截断了什么。
+    pub note: String,
+}
+
+/// 提取一个本地文件的**全部工作表**。
+///
+/// 与 [`extract_content`] 相同的输入边界（纯 Rust、不调外部命令、50 MiB 上限）；
+/// 区别只是 xlsx 不再只看 `sheet1.xml`，而是顺着
+/// `xl/workbook.xml` → `xl/_rels/workbook.xml.rels` 的映射逐表提取。
+pub fn extract_workbook(path: &Path) -> RuntimeResult<WorkbookContent> {
+    let metadata = std::fs::metadata(path).map_err(|_| RuntimeError::missing(path))?;
+    if !metadata.is_file() {
+        return Err(RuntimeError::InvalidPath(format!(
+            "不是文件：{}",
+            path.display()
+        )));
+    }
+    if metadata.len() > MAX_EXTRACT_INPUT_BYTES {
+        return Err(RuntimeError::Unsupported(format!(
+            "文件 `{}` 为 {} 字节，超过应用内提取上限 50 MiB；请用系统应用打开",
+            path.display(),
+            metadata.len()
+        )));
+    }
+
+    let extension = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if extension == "xlsx" {
+        return extract_xlsx_workbook(path);
+    }
+
+    // 非 xlsx：复用单文档提取，把 markdown 按行摊成一张单列表。
+    let content = extract_content(path)?;
+    let mut rows = match content.rows {
+        Some(rows) => rows,
+        None => markdown_rows(content.markdown.as_deref().unwrap_or_default()),
+    };
+    let mut note = content.note;
+    if rows.len() >= MAX_TABLE_ROWS && !note.contains("只保留前 200 行") {
+        rows.truncate(MAX_TABLE_ROWS);
+        note.push_str(&format!("；正文按行拆成单列，只保留前 {MAX_TABLE_ROWS} 行"));
+    }
+    if rows.iter().all(Vec::is_empty) {
+        rows.clear();
+    }
+    Ok(WorkbookContent {
+        sheets: vec![SheetContent {
+            name: "工作表 1".to_string(),
+            rows,
+        }],
+        note,
+    })
+}
+
+/// 把 markdown 正文摊成「一行一条」的单列表（跳过空行）。
+fn markdown_rows(markdown: &str) -> Vec<Vec<String>> {
+    markdown
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .take(MAX_TABLE_ROWS)
+        .map(|line| vec![line.to_string()])
+        .collect()
+}
+
+/// xlsx：按 workbook.xml 声明顺序提取全部工作表。
+fn extract_xlsx_workbook(path: &Path) -> RuntimeResult<WorkbookContent> {
+    let mut archive = open_ooxml(path, "xlsx")?;
+    let shared = match read_zip_text(&mut archive, "xl/sharedStrings.xml")? {
+        Some(xml) => parse_shared_strings(&xml)?,
+        None => Vec::new(),
+    };
+    let workbook = read_zip_text(&mut archive, "xl/workbook.xml")?;
+    let relationships = match read_zip_text(&mut archive, "xl/_rels/workbook.xml.rels")? {
+        Some(xml) => parse_workbook_relationships(&xml)?,
+        None => BTreeMap::new(),
+    };
+
+    let mut notes: Vec<String> = Vec::new();
+    // (显示名, zip 内路径)
+    let mut plan: Vec<(String, String)> = Vec::new();
+    let mut declared_total = 0usize;
+    if let Some(xml) = workbook.as_deref() {
+        let declared = parse_workbook_sheets(xml)?;
+        declared_total = declared.len();
+        for (position, (name, relationship)) in declared.into_iter().enumerate() {
+            // 关系表缺失时按「第 N 个表 = worksheets/sheetN.xml」兜底（绝大多数导出工具如此）。
+            let fallback = format!("xl/worksheets/sheet{}.xml", position + 1);
+            let target = relationship
+                .as_deref()
+                .and_then(|id| relationships.get(id))
+                .and_then(|target| resolve_sheet_target(target))
+                .unwrap_or(fallback);
+            plan.push((name, target));
+        }
+    }
+    if plan.is_empty() {
+        let discovered = discover_sheet_files(&archive);
+        if discovered.is_empty() {
+            return Err(RuntimeError::Unsupported(format!(
+                "不是有效的 .xlsx：`{}` 里没有工作表（缺少 xl/workbook.xml 与 xl/worksheets/sheetN.xml）",
+                path.display()
+            )));
+        }
+        declared_total = discovered.len();
+        notes.push("缺少 workbook.xml 的工作表清单，已按 sheetN.xml 文件名顺序提取".to_string());
+        plan = discovered;
+    }
+
+    let mut sheets: Vec<SheetContent> = Vec::new();
+    for (name, target) in plan.iter().take(MAX_WORKBOOK_SHEETS) {
+        let Some(xml) = read_zip_text(&mut archive, target)? else {
+            notes.push(format!("「{name}」的 XML（`{target}`）不存在，已跳过"));
+            continue;
+        };
+        let parsed = parse_sheet(&xml, &shared)?;
+        if parsed.rows_truncated {
+            notes.push(format!("「{name}」只保留前 {MAX_TABLE_ROWS} 行"));
+        }
+        if parsed.columns_truncated {
+            notes.push(format!("「{name}」只保留前 {MAX_TABLE_COLUMNS} 列"));
+        }
+        sheets.push(SheetContent {
+            name: name.clone(),
+            rows: parsed.rows,
+        });
+    }
+
+    let mut note = format!(
+        "共 {declared_total} 个工作表，已提取 {} 个（每个工作表最多 {MAX_TABLE_ROWS} 行 × {MAX_TABLE_COLUMNS} 列）",
+        sheets.len()
+    );
+    if declared_total > MAX_WORKBOOK_SHEETS {
+        note.push_str(&format!(
+            "；超过 {MAX_WORKBOOK_SHEETS} 个工作表的部分已跳过"
+        ));
+    }
+    if !notes.is_empty() {
+        note.push('；');
+        note.push_str(&notes.join("；"));
+    }
+    Ok(WorkbookContent { sheets, note })
+}
+
+/// 读 `xl/workbook.xml` 的 `<sheet name="…" r:id="…">` 列表（保持文件里的顺序）。
+fn parse_workbook_sheets(xml: &str) -> RuntimeResult<Vec<(String, Option<String>)>> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+    let mut sheets: Vec<(String, Option<String>)> = Vec::new();
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(event)) | Ok(Event::Empty(event)) => {
+                let name = event.local_name();
+                if name.as_ref() != "sheet" {
+                    continue;
+                }
+                let mut title = String::new();
+                let mut relationship = None;
+                for attribute in event.attributes().flatten() {
+                    match attribute.key.local_name().as_ref() {
+                        "name" => title = attribute.value.to_string(),
+                        // `r:id` 的本地名是 `id`，和 `sheetId` 不冲突。
+                        "id" => relationship = Some(attribute.value.to_string()),
+                        _ => {}
+                    }
+                }
+                if title.trim().is_empty() {
+                    title = format!("工作表 {}", sheets.len() + 1);
+                }
+                sheets.push((title, relationship));
+            }
+            Ok(Event::Eof) => break,
+            Ok(_) => {}
+            Err(error) => {
+                return Err(RuntimeError::Unsupported(format!(
+                    "workbook.xml 解析失败：{error}"
+                )));
+            }
+        }
+    }
+    Ok(sheets)
+}
+
+/// 读 `xl/_rels/workbook.xml.rels`：`rId` → `Target`。
+fn parse_workbook_relationships(xml: &str) -> RuntimeResult<BTreeMap<String, String>> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+    let mut relationships: BTreeMap<String, String> = BTreeMap::new();
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(event)) | Ok(Event::Empty(event)) => {
+                let name = event.local_name();
+                if name.as_ref() != "Relationship" {
+                    continue;
+                }
+                let mut id = None;
+                let mut target = None;
+                for attribute in event.attributes().flatten() {
+                    match attribute.key.local_name().as_ref() {
+                        "Id" => id = Some(attribute.value.to_string()),
+                        "Target" => target = Some(attribute.value.to_string()),
+                        _ => {}
+                    }
+                }
+                if let (Some(id), Some(target)) = (id, target) {
+                    relationships.insert(id, target);
+                }
+            }
+            Ok(Event::Eof) => break,
+            Ok(_) => {}
+            Err(error) => {
+                return Err(RuntimeError::Unsupported(format!(
+                    "workbook.xml.rels 解析失败：{error}"
+                )));
+            }
+        }
+    }
+    Ok(relationships)
+}
+
+/// 把关系里的 `Target` 解析成 zip 内的绝对条目名（zip 里没有工作目录，统一成 `xl/…`）。
+fn resolve_sheet_target(target: &str) -> Option<String> {
+    let trimmed = target.trim().replace('\\', "/");
+    if trimmed.is_empty() {
+        return None;
+    }
+    let joined = if let Some(rest) = trimmed.strip_prefix('/') {
+        rest.to_string()
+    } else if trimmed.starts_with("xl/") {
+        trimmed
+    } else {
+        format!("xl/{trimmed}")
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for part in joined.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            other => parts.push(other),
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("/"))
+    }
+}
+
+/// 没有 workbook.xml 时：按 `xl/worksheets/sheetN.xml` 的序号排序兜底。
+fn discover_sheet_files(archive: &ZipArchive<std::fs::File>) -> Vec<(String, String)> {
+    let mut found: Vec<(u32, String)> = archive
+        .file_names()
+        .filter_map(|name| sheet_file_index(name).map(|index| (index, name.to_string())))
+        .collect();
+    found.sort_by_key(|(index, _)| *index);
+    found
+        .into_iter()
+        .map(|(index, name)| (format!("工作表 {index}"), name))
+        .collect()
+}
+
+/// 从 `xl/worksheets/sheet12.xml` 里取出 12。
+fn sheet_file_index(name: &str) -> Option<u32> {
+    let rest = name.strip_prefix("xl/worksheets/sheet")?;
+    let digits = rest.strip_suffix(".xml")?;
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
 }
 
 /// `.pdf`：用 `lopdf` 提取文本层；扫描件没有文本层时返回说明而不是错误。
@@ -1581,6 +1893,265 @@ mod tests {
             .err()
             .ok_or("不存在的文件必须报错")?;
         assert!(error.to_string().contains("路径不存在"), "{error}");
+        Ok(())
+    }
+
+    // ── 多工作表 ───────────────────────────────────────────────────────────
+
+    /// 同 [`write_zip`]，但接收拥有所有权的条目名（测试里要动态生成）。
+    fn write_zip_owned(
+        path: &Path,
+        entries: &[(String, String)],
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let borrowed: Vec<(&str, &str)> = entries
+            .iter()
+            .map(|(name, body)| (name.as_str(), body.as_str()))
+            .collect();
+        write_zip(path, &borrowed)
+    }
+
+    const WORKBOOK_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+          xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets>
+    <sheet name="一月" sheetId="1" r:id="rId1"/>
+    <sheet name="汇总" sheetId="2" r:id="rId2"/>
+  </sheets>
+</workbook>"#;
+
+    /// 第二个表故意指向 `data2.xml`（不是 sheet2.xml），证明走的是关系映射。
+    const WORKBOOK_RELS: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="/xl/worksheets/data2.xml"/>
+</Relationships>"#;
+
+    const SHEET_TWO_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1">
+      <c r="A1" t="inlineStr"><is><t>项目</t></is></c>
+      <c r="B1" t="inlineStr"><is><t>数值</t></is></c>
+    </row>
+    <row r="2">
+      <c r="A2" t="inlineStr"><is><t>合计</t></is></c>
+      <c r="B2"><v>42</v></c>
+    </row>
+  </sheetData>
+</worksheet>"#;
+
+    fn two_sheet_workbook() -> Vec<(String, String)> {
+        vec![
+            (
+                "xl/sharedStrings.xml".to_string(),
+                SHARED_STRINGS_XML.to_string(),
+            ),
+            ("xl/workbook.xml".to_string(), WORKBOOK_XML.to_string()),
+            (
+                "xl/_rels/workbook.xml.rels".to_string(),
+                WORKBOOK_RELS.to_string(),
+            ),
+            (
+                "xl/worksheets/sheet1.xml".to_string(),
+                SHEET_XML.to_string(),
+            ),
+            (
+                "xl/worksheets/data2.xml".to_string(),
+                SHEET_TWO_XML.to_string(),
+            ),
+        ]
+    }
+
+    #[test]
+    fn workbook_reads_every_sheet_in_declared_order() -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::TempDir::new()?;
+        let path = temp.path().join("多表.xlsx");
+        write_zip_owned(&path, &two_sheet_workbook())?;
+
+        let workbook = extract_workbook(&path)?;
+        assert_eq!(workbook.sheets.len(), 2, "{}", workbook.note);
+        assert_eq!(workbook.sheets[0].name, "一月");
+        assert_eq!(
+            workbook.sheets[0].rows,
+            vec![
+                vec!["姓名".to_string(), "年龄".to_string(), String::new()],
+                vec!["张三".to_string(), "30".to_string(), String::new()],
+                vec!["李四".to_string(), String::new(), "备注 & 说明".to_string()],
+            ]
+        );
+        // 第二页来自关系表映射到的 data2.xml。
+        assert_eq!(workbook.sheets[1].name, "汇总");
+        assert_eq!(
+            workbook.sheets[1].rows,
+            vec![
+                vec!["项目".to_string(), "数值".to_string()],
+                vec!["合计".to_string(), "42".to_string()],
+            ]
+        );
+        assert!(workbook.note.contains("共 2 个工作表"), "{}", workbook.note);
+        assert!(workbook.note.contains("已提取 2 个"), "{}", workbook.note);
+
+        // `extract_content` 的老行为不变：仍然只取 sheet1。
+        let single = extract_content(&path)?;
+        assert!(single.rows.is_some());
+        assert!(single.note.contains("3 行 × 3 列"), "{}", single.note);
+        Ok(())
+    }
+
+    #[test]
+    fn workbook_falls_back_to_sheet_files_without_manifest(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::TempDir::new()?;
+        let path = temp.path().join("无清单.xlsx");
+        write_zip(
+            &path,
+            &[
+                ("xl/worksheets/sheet10.xml", SHEET_TWO_XML),
+                ("xl/worksheets/sheet2.xml", SHEET_XML),
+            ],
+        )?;
+
+        let workbook = extract_workbook(&path)?;
+        let names: Vec<&str> = workbook
+            .sheets
+            .iter()
+            .map(|sheet| sheet.name.as_str())
+            .collect();
+        // 按数字序号排序：sheet2 在前、sheet10 在后（字符串排序会反过来）。
+        assert_eq!(names, vec!["工作表 2", "工作表 10"]);
+        assert!(
+            workbook.note.contains("缺少 workbook.xml"),
+            "{}",
+            workbook.note
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn workbook_truncates_rows_and_sheet_count() -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::TempDir::new()?;
+
+        // 单表超行：205 行只保留 200 行，并在 note 里点名是哪个表。
+        let wide = temp.path().join("超行.xlsx");
+        let mut tall_sheet = String::from(r#"<?xml version="1.0"?><worksheet><sheetData>"#);
+        for row in 1..=205 {
+            tall_sheet.push_str(&format!(
+                "<row r=\"{row}\"><c r=\"A{row}\"><v>{row}</v></c></row>"
+            ));
+        }
+        tall_sheet.push_str("</sheetData></worksheet>");
+        write_zip_owned(
+            &wide,
+            &[
+                ("xl/workbook.xml".to_string(), WORKBOOK_XML.to_string()),
+                (
+                    "xl/_rels/workbook.xml.rels".to_string(),
+                    WORKBOOK_RELS.to_string(),
+                ),
+                ("xl/worksheets/sheet1.xml".to_string(), tall_sheet),
+                (
+                    "xl/worksheets/data2.xml".to_string(),
+                    SHEET_TWO_XML.to_string(),
+                ),
+            ],
+        )?;
+        let workbook = extract_workbook(&wide)?;
+        let january = workbook
+            .sheets
+            .iter()
+            .find(|sheet| sheet.name == "一月")
+            .ok_or("缺少一月")?;
+        assert_eq!(january.rows.len(), MAX_TABLE_ROWS);
+        assert!(
+            workbook.note.contains("「一月」只保留前 200 行"),
+            "{}",
+            workbook.note
+        );
+
+        // 33 个工作表：只提取前 32 个。
+        let many = temp.path().join("多表超限.xlsx");
+        let mut workbook_xml = String::from(r#"<?xml version="1.0"?><workbook><sheets>"#);
+        let mut rels = String::from(r#"<?xml version="1.0"?><Relationships>"#);
+        let mut entries: Vec<(String, String)> = Vec::new();
+        for index in 1..=33 {
+            workbook_xml.push_str(&format!(
+                r#"<sheet name="S{index}" sheetId="{index}" r:id="rId{index}"/>"#
+            ));
+            rels.push_str(&format!(
+                r#"<Relationship Id="rId{index}" Target="worksheets/sheet{index}.xml"/>"#
+            ));
+            entries.push((
+                format!("xl/worksheets/sheet{index}.xml"),
+                format!(
+                    r#"<?xml version="1.0"?><worksheet><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>数据{index}</t></is></c></row></sheetData></worksheet>"#
+                ),
+            ));
+        }
+        workbook_xml.push_str("</sheets></workbook>");
+        rels.push_str("</Relationships>");
+        entries.push(("xl/workbook.xml".to_string(), workbook_xml));
+        entries.push(("xl/_rels/workbook.xml.rels".to_string(), rels));
+        write_zip_owned(&many, &entries)?;
+
+        let workbook = extract_workbook(&many)?;
+        assert_eq!(workbook.sheets.len(), MAX_WORKBOOK_SHEETS);
+        assert_eq!(workbook.sheets[0].name, "S1");
+        assert!(
+            workbook.note.contains("超过 32 个工作表"),
+            "{}",
+            workbook.note
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn workbook_rejects_broken_archives_and_sheet_less_books(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::TempDir::new()?;
+        let broken = temp.path().join("broken.xlsx");
+        std::fs::write(&broken, b"not a zip")?;
+        let error = extract_workbook(&broken).err().ok_or("坏 zip 必须报错")?;
+        assert!(error.to_string().contains("不是有效的 .xlsx"), "{error}");
+
+        let empty = temp.path().join("empty.xlsx");
+        write_zip(&empty, &[("xl/styles.xml", "<styles/>")])?;
+        let error = extract_workbook(&empty).err().ok_or("没有工作表必须报错")?;
+        assert!(error.to_string().contains("没有工作表"), "{error}");
+
+        let missing = temp.path().join("nope.xlsx");
+        let error = extract_workbook(&missing)
+            .err()
+            .ok_or("不存在的文件必须报错")?;
+        assert!(error.to_string().contains("路径不存在"), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn non_xlsx_documents_become_a_single_sheet() -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::TempDir::new()?;
+        let docx = temp.path().join("周报.docx");
+        write_zip(&docx, &[("word/document.xml", DOCX_XML)])?;
+        let workbook = extract_workbook(&docx)?;
+        assert_eq!(workbook.sheets.len(), 1);
+        assert_eq!(workbook.sheets[0].name, "工作表 1");
+        assert_eq!(
+            workbook.sheets[0].rows,
+            vec![
+                vec!["项目周报".to_string()],
+                vec!["第一段接着写".to_string()],
+                vec!["含有 & 转义 <尖括号>".to_string()],
+            ]
+        );
+        assert!(workbook.note.contains("3 个段落"), "{}", workbook.note);
+
+        // 不支持的老格式：仍然给一张空表 + 说明，UI 不用特判。
+        let legacy = temp.path().join("旧文档.doc");
+        std::fs::write(&legacy, b"x")?;
+        let workbook = extract_workbook(&legacy)?;
+        assert_eq!(workbook.sheets.len(), 1);
+        assert_eq!(workbook.sheets[0].name, "工作表 1");
+        assert!(workbook.sheets[0].rows.is_empty());
+        assert!(workbook.note.contains("旧版二进制"), "{}", workbook.note);
         Ok(())
     }
 }

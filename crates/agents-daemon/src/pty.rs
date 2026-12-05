@@ -83,7 +83,9 @@ impl PtyRuntime {
             records.insert(pane_id.clone(), PaneRecord { pid, ..record });
         }
 
+        let manager_for_exit = Arc::clone(&self.manager);
         tokio::spawn(async move {
+            let manager = manager_for_exit;
             loop {
                 tokio::select! {
                     chunk = reader.output.recv() => {
@@ -114,10 +116,22 @@ impl PtyRuntime {
                     }
                 }
             }
+            // 输出通道先关（进程退出时很常见）不代表团退码就是 0：先给真实
+            // 退出状态一点时间（500ms），拿不到才按 0 处理。少了这一步，
+            // `exit 7` 的退出码会在竞争里被吞成 0。
+            let code = match tokio::time::timeout(
+                std::time::Duration::from_millis(500),
+                reader.exit.recv(),
+            )
+            .await
+            {
+                Ok(Some(exit)) => exit.code,
+                _ => exit_code_fallback(&manager, &forward_id),
+            };
             let _ = tx
                 .send(Msg::TerminalExited {
                     pane_id: forward_id.clone(),
-                    code: 0,
+                    code,
                 })
                 .await;
         });
@@ -152,6 +166,28 @@ impl PtyRuntime {
         self.manager
             .close(pane_id)
             .map_err(|error| error.to_string())
+    }
+
+    /// 彻底移除一个 pane（进程 + 回放缓冲 + 退出状态）。
+    ///
+    /// 与 [`PtyRuntime::close`] 的区别：`close` 只结束进程、保留最后一屏（进程
+    /// 自己退出时用），`remove` 是「用户点了关闭」——回放缓冲没必要再占内存。
+    /// 已经不在表里的 pane 视为成功（重复关闭是幂等的）。
+    pub fn remove(&self, pane_id: &str) -> Result<(), String> {
+        if let Ok(mut records) = self.records.lock() {
+            records.remove(pane_id);
+        }
+        match self.manager.remove(pane_id) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                let message = error.to_string();
+                if message.contains("不存在") {
+                    Ok(())
+                } else {
+                    Err(message)
+                }
+            }
+        }
     }
 
     /// 已登记的 pane（含 pid）。
@@ -194,6 +230,15 @@ impl PtyRuntime {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
     }
+}
+
+/// 退出状态拿不到时的兜底：读运行时记录（可能已被清理）→ 0。
+fn exit_code_fallback(manager: &PtyManager, pane_id: &str) -> u32 {
+    manager
+        .exit_status(pane_id)
+        .and_then(|status| status.code)
+        .and_then(|code| u32::try_from(code).ok())
+        .unwrap_or(0)
 }
 
 /// 默认 shell。

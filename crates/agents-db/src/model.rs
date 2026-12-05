@@ -50,6 +50,37 @@ impl Workspace {
             updated_at: now_ms(),
         }
     }
+
+    /// 解析打开中的文件标签（`open_tabs_json`）。
+    ///
+    /// 坏 JSON / 非字符串元素一律跳过：这一列是「界面形态缓存」，解析失败应当
+    /// 退回「没有保存过标签」，而不是让整个工作区列表加载失败。
+    pub fn open_tabs(&self) -> Vec<String> {
+        let Some(text) = self.open_tabs_json.as_deref() else {
+            return Vec::new();
+        };
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
+            return Vec::new();
+        };
+        value
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// 写入打开中的文件标签（序列化成 JSON 数组）。
+    pub fn set_open_tabs(&mut self, tabs: &[String]) {
+        self.open_tabs_json = if tabs.is_empty() {
+            None
+        } else {
+            serde_json::to_string(tabs).ok()
+        };
+    }
 }
 
 /// 会话状态。运行态由 runtime 推进，存储层只负责持久化。
@@ -728,6 +759,45 @@ impl SyncConfig {
             secret_ref: None,
             last_sync_at: None,
             metadata_json: None,
+        }
+    }
+}
+
+/// 一次自动化的运行记录（`automation_runs` 表）。
+///
+/// 状态词表与 UI 的 `AutomationRunVm.status` 共用：`running`（进行中）、
+/// `success`（成功）、`failed`（失败）。开跑时先插 `running`，结束时就地更新
+/// —— 这样即使进程在回合中途崩溃，历史里也会留下一条「还在跑」的记录，
+/// 而不是整条消失。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutomationRun {
+    /// 主键。
+    pub id: String,
+    /// 所属自动化。
+    pub automation_id: String,
+    /// 这次触发起的会话（起会话失败时为 `None`）。
+    pub session_id: Option<String>,
+    /// 开始时刻（毫秒）。
+    pub started_at: i64,
+    /// 结束时刻（毫秒；仍在跑时为 `None`）。
+    pub finished_at: Option<i64>,
+    /// `running` / `success` / `failed`。
+    pub status: String,
+    /// 一句话摘要（给人看：失败原因、会话 id）。
+    pub summary: Option<String>,
+}
+
+impl AutomationRun {
+    /// 新建一条「进行中」的运行记录。
+    pub fn new_running(automation_id: impl Into<String>) -> Self {
+        Self {
+            id: new_id(),
+            automation_id: automation_id.into(),
+            session_id: None,
+            started_at: now_ms(),
+            finished_at: None,
+            status: "running".to_string(),
+            summary: None,
         }
     }
 }

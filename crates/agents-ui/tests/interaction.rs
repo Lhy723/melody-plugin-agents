@@ -306,11 +306,18 @@ fn selecting_a_file_in_the_tree_opens_it() {
         id: "right-file-tree".to_string(),
         node_id: target,
     });
+    // 点文件 = 读内容 + 登记标签；两条意图都发给 daemon（标签是「用户刚点了
+    // 哪个文件」这件事本身，不该等文件读完才出现）。
     assert_eq!(
         effects,
-        vec![Effect::OpenFile {
-            path: "/repo/src/main.rs".to_string()
-        }]
+        vec![
+            Effect::OpenFile {
+                path: "/repo/src/main.rs".to_string()
+            },
+            Effect::OpenFileTab {
+                path: "/repo/src/main.rs".to_string()
+            },
+        ]
     );
 }
 
@@ -437,12 +444,16 @@ fn repo_panel_actions_use_the_connected_repo() {
         }]
     );
 
+    // 合并要先弹确认：点按钮本身没有副作用，确认后才带合并方式提交。
     let effects = view.handle(click("repo-merge-pr"));
+    assert!(effects.is_empty(), "合并前必须先弹确认");
+    let effects = view.handle(click("repo-merge-confirm"));
     assert_eq!(
         effects,
         vec![Effect::MergePullRequest {
             connection_id: "conn-1".to_string(),
             number: 42,
+            method: "merge".to_string(),
         }]
     );
 

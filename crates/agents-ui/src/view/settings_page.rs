@@ -7,7 +7,7 @@
 //! 字段形态完全由 [`SettingSpec`] 决定，不按 `key` 名字写死 —— daemon 加一个
 //! 设置项只需要多推一条 spec，UI 不用改。
 
-use agents_protocol::{ColorToken, Spacing, ViewNode};
+use agents_protocol::{ButtonStyle, ColorToken, ControlSize, Spacing, ViewNode};
 
 use super::*;
 
@@ -39,6 +39,7 @@ impl AgentsView {
             SettingsTab::General => self.build_general_section(),
             SettingsTab::Skills => self.build_skills_section(),
             SettingsTab::Mcp => self.build_mcp_section(),
+            SettingsTab::Agents => self.build_agents_section(),
             SettingsTab::Automations => self.build_automations_section(),
             SettingsTab::Sync => self.build_sync_section(),
         });
@@ -253,6 +254,7 @@ impl AgentsView {
     }
 
     fn build_sync_section(&self) -> ViewNode {
+        let can_restore = !self.restore_path.trim().is_empty();
         vstack_gap(
             Spacing::Sm,
             vec![
@@ -274,6 +276,33 @@ impl AgentsView {
                     small_button(SYNC_BACKUP, "立即备份", Some("archive")),
                 ]),
                 divider(),
+                text("备份与恢复"),
+                ViewNode::Input {
+                    id: SYNC_RESTORE_PATH.to_string(),
+                    value: self.restore_path.clone(),
+                    label: Some("恢复来源".to_string()),
+                    placeholder: Some("选一个备份目录，先确认再覆盖".to_string()),
+                    secret: false,
+                },
+                hstack(vec![
+                    ViewNode::Spacer,
+                    ViewNode::Button {
+                        id: SYNC_RESTORE_OPEN.to_string(),
+                        label: "从备份恢复".to_string(),
+                        style: ButtonStyle::Danger,
+                        disabled: !can_restore,
+                        icon: Some("archive-restore".to_string()),
+                        tooltip: Some(if can_restore {
+                            "会覆盖当前数据库，需要二次确认".to_string()
+                        } else {
+                            "先填一个备份目录".to_string()
+                        }),
+                        loading: false,
+                        size: ControlSize::Sm,
+                    },
+                ]),
+                self.build_restore_result(),
+                divider(),
                 hstack(vec![
                     select(
                         SYNC_CONFIG,
@@ -285,5 +314,195 @@ impl AgentsView {
                 ]),
             ],
         )
+    }
+
+    /// 恢复结果提示（成功后才出现）。
+    fn build_restore_result(&self) -> ViewNode {
+        let body = match &self.restore_result {
+            Some((path, message)) => alert(
+                "备份已恢复",
+                Some(format!(
+                    "{}\n来源：{}",
+                    crate::text::truncate_chars(message, 240),
+                    crate::text::truncate_chars(path, 120)
+                )),
+                ColorToken::Success,
+            ),
+            None => ViewNode::Spacer,
+        };
+        boxed(RESTORE_RESULT, Spacing::None, body)
+    }
+
+    /// 「Agent 管理」：内置预设 + 自定义 Agent + 新建表单。
+    ///
+    /// 宿主 `Table` 的单元格只能是字符串，放不下按钮，所以「测试 / 删除」拆成
+    /// 表格下面的一行行操作，与自动化页同一套做法（见 `automations.rs`）。
+    fn build_agents_section(&self) -> ViewNode {
+        let builtin: Vec<CustomAgentVm> = self
+            .custom_agents
+            .iter()
+            .filter(|agent| agent.builtin)
+            .cloned()
+            .collect();
+        let custom: Vec<CustomAgentVm> = self
+            .custom_agents
+            .iter()
+            .filter(|agent| !agent.builtin)
+            .cloned()
+            .collect();
+
+        let mut rows: Vec<ViewNode> = Vec::new();
+        rows.push(text("内置预设"));
+        if builtin.is_empty() {
+            // daemon 还没推注册表时也要有内容：兜底列表来自 model，
+            // 命令列写「—」而不是编一个假命令。
+            let fallback_rows: Vec<Vec<String>> = self
+                .agents
+                .iter()
+                .take(MAX_CUSTOM_AGENTS)
+                .map(|option| {
+                    vec![
+                        crate::text::truncate_chars(&option.label, 40),
+                        "—".to_string(),
+                        "内置".to_string(),
+                    ]
+                })
+                .collect();
+            if fallback_rows.is_empty() {
+                rows.push(muted_text("还没有可用的内置 Agent"));
+            } else {
+                rows.push(ViewNode::Table {
+                    headers: vec!["名称".to_string(), "命令".to_string(), "来源".to_string()],
+                    rows: fallback_rows,
+                });
+            }
+        } else {
+            rows.push(ViewNode::Table {
+                headers: vec!["名称".to_string(), "命令".to_string(), "来源".to_string()],
+                rows: builtin
+                    .iter()
+                    .take(MAX_CUSTOM_AGENTS)
+                    .map(|agent| {
+                        vec![
+                            crate::text::truncate_chars(&agent.name, 40),
+                            crate::text::truncate_chars(&agent.command, 60),
+                            "内置".to_string(),
+                        ]
+                    })
+                    .collect(),
+            });
+        }
+
+        rows.push(divider());
+        rows.push(text("自定义 Agent"));
+        if custom.is_empty() {
+            rows.push(muted_text("还没有自定义 Agent，用下面的表单加一个"));
+        } else {
+            rows.push(ViewNode::Table {
+                headers: vec!["名称".to_string(), "命令".to_string()],
+                rows: custom
+                    .iter()
+                    .take(MAX_CUSTOM_AGENTS)
+                    .map(|agent| {
+                        vec![
+                            crate::text::truncate_chars(&agent.name, 40),
+                            crate::text::truncate_chars(&agent.command, 60),
+                        ]
+                    })
+                    .collect(),
+            });
+            // 行操作与表格同序，但 id 里的序号是**原始列表下标** —— 事件回来时
+            // 只能按原始列表定位，用过滤后的下标会打在内置预设上。
+            for (index, agent) in self
+                .custom_agents
+                .iter()
+                .enumerate()
+                .filter(|(_, agent)| !agent.builtin)
+                .take(MAX_CUSTOM_AGENTS)
+            {
+                let mut actions = vec![
+                    ViewNode::Text {
+                        content: crate::text::truncate_chars(&agent.name, 32),
+                        style: agents_protocol::TextStyle {
+                            size: agents_protocol::TextSize::Sm,
+                            ..agents_protocol::TextStyle::default()
+                        },
+                    },
+                    ViewNode::Spacer,
+                ];
+                if !agent.args.trim().is_empty() {
+                    actions.push(muted_text(format!(
+                        "参数 {}",
+                        crate::text::truncate_chars(&agent.args, 40)
+                    )));
+                }
+                actions.push(small_button(
+                    &indexed(CUSTOM_AGENT_TEST_PREFIX, index),
+                    "测试",
+                    Some("plug"),
+                ));
+                actions.push(small_button(
+                    &indexed(CUSTOM_AGENT_REMOVE_PREFIX, index),
+                    "删除",
+                    Some("trash-2"),
+                ));
+                rows.push(hstack_wrap(actions));
+            }
+        }
+
+        rows.push(divider());
+        rows.push(text("新建自定义 Agent"));
+        rows.push(hstack_wrap(vec![
+            ViewNode::Input {
+                id: CUSTOM_AGENT_NAME.to_string(),
+                value: self.custom_agent_name.clone(),
+                label: None,
+                placeholder: Some("名称（如：本地小模型）".to_string()),
+                secret: false,
+            },
+            ViewNode::Input {
+                id: CUSTOM_AGENT_COMMAND.to_string(),
+                value: self.custom_agent_command.clone(),
+                label: None,
+                placeholder: Some("命令（如：ollama）".to_string()),
+                secret: false,
+            },
+        ]));
+        rows.push(hstack_wrap(vec![
+            ViewNode::Input {
+                id: CUSTOM_AGENT_ARGS.to_string(),
+                value: self.custom_agent_args.clone(),
+                label: None,
+                placeholder: Some("参数（如：run qwen2.5-coder）".to_string()),
+                secret: false,
+            },
+            ViewNode::Input {
+                id: CUSTOM_AGENT_ENV.to_string(),
+                value: self.custom_agent_env.clone(),
+                label: None,
+                placeholder: Some("环境变量（KEY=VALUE，一行一条）".to_string()),
+                secret: false,
+            },
+        ]));
+        let can_create = !self.custom_agent_name.trim().is_empty()
+            && !self.custom_agent_command.trim().is_empty();
+        rows.push(hstack(vec![
+            ViewNode::Spacer,
+            ViewNode::Button {
+                id: CUSTOM_AGENT_CREATE.to_string(),
+                label: "添加".to_string(),
+                style: ButtonStyle::Primary,
+                disabled: !can_create,
+                icon: Some("plus".to_string()),
+                tooltip: Some(if can_create {
+                    "daemon 会先跑一次启动检查".to_string()
+                } else {
+                    "名称与命令都不能为空".to_string()
+                }),
+                loading: false,
+                size: ControlSize::Sm,
+            },
+        ]));
+        vstack_gap(Spacing::Sm, rows)
     }
 }

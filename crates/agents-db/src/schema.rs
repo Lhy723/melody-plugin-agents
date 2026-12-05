@@ -46,7 +46,7 @@ pub struct Migration {
 }
 
 /// 全部业务表（含 FTS5 虚拟表），顺序与 `docs/04` 的表格一致。
-pub const BUSINESS_TABLES: [&str; 14] = [
+pub const BUSINESS_TABLES: [&str; 15] = [
     "workspaces",
     "sessions",
     "messages",
@@ -55,6 +55,7 @@ pub const BUSINESS_TABLES: [&str; 14] = [
     "session_tags",
     "todos",
     "automations",
+    "automation_runs",
     "token_usage",
     "custom_agents",
     "skills",
@@ -313,6 +314,27 @@ CREATE TRIGGER IF NOT EXISTS sessions_after_delete AFTER DELETE ON sessions BEGI
 END;
 "#;
 
+/// 迁移 3：`automation_runs`（自动化的运行历史）。
+///
+/// 自动化每次触发起一行：开跑时 `status = 'running'`、`finished_at` 为 NULL，
+/// 结束时就地改成 `success` / `failed`。`automation_id` 不挂外键：删掉自动化
+/// 之后历史应当仍然可查（用户排查「上周为什么没跑」时最需要它），因此这张表
+/// 只做索引、不做级联。
+const MIGRATION_V3: &str = r#"
+CREATE TABLE IF NOT EXISTS automation_runs (
+    id            TEXT PRIMARY KEY NOT NULL,
+    automation_id TEXT NOT NULL,
+    session_id    TEXT,
+    started_at    INTEGER NOT NULL,
+    finished_at   INTEGER,
+    status        TEXT NOT NULL DEFAULT 'running',
+    summary       TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_automation_runs_automation_started
+    ON automation_runs (automation_id, started_at DESC);
+"#;
+
 /// 全部迁移，按版本号升序。
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -323,10 +345,14 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 2,
         sql: MIGRATION_V2,
     },
+    Migration {
+        version: 3,
+        sql: MIGRATION_V3,
+    },
 ];
 
 /// 当前代码期望的 Schema 版本。
-pub const LATEST_VERSION: i64 = 2;
+pub const LATEST_VERSION: i64 = 3;
 
 /// 应用所有未执行的迁移（幂等、原子）。
 pub(crate) fn migrate(db: &Db) -> Result<(), DbError> {

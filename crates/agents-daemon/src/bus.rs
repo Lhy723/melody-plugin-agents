@@ -91,6 +91,22 @@ pub enum Msg {
         /// 新值。
         value: agents_protocol::SettingValue,
     },
+    /// 记住看板列数（插件私有设置，写 `settings.json`）。
+    SetBoardColumns {
+        /// 列数（2..=4）。
+        columns: u8,
+    },
+    /// 一次自动化触发结束（主循环据此发站内通知 + 宿主通知帧）。
+    AutomationFinished {
+        /// 自动化 id。
+        automation_id: String,
+        /// 展示名。
+        name: String,
+        /// 是否成功。
+        success: bool,
+        /// 一句话摘要。
+        summary: String,
+    },
     /// ACP 流式事件。
     Acp {
         /// 会话 id。
@@ -198,6 +214,8 @@ pub struct Services {
     pub delegations: crate::delegations::Delegations,
     /// 每个会话当前已发送到第几页（累积窗口，最多 `MESSAGE_PAGE_LIMIT` 页）。
     pub message_pages: Arc<Mutex<BTreeMap<String, u32>>>,
+    /// 每个工作区打开中的文件标签（内存态，DB 里另有一份持久化）。
+    pub file_tabs: crate::file_tabs::FileTabs,
 }
 
 impl Services {

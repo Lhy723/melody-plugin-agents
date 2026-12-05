@@ -49,6 +49,8 @@ use crate::pty::resolve_shell;
 pub const ENV_TEST_MODE: &str = "MELODY_AGENTS_TEST_MODE";
 /// 备份口令环境变量。
 pub const ENV_BACKUP_PASSPHRASE: &str = "MELODY_AGENTS_BACKUP_PASSPHRASE";
+/// 自动化运行历史一次最多推多少条（与 UI 的 `MAX_AUTOMATION_RUNS` 对齐）。
+pub const AUTOMATION_HISTORY_LIMIT: i64 = 50;
 
 /// 是否允许真正拉起系统 GUI（测试环境关掉）。
 fn os_ui_enabled() -> bool {
@@ -122,6 +124,11 @@ pub async fn execute(services: &Services, context: &EffectContext, effect: Effec
 
         // ── 文件 ──────────────────────────────────────────────────────
         Effect::OpenFile { path } => open_file(services, context, &path).await,
+        Effect::OpenFileTab { path } => crate::file_tabs::open(services, context, &path).await,
+        Effect::ActivateFileTab { path } => {
+            crate::file_tabs::activate(services, context, &path).await
+        }
+        Effect::CloseFileTab { path } => crate::file_tabs::close(services, context, &path).await,
         Effect::SaveFile { path, content } => save_file(services, context, &path, &content).await,
         Effect::OpenQuickLook { path } => open_quicklook(services, context, &path).await,
         Effect::OpenInBrowser { url } => open_in_browser(services, &url).await,
@@ -136,6 +143,9 @@ pub async fn execute(services: &Services, context: &EffectContext, effect: Effec
             hunk_index,
             choice,
         } => resolve_hunk(services, context, &path, hunk_index, &choice).await,
+        Effect::CreateBranch { name } => create_branch(services, context, &name).await,
+        Effect::CheckoutBranch { name } => checkout_branch(services, context, &name).await,
+        Effect::DeleteBranch { name } => delete_branch(services, context, &name).await,
 
         // ── Worktree ──────────────────────────────────────────────────
         Effect::CreateWorktree { session_id } => {
@@ -153,6 +163,7 @@ pub async fn execute(services: &Services, context: &EffectContext, effect: Effec
         Effect::RunTodo { id } => run_todo(services, context, &id).await,
         Effect::MergeTodo { id } => merge_todo(services, &id).await,
         Effect::CancelTodo { id } => cancel_todo(services, &id).await,
+        Effect::DiscardTodo { id } => discard_todo(services, &id).await,
 
         // ── 仓库面板 ──────────────────────────────────────────────────
         Effect::RefreshRepo { connection_id } => {
@@ -166,7 +177,8 @@ pub async fn execute(services: &Services, context: &EffectContext, effect: Effec
         Effect::MergePullRequest {
             connection_id,
             number,
-        } => merge_pull(services, &connection_id, number).await,
+            method,
+        } => merge_pull(services, &connection_id, number, &method).await,
         Effect::IssueToTodo {
             connection_id,
             number,
@@ -213,6 +225,7 @@ pub async fn execute(services: &Services, context: &EffectContext, effect: Effec
 
         // ── 备份 / 同步 ───────────────────────────────────────────────
         Effect::BackupNow { path } => backup_now(services, &path).await,
+        Effect::RestoreBackup { path } => restore_backup(services, &path).await,
         Effect::SyncNow { config_id } => sync_now(services, &config_id).await,
 
         // ── 自动化 ────────────────────────────────────────────────────
@@ -232,6 +245,10 @@ pub async fn execute(services: &Services, context: &EffectContext, effect: Effec
         } => update_automation(services, &id, &name, &cron_expr, &prompt, enabled).await,
         Effect::AutomationDelete { id } => delete_automation(services, &id).await,
         Effect::AutomationRunNow { id } => run_automation_now(services, &id).await,
+        Effect::RefreshAutomationHistory { id } => {
+            refresh_automation_history(services, &id).await;
+        }
+        Effect::SetBoardColumns { columns } => set_board_columns(services, columns).await,
 
         // ── 历史导入 / 脚手架 / Office 预览 ────────────────────────────
         Effect::ImportHistory { agent_id } => {
@@ -254,6 +271,10 @@ pub async fn execute(services: &Services, context: &EffectContext, effect: Effec
             .await;
         }
         Effect::PreviewOffice { path } => preview_office(services, context, &path).await,
+        Effect::PreviewOfficeSheet { path, sheet } => {
+            preview_office_sheet(services, context, &path, &sheet).await;
+        }
+        Effect::OpenWithSystem { path } => open_with_system(services, context, &path).await,
 
         // ── 浏览器 ────────────────────────────────────────────────────
         Effect::BrowserRefresh => browser_refresh(services).await,
@@ -293,6 +314,7 @@ pub async fn execute(services: &Services, context: &EffectContext, effect: Effec
                 prompt,
                 agent_id,
                 workspace_id,
+                context.settings.max_parallel(),
             )
             .await;
         }
@@ -312,6 +334,16 @@ pub async fn execute(services: &Services, context: &EffectContext, effect: Effec
         Effect::AddMcpServer { spec } => add_mcp_server(services, &spec).await,
         Effect::RemoveMcpServer { id } => remove_mcp_server(services, &id).await,
         Effect::ToggleMcpServer { id } => toggle_mcp_server(services, &id).await,
+
+        // ── 自定义 Agent ──────────────────────────────────────────────
+        Effect::CreateCustomAgent {
+            name,
+            command,
+            args,
+            env,
+        } => create_custom_agent(services, &name, &command, &args, &env).await,
+        Effect::RemoveCustomAgent { id } => remove_custom_agent(services, &id).await,
+        Effect::TestCustomAgent { id } => test_custom_agent(services, &id).await,
 
         // ── 纯 UI ─────────────────────────────────────────────────────
         // 这两个动作 UI 已在 `handle` 里就地改完状态（打开/关闭设置页），
@@ -423,6 +455,7 @@ async fn remove_workspace(services: &Services, context: &EffectContext, id: &str
     .await;
     match result {
         Ok(true) => {
+            services.file_tabs.forget(id);
             services.reload(ReloadWhat::Workspaces).await;
             services.reload(ReloadWhat::WorkspaceSessions).await;
             services.reload(ReloadWhat::Todos).await;
@@ -472,6 +505,19 @@ async fn select_workspace(services: &Services, id: &str) {
     services.reload(ReloadWhat::WorkspaceSessions).await;
     services.reload(ReloadWhat::Todos).await;
     services.reload(ReloadWhat::FileTree).await;
+    // 恢复这个工作区上次打开的标签（缺失文件跳过并点名），再把分支条刷一遍。
+    crate::file_tabs::restore(services, &workspace.id).await;
+    let context = EffectContext {
+        settings: services.settings_hint(),
+        authorized_dirs: services.authorized_dirs(),
+        workspace_id: Some(workspace.id.clone()),
+        workspace_root: Some(PathBuf::from(&workspace.root_path)),
+        active_session: None,
+    };
+    push_branch_list(services, &context).await;
+    // 取消/切换工作区时，看板/自动化的「当前工作区」语义也变了。
+    services.reload(ReloadWhat::Board).await;
+    services.reload(ReloadWhat::Automations).await;
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -660,24 +706,24 @@ async fn send_prompt(
     model: &str,
     reasoning: &str,
     mode: &str,
-) {
+) -> bool {
     if text.trim().is_empty() {
         services.error("消息正文不能为空").await;
-        return;
+        return false;
     }
     // 先抢占「本会话正在跑回合」的名额：并发两次发送只有一个能继续。
     if !services.acp.try_claim(session_id) {
         services
             .error("该会话正在运行，请等待当前回合结束，或先「中止」")
             .await;
-        return;
+        return false;
     }
     let session = match load_session(services, session_id).await {
         Ok(session) => session,
         Err(error) => {
             services.acp.set_running(session_id, false);
             services.error(error).await;
-            return;
+            return false;
         }
     };
     let workspace = match load_workspace(services, &session.workspace_id).await {
@@ -685,7 +731,7 @@ async fn send_prompt(
         Err(error) => {
             services.acp.set_running(session_id, false);
             services.error(error).await;
-            return;
+            return false;
         }
     };
     let cwd = match session_cwd(services, &session, &workspace) {
@@ -693,7 +739,7 @@ async fn send_prompt(
         Err(error) => {
             services.acp.set_running(session_id, false);
             services.error(error).await;
-            return;
+            return false;
         }
     };
     let prompt_text = with_attachments(text, attachments);
@@ -737,7 +783,7 @@ async fn send_prompt(
     if let Err(error) = persisted {
         services.acp.set_running(session_id, false);
         services.error(format!("无法写入消息：{error}")).await;
-        return;
+        return false;
     }
 
     let author = services
@@ -765,7 +811,7 @@ async fn send_prompt(
                     result: Err(message),
                 })
                 .await;
-            return;
+            return false;
         }
     };
     let mcp = load_mcp_for_agent(services, &session.agent_id).await;
@@ -784,7 +830,7 @@ async fn send_prompt(
                     result: Err(error),
                 })
                 .await;
-            return;
+            return false;
         }
     };
     let svc = services.clone();
@@ -803,6 +849,7 @@ async fn send_prompt(
             })
             .await;
     });
+    true
 }
 
 fn with_attachments(text: &str, attachments: &[String]) -> String {
@@ -1475,6 +1522,150 @@ async fn resolve_hunk(
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
+// 分支
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// 读一次本地分支并推给 UI（仓库页的分支条）。
+pub async fn push_branch_list(services: &Services, context: &EffectContext) {
+    let repo = match open_repo(context, None) {
+        Ok(repo) => repo,
+        Err(_) => {
+            // 不是 Git 仓库不算错误：文件页/仓库页在没有 Git 时也能用。
+            services
+                .update(ViewUpdate::BranchList {
+                    items: Vec::new(),
+                    current: String::new(),
+                })
+                .await;
+            return;
+        }
+    };
+    let listed = crate::blocking(move || {
+        let branches = repo.branches().map_err(|error| error.to_string())?;
+        let current = repo
+            .current_branch()
+            .map_err(|error| error.to_string())?
+            .unwrap_or_default();
+        Ok((branches, current))
+    })
+    .await;
+    match listed {
+        Ok((branches, current)) => {
+            let items = branches
+                .iter()
+                .map(|branch| agents_ui::BranchVm {
+                    name: branch.name.clone(),
+                    current: branch.is_current,
+                })
+                .collect();
+            services
+                .update(ViewUpdate::BranchList { items, current })
+                .await;
+        }
+        Err(error) => services.error(format!("读取分支列表失败：{error}")).await,
+    }
+}
+
+async fn create_branch(services: &Services, context: &EffectContext, name: &str) {
+    let repo = match open_repo(context, None) {
+        Ok(repo) => repo,
+        Err(error) => {
+            services.error(error).await;
+            return;
+        }
+    };
+    let target = name.trim().to_string();
+    let for_task = target.clone();
+    let result = crate::blocking(move || {
+        repo.create_branch(&for_task)
+            .map_err(|error| error.to_string())
+    })
+    .await;
+    match result {
+        Ok(()) => {
+            services
+                .notice("success", "分支已创建", format!("{target}（尚未切换）"))
+                .await;
+            push_branch_list(services, context).await;
+        }
+        Err(error) => services.error(format!("新建分支失败：{error}")).await,
+    }
+}
+
+async fn checkout_branch(services: &Services, context: &EffectContext, name: &str) {
+    let repo = match open_repo(context, None) {
+        Ok(repo) => repo,
+        Err(error) => {
+            services.error(error).await;
+            return;
+        }
+    };
+    let target = name.trim().to_string();
+    let for_task = target.clone();
+    let result = crate::blocking(move || {
+        repo.checkout_branch(&for_task)
+            .map_err(|error| error.to_string())
+    })
+    .await;
+    match result {
+        Ok(()) => {
+            services
+                .notice("success", "已切换分支", target.clone())
+                .await;
+            push_branch_list(services, context).await;
+        }
+        Err(error) => {
+            services
+                .error(format!(
+                    "切换分支失败：{error}（工作区有未提交改动时请先提交或暂存）"
+                ))
+                .await;
+        }
+    }
+}
+
+async fn delete_branch(services: &Services, context: &EffectContext, name: &str) {
+    let repo = match open_repo(context, None) {
+        Ok(repo) => repo,
+        Err(error) => {
+            services.error(error).await;
+            return;
+        }
+    };
+    let target = name.trim().to_string();
+    let for_task = target.clone();
+    let result = crate::blocking(move || {
+        // 先挡一次「当前分支」：`GitRepo` 里也有同样的检查，这里给更早、
+        // 更贴近界面的提示。
+        if repo
+            .current_branch()
+            .map_err(|error| error.to_string())?
+            .as_deref()
+            == Some(for_task.as_str())
+        {
+            return Err(format!("不能删除当前分支：{for_task}，请先切到别的分支"));
+        }
+        // `-d`（非 force）：未合并的分支由 Git 拒绝，比一键删掉安全。
+        repo.delete_branch(&for_task, false)
+            .map_err(|error| error.to_string())
+    })
+    .await;
+    match result {
+        Ok(()) => {
+            services.notice("success", "分支已删除", target).await;
+            push_branch_list(services, context).await;
+        }
+        Err(error) => {
+            services
+                .error(format!(
+                    "删除分支失败：{error}（分支还有未合并的提交时 Git 会拒绝，请先合并）"
+                ))
+                .await;
+        }
+    }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
 // Worktree
 // ═══════════════════════════════════════════════════════════════════════════
 
@@ -1727,6 +1918,17 @@ async fn merge_todo(services: &Services, id: &str) {
             return;
         }
     };
+    // 服务器侧门禁：只有 `review` 可以合并。UI 的按钮在 `can_merge == false`
+    // 时是禁用的，但过期事件 / 桥接客户端可以绕过禁用态，所以这里必须再挡一次。
+    if todo.status != agents_db::TodoStatus::Review {
+        services
+            .error(format!(
+                "只有待审查（review）的待办可以合并，当前状态：{}",
+                todo.status
+            ))
+            .await;
+        return;
+    }
     let Some(worktree) = todo.worktree_path.clone().map(PathBuf::from) else {
         services.error("该待办还没有 worktree，先运行它").await;
         return;
@@ -1814,6 +2016,146 @@ async fn cancel_todo(services: &Services, id: &str) {
         }
         Err(error) => services.error(format!("取消失败：{error}")).await,
     }
+}
+
+/// 丢弃待办：真的删掉 worktree 与它的分支，状态落到 `cancelled`。
+///
+/// 与「取消」的区别是「不留现场」：worktree 目录被 `--force` 删掉（未提交改动
+/// 一起丢，这是用户点「丢弃」时明确选择的结果），分支也一并删除。任何一步失败
+/// 都会说明具体是哪一步 —— 半途而废比整体失败更难排查。
+async fn discard_todo(services: &Services, id: &str) {
+    let todo = match load_todo(services, id).await {
+        Ok(todo) => todo,
+        Err(error) => {
+            services.error(error).await;
+            return;
+        }
+    };
+    if matches!(
+        todo.status,
+        agents_db::TodoStatus::Merged
+            | agents_db::TodoStatus::Failed
+            | agents_db::TodoStatus::Cancelled
+    ) {
+        services
+            .error(format!("待办已处于终态（{}），无需丢弃", todo.status))
+            .await;
+        return;
+    }
+    let workspace = match load_workspace(services, &todo.workspace_id).await {
+        Ok(workspace) => workspace,
+        Err(error) => {
+            services.error(error).await;
+            return;
+        }
+    };
+    let root = PathBuf::from(&workspace.root_path);
+    let worktree = todo.worktree_path.clone().map(PathBuf::from);
+    let branch = todo.branch_name.clone();
+    if let Some(path) = worktree.clone() {
+        let target = path.clone();
+        let repo_root = root.clone();
+        let removed = crate::blocking(move || {
+            let repo = GitRepo::open(&repo_root)
+                .map_err(|error| format!("打开仓库失败：{error}"))?
+                .with_allowed_root(repo_root.clone());
+            repo.remove_worktree(&target, true)
+                .map_err(|error| error.to_string())
+        })
+        .await;
+        if let Err(error) = removed {
+            services
+                .error(format!("删除 worktree 失败：{error}（{}）", path.display()))
+                .await;
+            return;
+        }
+        // 目录可能因为 git 的清理顺序残留（例如先删了管理目录再删实体目录）。
+        if path.exists() {
+            if let Err(error) = std::fs::remove_dir_all(&path) {
+                services
+                    .error(format!("worktree 目录残留，清理失败：{error}",))
+                    .await;
+                return;
+            }
+        }
+        services.remove_worktree_path(&path);
+    }
+    if let Some(name) = branch {
+        let repo_root = root.clone();
+        let target = name.clone();
+        let deleted = crate::blocking(move || {
+            let repo = GitRepo::open(&repo_root)
+                .map_err(|error| format!("打开仓库失败：{error}"))?
+                .with_allowed_root(repo_root.clone());
+            // 丢弃就是要删干净：未合并的提交也不再保留。
+            repo.delete_branch(&target, true)
+                .map_err(|error| error.to_string())
+        })
+        .await;
+        if let Err(error) = deleted {
+            services
+                .error(format!("删除分支 {name} 失败：{error}"))
+                .await;
+            return;
+        }
+    }
+    let repos = services.repos.clone();
+    let target = todo.id.clone();
+    let updated = crate::blocking(move || {
+        repos
+            .todos
+            .transition(&target, agents_db::TodoStatus::Cancelled)
+            .map_err(|error| error.to_string())
+    })
+    .await;
+    match updated {
+        Ok(_) => {
+            adapters::mark_todo_cancelled(&todo.id);
+            services.reload(ReloadWhat::Todos).await;
+            services
+                .notice(
+                    "info",
+                    "待办已丢弃",
+                    format!("{}（worktree 与分支已删除）", todo.title),
+                )
+                .await;
+        }
+        Err(error) => services.error(format!("更新待办状态失败：{error}")).await,
+    }
+}
+
+/// 待办的改动摘要（`worktree diff --stat` 的一行中文折算）。
+///
+/// 只读、失败返回空串：一个还没跑起来的待办、或者 worktree 被手工删掉，都不
+/// 该让整个待办列表报错。摘要截到 4 KiB 以内（正常只会有一两百字节）。
+pub fn todo_diff_summary(worktree: &Path) -> String {
+    let Ok(repo) = GitRepo::open(worktree) else {
+        return String::new();
+    };
+    let repo = repo.with_allowed_root(worktree);
+    let Ok(diffs) = repo.diff_worktree(None) else {
+        return String::new();
+    };
+    if diffs.is_empty() {
+        return "没有未提交改动".to_string();
+    }
+    let mut names: Vec<String> = diffs
+        .files
+        .iter()
+        .take(4)
+        .map(|file| agents_ui::file_name(&file.path))
+        .collect();
+    if diffs.len() > names.len() {
+        names.push(format!("等 {} 个文件", diffs.len()));
+    }
+    let summary = format!(
+        "{} 个文件：{}（+{} −{}）",
+        diffs.len(),
+        names.join("、"),
+        diffs.added_lines(),
+        diffs.removed_lines()
+    );
+    convert::truncate_bytes(&summary, 4 * 1024)
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -1959,7 +2301,27 @@ async fn create_issue(services: &Services, connection_id: &str, title: &str, bod
     }
 }
 
-async fn merge_pull(services: &Services, connection_id: &str, number: u64) {
+/// 解析 UI 传来的合并方式（空串按 `merge` 处理，未知值给中文错误）。
+fn parse_merge_method(raw: &str) -> Result<MergeMethod, String> {
+    let key = raw.trim().to_ascii_lowercase();
+    match key.as_str() {
+        "" | "merge" => Ok(MergeMethod::Merge),
+        "squash" => Ok(MergeMethod::Squash),
+        "rebase" => Ok(MergeMethod::Rebase),
+        other => Err(format!(
+            "未知的合并方式 `{other}`（只能是 merge / squash / rebase）"
+        )),
+    }
+}
+
+async fn merge_pull(services: &Services, connection_id: &str, number: u64, method: &str) {
+    let parsed = match parse_merge_method(method) {
+        Ok(method) => method,
+        Err(error) => {
+            services.error(error).await;
+            return;
+        }
+    };
     let connection = match load_repo_connection(services, connection_id).await {
         Ok(connection) => connection,
         Err(error) => {
@@ -1970,7 +2332,7 @@ async fn merge_pull(services: &Services, connection_id: &str, number: u64) {
     let result = crate::blocking(move || {
         let client = forge_client(&connection)?;
         client
-            .merge_pull_request(number, MergeMethod::Merge)
+            .merge_pull_request(number, parsed)
             .map_err(|error| error.to_string())
     })
     .await;
@@ -1980,7 +2342,7 @@ async fn merge_pull(services: &Services, connection_id: &str, number: u64) {
                 .notice(
                     "success",
                     "PR 已合并",
-                    format!("#{number} {}", report.message),
+                    format!("#{number} {}（{}）", report.message, parsed.as_str()),
                 )
                 .await;
             refresh_repo(services, connection_id).await;
@@ -2109,6 +2471,15 @@ async fn new_terminal(services: &Services, context: &EffectContext) {
     let spec = agents_runtime::pty::PtySpec::new(root, shell);
     match services.pty.spawn(spec, services.tx.clone()) {
         Ok(pane) => {
+            // 新 pane 默认状态是「没跑过」；先推一帧 running:true，否则状态条
+            // 会从「已退出」开始，看起来像一打开就挂了。
+            services
+                .update(ViewUpdate::TerminalStatus {
+                    pane_id: pane.pane_id.clone(),
+                    running: true,
+                    exit_code: None,
+                })
+                .await;
             services.update(ViewUpdate::TerminalOpened { pane }).await;
         }
         Err(error) => services.error(format!("新建终端失败：{error}")).await,
@@ -2116,7 +2487,8 @@ async fn new_terminal(services: &Services, context: &EffectContext) {
 }
 
 async fn close_terminal(services: &Services, pane_id: &str) {
-    if let Err(error) = services.pty.close(pane_id) {
+    // `remove` 而不是 `close`：用户点「关闭」时连回放缓冲一起释放。
+    if let Err(error) = services.pty.remove(pane_id) {
         services
             .error(format!("关闭终端 {pane_id} 失败：{error}"))
             .await;
@@ -2199,6 +2571,137 @@ async fn backup_now(services: &Services, path: &str) {
                 .await;
         }
         Err(error) => services.error(format!("备份失败：{error}")).await,
+    }
+}
+
+/// 备份目录里最新的一个 `.mab`（UI 的输入框写的是「备份目录」）。
+fn newest_archive_in(dir: &Path) -> Option<PathBuf> {
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|value| value.to_str()) != Some("mab") {
+            continue;
+        }
+        let Ok(modified) = entry.metadata().and_then(|meta| meta.modified()) else {
+            continue;
+        };
+        if best
+            .as_ref()
+            .map(|(time, _)| modified > *time)
+            .unwrap_or(true)
+        {
+            best = Some((modified, path));
+        }
+    }
+    best.map(|(_, path)| path)
+}
+
+/// 从一个备份恢复到 `$CONFIG_DIR/restored-<时间戳>`（绝不覆盖运行中的配置）。
+///
+/// 口令只从环境变量读：备份是加密的，口令不该出现在界面、日志或数据库里。
+/// 缺口令 / 口令错误 / 坏包分别给中文原因，不要合成一句「失败了」。
+async fn restore_backup(services: &Services, path: &str) {
+    let passphrase = match std::env::var(ENV_BACKUP_PASSPHRASE) {
+        Ok(value) if value.len() >= 6 => value,
+        Ok(value) if !value.is_empty() => {
+            services
+                .error(format!(
+                    "备份口令太短（{} 个字符）：{ENV_BACKUP_PASSPHRASE} 至少需要 6 个字符",
+                    value.chars().count()
+                ))
+                .await;
+            return;
+        }
+        _ => {
+            services
+                .error(format!(
+                    "未配置备份口令：请设置环境变量 {ENV_BACKUP_PASSPHRASE}（至少 6 个字符）后重试"
+                ))
+                .await;
+            return;
+        }
+    };
+    let raw = PathBuf::from(path.trim());
+    if path.trim().is_empty() {
+        services
+            .error("请先填写备份来源（.mab 文件或包含备份的目录）")
+            .await;
+        return;
+    }
+    let archive = if raw.is_dir() {
+        match newest_archive_in(&raw) {
+            Some(archive) => archive,
+            None => {
+                services
+                    .error(format!("`{}` 里没有 .mab 备份文件", raw.display()))
+                    .await;
+                return;
+            }
+        }
+    } else if raw.is_file() {
+        raw
+    } else {
+        services
+            .error(format!("备份不存在：{}", raw.display()))
+            .await;
+        return;
+    };
+    // 先用只读文件头挡掉「不是 .mab / 版本不支持」，与口令错误区分开。
+    let archive_for_header = archive.clone();
+    let header = crate::blocking(move || {
+        BackupService::new()
+            .inspect(&archive_for_header)
+            .map_err(|error| error.to_string())
+    })
+    .await;
+    let header = match header {
+        Ok(header) => header,
+        Err(error) => {
+            services.error(format!("无法读取备份文件：{error}")).await;
+            return;
+        }
+    };
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    let mut dest = services.env.config_dir().join(format!("restored-{stamp}"));
+    let mut suffix = 2u32;
+    while dest.exists() {
+        dest = services
+            .env
+            .config_dir()
+            .join(format!("restored-{stamp}-{suffix}"));
+        suffix = suffix.saturating_add(1);
+    }
+    let archive_for_restore = archive.clone();
+    let dest_for_task = dest.clone();
+    let result = crate::blocking(move || {
+        agents_runtime::backup::restore_from(&archive_for_restore, &passphrase, &dest_for_task)
+            .map_err(|error| error.to_string())
+    })
+    .await;
+    match result {
+        Ok(report) => {
+            let message = format!(
+                "已恢复到 {}（{} 个文件，{} 字节；备份创建于 {}）。当前运行中的配置未被覆盖，确认无误后可手动用它替换配置目录。",
+                dest.display(),
+                report.files,
+                report.bytes,
+                convert::format_time(header.created_at_ms)
+            );
+            services
+                .update(ViewUpdate::BackupRestored {
+                    path: dest.to_string_lossy().to_string(),
+                    message: message.clone(),
+                })
+                .await;
+            services.notice("success", "备份已恢复", message).await;
+        }
+        Err(error) => {
+            // 走到这里通常是口令错或密文损坏；`restore_from` 的中文原因已经
+            // 区分了这两种情况，这里只补一句「恢复到哪」。
+            services
+                .error(format!("恢复备份失败（目标 {}）：{error}", dest.display()))
+                .await;
+        }
     }
 }
 
@@ -2487,6 +2990,52 @@ async fn run_automation_now(services: &Services, id: &str) {
     services.reload(ReloadWhat::Automations).await;
 }
 
+/// 读一条自动化的最近 50 次运行并推给 UI。
+async fn refresh_automation_history(services: &Services, id: &str) {
+    let target = id.to_string();
+    let repos = services.repos.clone();
+    let loaded = crate::blocking(move || {
+        repos
+            .automation_runs
+            .list_recent(&target, AUTOMATION_HISTORY_LIMIT)
+            .map_err(|error| error.to_string())
+    })
+    .await;
+    match loaded {
+        Ok(runs) => {
+            let vms = runs
+                .iter()
+                .map(|run| agents_ui::AutomationRunVm {
+                    // UI 的 `format_unix_minute` 吃秒；库里存的是毫秒。
+                    started_at: run.started_at / 1000,
+                    status: run.status.clone(),
+                    summary: run.summary.clone().unwrap_or_default(),
+                })
+                .collect();
+            services
+                .update(ViewUpdate::AutomationHistory {
+                    automation_id: id.to_string(),
+                    runs: vms,
+                })
+                .await;
+        }
+        Err(error) => {
+            services
+                .error(format!("读取自动化运行历史失败：{error}"))
+                .await
+        }
+    }
+}
+
+/// 设置看板列数：交给主循环写进 `settings.json`（插件私有键，不在宿主 Schema 里）。
+async fn set_board_columns(services: &Services, columns: u8) {
+    services
+        .send(Msg::SetBoardColumns {
+            columns: columns.clamp(2, 4),
+        })
+        .await;
+}
+
 // ═══════════════════════════════════════════════════════════════════════════
 // 历史导入 / 脚手架 / Office 预览
 // ═══════════════════════════════════════════════════════════════════════════
@@ -2591,13 +3140,40 @@ async fn import_history_from_home(
     };
     let agent = agent_id.map(str::to_string);
     let home_for_scan = home.clone();
+    let repos_for_known = services.repos.clone();
     let scan = crate::blocking(move || {
         let mut options =
             agents_acp::history::ImportOptions::new(home_for_scan).with_limits(500, 20_000);
         if let Some(agent) = agent {
             options = options.with_agent(agent);
         }
-        agents_acp::history::scan_transcripts(&options).map_err(|error| error.to_string())
+        // 增量：`known` 来自「已经导入过的会话（external_path） + 上次导入时间
+        // （updated_at） + 源文件当前大小」。mtime 与大小都没变的文件不会被
+        // 重新解析，也不会占 `max_files` 名额。
+        let mut known: Vec<(PathBuf, i64, u64)> = Vec::new();
+        let mut offset = 0i64;
+        loop {
+            let page = repos_for_known
+                .sessions
+                .list_external(offset, 200)
+                .map_err(|error| error.to_string())?;
+            let count = page.len() as i64;
+            for row in page {
+                let Some(path) = row.external_path.as_deref() else {
+                    continue;
+                };
+                let size = std::fs::metadata(path)
+                    .map(|metadata| metadata.len())
+                    .unwrap_or(0);
+                known.push((PathBuf::from(path), row.updated_at, size));
+            }
+            if count < 200 {
+                break;
+            }
+            offset += count;
+        }
+        agents_acp::history::scan_transcripts_incremental(&options, &known)
+            .map_err(|error| error.to_string())
     })
     .await;
     let scan = match scan {
@@ -2614,7 +3190,9 @@ async fn import_history_from_home(
     let imported = crate::blocking(move || {
         let mut sessions = 0u32;
         let mut messages = 0u32;
-        let mut skipped = scan.skipped_files as u32;
+        // 两种「跳过」都要算进 skipped：解析失败 / 空会话 / 超上限的文件，以及
+        // 增量判定里「mtime 与大小都没变」的文件。
+        let mut skipped = (scan.skipped_files + scan.skipped_unchanged) as u32;
         for transcript in scan.transcripts {
             let source_path = transcript.source_path.to_string_lossy().to_string();
             let updated_at = transcript.updated_at.unwrap_or_else(agents_db::now_ms);
@@ -2839,8 +3417,104 @@ async fn scaffold_project(
     }
 }
 
-/// Office / PDF 预览：路径授权 → 纯 Rust 提取 → 映射成 UI 的 `OfficePreview`。
+/// 一次 Office 提取的结果（已经映射成 UI 的字段形态）。
+struct OfficeExtract {
+    kind: String,
+    title: String,
+    markdown: Option<String>,
+    rows: Option<Vec<Vec<String>>>,
+    note: String,
+    sheets: Vec<String>,
+    active_sheet: String,
+}
+
+/// 把工作簿结果映射成 UI 形态。
+///
+/// 表格类（xlsx）走 `rows`；文档类（docx / pptx / pdf）把「工作表 1」的单列
+/// 行重新拼回 Markdown —— `extract_workbook` 对非 xlsx 正是按行摊成单列的，
+/// 拼回去是无损的，能让 UI 用 Markdown 渲染而不是一张单列表格。
+fn map_workbook(
+    kind: &str,
+    title: String,
+    workbook: agents_runtime::office::WorkbookContent,
+    active_sheet: Option<&str>,
+) -> OfficeExtract {
+    let sheets: Vec<String> = workbook
+        .sheets
+        .iter()
+        .map(|sheet| sheet.name.clone())
+        .collect();
+    let active = active_sheet
+        .map(str::to_string)
+        .filter(|name| sheets.iter().any(|sheet| sheet == name))
+        .or_else(|| sheets.first().cloned())
+        .unwrap_or_default();
+    let selected = workbook
+        .sheets
+        .iter()
+        .find(|sheet| sheet.name == active)
+        .or_else(|| workbook.sheets.first());
+    let is_table = kind == "excel";
+    let (markdown, rows) = match selected {
+        Some(sheet) if is_table => (None, Some(sheet.rows.clone())),
+        Some(sheet) => {
+            let text = sheet
+                .rows
+                .iter()
+                .map(|row| row.join(" "))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let text = text.trim_end().to_string();
+            if text.trim().is_empty() {
+                (None, None)
+            } else {
+                (Some(text), None)
+            }
+        }
+        None => (None, None),
+    };
+    OfficeExtract {
+        kind: kind.to_string(),
+        title,
+        markdown,
+        rows,
+        note: workbook.note,
+        sheets,
+        active_sheet: active,
+    }
+}
+
+/// 提取一个文件的 Office 内容（workbook 形态，多工作表）。
+async fn extract_office(
+    file: &Path,
+    kind: &str,
+    sheet: Option<&str>,
+) -> Result<OfficeExtract, String> {
+    let target = file.to_path_buf();
+    let kind_owned = kind.to_string();
+    let sheet_owned = sheet.map(str::to_string);
+    let title = file
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().to_string())
+        .unwrap_or_default();
+    crate::blocking_rt(move || agents_runtime::office::extract_workbook(&target))
+        .await
+        .map(|workbook| map_workbook(&kind_owned, title, workbook, sheet_owned.as_deref()))
+        .map_err(|error| error.to_string())
+}
+
+/// Office / PDF 预览：路径授权 → 纯 Rust 提取（多工作表）→ 映射成 `OfficePreview`。
 async fn preview_office(services: &Services, context: &EffectContext, path: &str) {
+    preview_office_sheet(services, context, path, "").await;
+}
+
+/// 切到某个工作表 / 页并重新推送预览（空字符串表示「首张」）。
+async fn preview_office_sheet(
+    services: &Services,
+    context: &EffectContext,
+    path: &str,
+    sheet: &str,
+) {
     let guard = Guard::new(&context.authorized_dirs);
     let file = match guard.read_file(path) {
         Ok(file) => file,
@@ -2853,32 +3527,57 @@ async fn preview_office(services: &Services, context: &EffectContext, path: &str
                     markdown: None,
                     rows: None,
                     note: error,
+                    sheets: Vec::new(),
+                    active_sheet: String::new(),
                 })
                 .await;
             return;
         }
     };
     let kind = office_kind(&file);
-    let target = file.clone();
-    let extracted =
-        crate::blocking_rt(move || agents_runtime::office::extract_content(&target)).await;
+    let wanted = sheet.trim();
+    let extracted = extract_office(
+        &file,
+        &kind,
+        if wanted.is_empty() {
+            None
+        } else {
+            Some(wanted)
+        },
+    )
+    .await;
+    let display = file.to_string_lossy().to_string();
     match extracted {
         Ok(content) => {
+            if !wanted.is_empty() && content.active_sheet != wanted {
+                services
+                    .error(format!(
+                        "工作簿里没有名为 `{wanted}` 的工作表（可用：{}）",
+                        if content.sheets.is_empty() {
+                            "无".to_string()
+                        } else {
+                            content.sheets.join("、")
+                        }
+                    ))
+                    .await;
+            }
             services
                 .update(ViewUpdate::OfficePreview {
-                    path: file.to_string_lossy().to_string(),
-                    kind,
+                    path: display,
+                    kind: content.kind,
                     title: content.title,
                     markdown: content.markdown,
                     rows: content.rows,
                     note: content.note,
+                    sheets: content.sheets,
+                    active_sheet: content.active_sheet,
                 })
                 .await;
         }
         Err(error) => {
             services
                 .update(ViewUpdate::OfficePreview {
-                    path: file.to_string_lossy().to_string(),
+                    path: display,
                     kind: "unsupported".to_string(),
                     title: file
                         .file_stem()
@@ -2887,9 +3586,66 @@ async fn preview_office(services: &Services, context: &EffectContext, path: &str
                     markdown: None,
                     rows: None,
                     note: format!("无法解析该文件：{error}"),
+                    sheets: Vec::new(),
+                    active_sheet: String::new(),
                 })
                 .await;
         }
+    }
+}
+
+/// 用系统默认应用打开文件（绕开插件自己的解析器）。
+///
+/// 测试环境（`MELODY_AGENTS_TEST_MODE=1`）不拉起任何 GUI，只回一条说明 ——
+/// 端到端测试跑在无头环境里，「点一下就弹出一个 Word 窗口」不是可接受的副作用。
+async fn open_with_system(services: &Services, context: &EffectContext, path: &str) {
+    open_with_system_with(services, context, path, os_ui_enabled()).await;
+}
+
+/// [`open_with_system`] 的实现：`allow_ui = false` 时只回一条说明。
+///
+/// 把「是否允许真的拉起 GUI」做成参数而不是只读环境变量：单测可以精确覆盖
+/// 两条分支，不必依赖进程全局状态（并行测试里改环境变量是会互相打架的）。
+pub async fn open_with_system_with(
+    services: &Services,
+    context: &EffectContext,
+    path: &str,
+    allow_ui: bool,
+) {
+    let guard = Guard::new(&context.authorized_dirs);
+    let file = match guard.read_file(path) {
+        Ok(file) => file,
+        Err(error) => {
+            services.error(error).await;
+            return;
+        }
+    };
+    let preview = OfficePreview::new(Arc::new(SystemCommandRunner::new()));
+    if !allow_ui {
+        let command = preview.open_command(&file).join(" ");
+        services
+            .notice(
+                "info",
+                "用系统应用打开（测试环境已跳过）",
+                format!("文件：{}；命令：{command}", file.display()),
+            )
+            .await;
+        return;
+    }
+    let display = file.to_string_lossy().to_string();
+    let result = crate::blocking(move || {
+        preview
+            .open_external(&file)
+            .map_err(|error| error.to_string())
+    })
+    .await;
+    match result {
+        Ok(()) => {
+            services
+                .notice("success", "已交给系统应用打开", display)
+                .await;
+        }
+        Err(error) => services.error(format!("打开失败：{error}")).await,
     }
 }
 
@@ -3643,6 +4399,470 @@ struct McpSpecInput {
 // 刷新
 // ═══════════════════════════════════════════════════════════════════════════
 
+// ═══════════════════════════════════════════════════════════════════════════
+// 本机 MCP 配置扫描
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// 扫描 `home` 下常见的 MCP 配置文件并合并进数据库。
+///
+/// 合并规则：`(agent_id = "builtin", name)` 已存在就跳过（用户可能已经手动
+/// 改过启用状态），新条目 `enabled = false` —— 扫到的配置只代表「这台机器上
+/// 有这个服务器」，不等于用户愿意让插件启用它。
+pub async fn merge_scanned_mcp(services: &Services, home: PathBuf) {
+    let scanned = crate::blocking(move || Ok(agents_runtime::mcp::scan_local_configs(&home))).await;
+    let report = match scanned {
+        Ok(report) => report,
+        Err(error) => {
+            services
+                .error(format!("扫描本机 MCP 配置失败：{error}"))
+                .await;
+            return;
+        }
+    };
+    let found_count = report.found.len();
+    let file_count = report.files.len();
+    let repos = services.repos.clone();
+    let merged = crate::blocking(move || {
+        let mut inserted = 0usize;
+        for found in &report.found {
+            if repos
+                .mcp
+                .get_by_agent_name("builtin", &found.name)
+                .map_err(|error| error.to_string())?
+                .is_some()
+            {
+                continue;
+            }
+            let mut row = McpServer::new("builtin", &found.name, found.transport.clone());
+            row.command = found.command.clone();
+            row.url = found.url.clone();
+            row.source = Some(found.source.clone());
+            // 只存变量名清单里能落到 JSON 的那部分：值从来不读进来。
+            if !found.args.is_empty() {
+                row.args_json = serde_json::to_string(&found.args).ok();
+            }
+            row.enabled = false;
+            repos.mcp.insert(&row).map_err(|error| error.to_string())?;
+            inserted += 1;
+        }
+        Ok(inserted)
+    })
+    .await;
+    match merged {
+        Ok(inserted) => {
+            if file_count > 0 {
+                services
+                    .notice(
+                        "info",
+                        "已扫描本机 MCP 配置",
+                        format!(
+                            "读到 {file_count} 个配置文件、{found_count} 个服务器，新增 {inserted} 个（默认未启用）"
+                        ),
+                    )
+                    .await;
+            }
+            services.reload(ReloadWhat::Mcp).await;
+        }
+        Err(error) => services.error(format!("合并 MCP 配置失败：{error}")).await,
+    }
+}
+
+/// 用真实 home 目录跑一次扫描（启动时调用）。
+pub async fn scan_local_mcp(services: &Services) {
+    match home_dir_from_env() {
+        Some(home) => merge_scanned_mcp(services, home).await,
+        None => {
+            services
+                .notice(
+                    "info",
+                    "跳过 MCP 扫描",
+                    "无法定位 home 目录（HOME / USERPROFILE 都为空）",
+                )
+                .await;
+        }
+    }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 自定义 Agent
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// 一个命令是否可用：带路径分隔符的必须是可执行文件，否则在 `PATH` 里找。
+fn command_exists(command: &str) -> bool {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.contains('/') || trimmed.contains('\\') {
+        return is_executable_file(Path::new(trimmed));
+    }
+    let Some(path) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path)
+        .map(|dir| dir.join(trimmed))
+        .any(|candidate| is_executable_file(&candidate))
+}
+
+/// 是否是「可执行」的普通文件（unix 检查执行位，Windows 只看存在）。
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// 跑一次 `command --version`（5 秒超时），成功时返回一行版本信息。
+async fn probe_version(command: &str) -> Result<String, String> {
+    use std::process::Stdio;
+    let mut cmd = tokio::process::Command::new(command);
+    cmd.arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        // 超时后 future 被丢弃时把子进程一起杀掉，否则 5 秒探针会留下僵尸进程。
+        .kill_on_drop(true);
+    let child = cmd
+        .spawn()
+        .map_err(|error| format!("无法启动 `{command}`：{error}"))?;
+    match tokio::time::timeout(std::time::Duration::from_secs(5), child.wait_with_output()).await {
+        Ok(Ok(output)) => {
+            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            let first = |text: &str| {
+                text.lines()
+                    .map(str::trim)
+                    .find(|line| !line.is_empty())
+                    .unwrap_or("")
+                    .to_string()
+            };
+            if output.status.success() {
+                let head = first(&stdout);
+                if head.is_empty() {
+                    Ok("（命令没有输出版本信息，但退出码为 0）".to_string())
+                } else {
+                    Ok(convert::truncate_chars(&head, 120))
+                }
+            } else {
+                let detail = first(&stderr);
+                Err(format!(
+                    "`{command} --version` 退出码 {:?}{}",
+                    output.status.code(),
+                    if detail.is_empty() {
+                        String::new()
+                    } else {
+                        format!("：{detail}")
+                    }
+                ))
+            }
+        }
+        Ok(Err(error)) => Err(format!("等待 `{command} --version` 失败：{error}")),
+        Err(_) => Err(format!("`{command} --version` 5 秒内没有返回")),
+    }
+}
+
+/// 把「内置预设 + 数据库里的自定义 Agent」推给设置页。
+pub async fn push_custom_agents(services: &Services) {
+    let repos = services.repos.clone();
+    let loaded = crate::blocking(move || {
+        repos
+            .custom_agents
+            .list(0, 200)
+            .map_err(|error| error.to_string())
+    })
+    .await;
+    let rows = match loaded {
+        Ok(rows) => rows,
+        Err(error) => {
+            services
+                .error(format!("读取自定义 Agent 失败：{error}"))
+                .await;
+            return;
+        }
+    };
+    let custom_ids: std::collections::BTreeSet<String> =
+        rows.iter().map(|row| row.id.clone()).collect();
+    let mut items: Vec<agents_ui::CustomAgentVm> = Vec::new();
+    for preset in services.registry.list() {
+        if custom_ids.contains(&preset.id) {
+            continue;
+        }
+        items.push(agents_ui::CustomAgentVm {
+            id: preset.id.clone(),
+            name: preset.name.clone(),
+            command: preset.command.clone(),
+            args: preset.args.join(" "),
+            env: String::new(),
+            builtin: true,
+        });
+    }
+    for row in &rows {
+        let args: Vec<String> = row
+            .args_json
+            .as_deref()
+            .and_then(|text| serde_json::from_str(text).ok())
+            .unwrap_or_default();
+        let env: std::collections::BTreeMap<String, String> = row
+            .env_json
+            .as_deref()
+            .and_then(|text| serde_json::from_str(text).ok())
+            .unwrap_or_default();
+        items.push(agents_ui::CustomAgentVm {
+            id: row.id.clone(),
+            name: row.name.clone(),
+            command: row.command.clone(),
+            args: args.join(" "),
+            env: env
+                .iter()
+                .map(|(key, value)| format!("{key}={value}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            builtin: false,
+        });
+    }
+    services.update(ViewUpdate::CustomAgents { items }).await;
+}
+
+/// 解析 `KEY=VALUE` 多行文本（空行与没有 `=` 的行跳过）。
+fn parse_env_lines(text: &str) -> std::collections::BTreeMap<String, String> {
+    let mut env = std::collections::BTreeMap::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        if key.is_empty() {
+            continue;
+        }
+        env.insert(key.to_string(), value.trim().to_string());
+    }
+    env
+}
+
+/// 拆分参数文本：按空白切分（引号里的空格不切开）。
+fn parse_args(text: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    for ch in text.chars() {
+        match quote {
+            Some(active) if ch == active => quote = None,
+            Some(_) => current.push(ch),
+            None if ch == '"' || ch == '\'' => quote = Some(ch),
+            None if ch.is_whitespace() => {
+                if !current.is_empty() {
+                    args.push(std::mem::take(&mut current));
+                }
+            }
+            None => current.push(ch),
+        }
+    }
+    if !current.is_empty() {
+        args.push(current);
+    }
+    args
+}
+
+async fn create_custom_agent(
+    services: &Services,
+    name: &str,
+    command: &str,
+    args: &str,
+    env: &str,
+) {
+    let name = name.trim();
+    let command = command.trim();
+    if name.is_empty() {
+        services.error("自定义 Agent 的展示名不能为空").await;
+        return;
+    }
+    if command.is_empty() {
+        services.error("自定义 Agent 的启动命令不能为空").await;
+        return;
+    }
+    if !command_exists(command) {
+        services
+            .error(format!(
+                "找不到启动命令 `{command}`：请填绝对路径，或确认它已经在 PATH 上"
+            ))
+            .await;
+        return;
+    }
+    let mut row = agents_db::CustomAgent::new(name, command);
+    let args = parse_args(args);
+    if !args.is_empty() {
+        match serde_json::to_string(&args) {
+            Ok(text) => row.args_json = Some(text),
+            Err(error) => {
+                services.error(format!("参数无法序列化：{error}")).await;
+                return;
+            }
+        }
+    }
+    let env = parse_env_lines(env);
+    if !env.is_empty() {
+        match serde_json::to_string(&env) {
+            Ok(text) => row.env_json = Some(text),
+            Err(error) => {
+                services.error(format!("环境变量无法序列化：{error}")).await;
+                return;
+            }
+        }
+    }
+    let repos = services.repos.clone();
+    let inserted = crate::blocking(move || {
+        repos
+            .custom_agents
+            .insert(&row)
+            .map_err(|error| error.to_string())
+    })
+    .await;
+    match inserted {
+        Ok(()) => {
+            services
+                .notice("success", "自定义 Agent 已添加", name.to_string())
+                .await;
+            push_custom_agents(services).await;
+        }
+        Err(error) => {
+            services
+                .error(format!("添加自定义 Agent 失败：{error}"))
+                .await
+        }
+    }
+}
+
+async fn remove_custom_agent(services: &Services, id: &str) {
+    let repos = services.repos.clone();
+    let target = id.to_string();
+    let deleted = crate::blocking(move || {
+        repos
+            .custom_agents
+            .delete(&target)
+            .map_err(|error| error.to_string())
+    })
+    .await;
+    match deleted {
+        Ok(true) => {
+            services
+                .notice("success", "自定义 Agent 已删除", id.to_string())
+                .await;
+            push_custom_agents(services).await;
+        }
+        Ok(false) => {
+            if services.registry.resolve(id).is_some() {
+                services.error(format!("`{id}` 是内置预设，不能删除")).await;
+            } else {
+                services.error(format!("自定义 Agent `{id}` 不存在")).await;
+            }
+        }
+        Err(error) => {
+            services
+                .error(format!("删除自定义 Agent 失败：{error}"))
+                .await
+        }
+    }
+}
+
+async fn test_custom_agent(services: &Services, id: &str) {
+    // 先查数据库：刚创建的自定义 Agent 还没进入启动时构建的注册表，但它在库里
+    // 已经有启动命令了，探测不该要求用户重启。
+    let repos = services.repos.clone();
+    let target = id.to_string();
+    let row = crate::blocking(move || {
+        repos
+            .custom_agents
+            .get(&target)
+            .map_err(|error| error.to_string())
+    })
+    .await;
+    let row = match row {
+        Ok(row) => row,
+        Err(error) => {
+            services
+                .error(format!("读取自定义 Agent 失败：{error}"))
+                .await;
+            return;
+        }
+    };
+    let (label, command) = match row {
+        Some(row) => (row.name, row.command),
+        None => match services.registry.resolve(id) {
+            Some(preset) => {
+                if preset.command.trim().is_empty() {
+                    services
+                        .error(format!(
+                            "`{}` 没有显式启动命令（由分发方式推导），无法直接探测版本",
+                            preset.name
+                        ))
+                        .await;
+                    return;
+                }
+                (preset.name.clone(), preset.command.clone())
+            }
+            None => {
+                services.error(format!("Agent `{id}` 不存在")).await;
+                return;
+            }
+        },
+    };
+    let result = probe_version(&command).await;
+    match result {
+        Ok(version) => {
+            services
+                .notice(
+                    "success",
+                    "Agent 可用",
+                    format!("{label}（{command}）：{version}"),
+                )
+                .await;
+            services
+                .update(ViewUpdate::Notifications {
+                    notices: vec![agents_ui::NoticeVm {
+                        level: agents_ui::NoticeLevel::Success,
+                        title: format!("{label} 版本探测通过"),
+                        body: format!("{command} --version → {version}"),
+                    }],
+                })
+                .await;
+        }
+        Err(error) => {
+            services
+                .notice(
+                    "danger",
+                    "Agent 探测失败",
+                    format!("{label}（{command}）：{error}"),
+                )
+                .await;
+            services
+                .update(ViewUpdate::Notifications {
+                    notices: vec![agents_ui::NoticeVm {
+                        level: agents_ui::NoticeLevel::Danger,
+                        title: format!("{label} 不可用"),
+                        body: error,
+                    }],
+                })
+                .await;
+        }
+    }
+    push_custom_agents(services).await;
+}
+
 async fn refresh(services: &Services, what: &str) {
     match what {
         "board" => {
@@ -3672,6 +4892,7 @@ async fn refresh(services: &Services, what: &str) {
         "tree" => {
             services.reload(ReloadWhat::FileTree).await;
         }
+        "custom_agents" => push_custom_agents(services).await,
         _ => {
             services.reload(ReloadWhat::Sessions).await;
         }
@@ -3835,17 +5056,37 @@ fn forge_client(connection: &RepoConnection) -> Result<Box<dyn agents_git::Forge
 
 /// 一条自动化到点：创建会话并把 `composer_json.prompt` 发出去。
 pub async fn run_automation(services: &Services, automation: &Automation) {
+    // 先落一条「进行中」的运行记录：即便后面某一步失败（工作区没了、提示词
+    // 为空、会话建不出来），历史里也要留下这次触发的痕迹与原因。
+    let run = agents_db::AutomationRun::new_running(automation.id.clone());
+    let run_id = run.id.clone();
+    let repos = services.repos.clone();
+    let row = run.clone();
+    let inserted = crate::blocking(move || {
+        repos
+            .automation_runs
+            .insert_running(&row)
+            .map_err(|error| error.to_string())
+    })
+    .await;
+    if let Err(error) = inserted {
+        services.error(format!("记录自动化运行失败：{error}")).await;
+    }
+
+    let fail = |summary: String| {
+        let services = services.clone();
+        let automation = automation.clone();
+        let run_id = run_id.clone();
+        async move {
+            finish_automation_run(&services, &automation, &run_id, false, &summary).await;
+        }
+    };
+
     let Some(workspace) = load_workspace(services, &automation.workspace_id)
         .await
         .ok()
     else {
-        let _ = services
-            .notice(
-                "danger",
-                "自动化跳过",
-                format!("工作区不存在：{}", automation.workspace_id),
-            )
-            .await;
+        fail(format!("工作区不存在：{}", automation.workspace_id)).await;
         return;
     };
     let composer = automation
@@ -3859,9 +5100,7 @@ pub async fn run_automation(services: &Services, automation: &Automation) {
         .unwrap_or_default()
         .to_string();
     if prompt.trim().is_empty() {
-        let _ = services
-            .notice("danger", "自动化跳过", "composer_json 里没有 prompt")
-            .await;
+        fail("composer_json 里没有 prompt".to_string()).await;
         return;
     }
     let agent = composer
@@ -3880,8 +5119,22 @@ pub async fn run_automation(services: &Services, automation: &Automation) {
     })
     .await;
     if let Err(error) = inserted {
-        let _ = services.error(format!("自动化创建会话失败：{error}")).await;
+        fail(format!("创建会话失败：{error}")).await;
         return;
+    }
+    // 把会话 id 回填进运行记录：历史里能直接定位「这次触发起的是哪个会话」。
+    let repos = services.repos.clone();
+    let run_for_session = run_id.clone();
+    let session_id = session.id.clone();
+    let attached = crate::blocking(move || {
+        repos
+            .automation_runs
+            .attach_session(&run_for_session, &session_id)
+            .map_err(|error| error.to_string())
+    })
+    .await;
+    if let Err(error) = attached {
+        eprintln!("melody.agents：回填自动化会话失败：{error}");
     }
     let _ = services.reload(ReloadWhat::Sessions).await;
     let context = EffectContext {
@@ -3901,7 +5154,10 @@ pub async fn run_automation(services: &Services, automation: &Automation) {
         .and_then(|value| value.as_str())
         .unwrap_or("agent")
         .to_string();
-    send_prompt(
+    // 真正派发出去了才算成功：ACP 客户端起不来时 `send_prompt` 会把 running
+    // 复位并把原因作为 `PromptDone(Err)` 送回主循环。这里按「是否仍在跑」判定
+    // 本次触发的结果，而不是无条件写 success。
+    let started = send_prompt(
         services,
         &context,
         &session.id,
@@ -3912,21 +5168,67 @@ pub async fn run_automation(services: &Services, automation: &Automation) {
         &mode,
     )
     .await;
-    let _ = services
-        .notice(
-            "info",
-            "自动化已触发",
-            format!("{}（会话 {}）", automation.name, session.id),
-        )
-        .await;
+    let summary = if started {
+        format!("会话 {}", session.id)
+    } else {
+        format!("会话 {} 没能启动 Agent（详见会话里的错误消息）", session.id)
+    };
+    finish_automation_run(services, automation, &run_id, started, &summary).await;
+}
+
+/// 结束一次自动化运行：更新历史、`automations.last_status`、通知帧。
+async fn finish_automation_run(
+    services: &Services,
+    automation: &Automation,
+    run_id: &str,
+    success: bool,
+    summary: &str,
+) {
+    let status = if success { "success" } else { "failed" };
     let repos = services.repos.clone();
-    let id = automation.id.clone();
-    let _ = crate::blocking(move || {
-        let _ = repos.automations.mark_run(&id, agents_db::now_ms(), "ok");
-        Ok(())
+    let id = run_id.to_string();
+    let summary_text = summary.to_string();
+    let status_text = status.to_string();
+    let finished = crate::blocking(move || {
+        repos
+            .automation_runs
+            .finish(&id, &status_text, &summary_text, agents_db::now_ms())
+            .map_err(|error| error.to_string())
     })
     .await;
-    let _ = services.reload(ReloadWhat::Automations).await;
+    if let Err(error) = finished {
+        services
+            .error(format!("更新自动化运行记录失败：{error}"))
+            .await;
+    }
+    let repos = services.repos.clone();
+    let automation_id = automation.id.clone();
+    let last_status = if success {
+        "ok".to_string()
+    } else {
+        format!("failed: {summary}")
+    };
+    let marked = crate::blocking(move || {
+        repos
+            .automations
+            .mark_run(&automation_id, agents_db::now_ms(), &last_status)
+            .map_err(|error| error.to_string())
+    })
+    .await;
+    if let Err(error) = marked {
+        eprintln!("melody.agents：回写自动化状态失败：{error}");
+    }
+    services.reload(ReloadWhat::Automations).await;
+    // 历史弹窗可能正开着：把最新一条推过去（UI 没开就只是白推一次很小的帧）。
+    refresh_automation_history(services, &automation.id).await;
+    services
+        .send(Msg::AutomationFinished {
+            automation_id: automation.id.clone(),
+            name: automation.name.clone(),
+            success,
+            summary: summary.to_string(),
+        })
+        .await;
 }
 
 /// 解析 cron 表达式（cron 调度器与单测共用）。
@@ -4068,6 +5370,7 @@ pub fn effect_inventory() -> Vec<Effect> {
         Effect::MergePullRequest {
             connection_id: "c".to_string(),
             number: 1,
+            method: "squash".to_string(),
         },
         Effect::IssueToTodo {
             connection_id: "c".to_string(),
@@ -4204,6 +5507,55 @@ pub fn effect_inventory() -> Vec<Effect> {
             task_id: "delegation-1".to_string(),
             text: "换个方向".to_string(),
         },
+        // UI P1：多标签 / 分支三连 / 丢弃待办 / 自动化历史 / 看板列数 /
+        // Office 切表与系统打开 / 自定义 Agent / 备份恢复。
+        Effect::OpenFileTab {
+            path: "/tmp/a".to_string(),
+        },
+        Effect::ActivateFileTab {
+            path: "/tmp/a".to_string(),
+        },
+        Effect::CloseFileTab {
+            path: "/tmp/a".to_string(),
+        },
+        Effect::CreateBranch {
+            name: "feat/x".to_string(),
+        },
+        Effect::CheckoutBranch {
+            name: "feat/x".to_string(),
+        },
+        Effect::DeleteBranch {
+            name: "feat/x".to_string(),
+        },
+        Effect::DiscardTodo {
+            id: "t".to_string(),
+        },
+        Effect::RefreshAutomationHistory {
+            id: "a".to_string(),
+        },
+        Effect::SetBoardColumns { columns: 3 },
+        Effect::PreviewOfficeSheet {
+            path: "/tmp/a.xlsx".to_string(),
+            sheet: "Sheet1".to_string(),
+        },
+        Effect::OpenWithSystem {
+            path: "/tmp/a.docx".to_string(),
+        },
+        Effect::CreateCustomAgent {
+            name: "本地 Agent".to_string(),
+            command: "true".to_string(),
+            args: "--foo".to_string(),
+            env: "A=1".to_string(),
+        },
+        Effect::RemoveCustomAgent {
+            id: "agent-1".to_string(),
+        },
+        Effect::TestCustomAgent {
+            id: "agent-1".to_string(),
+        },
+        Effect::RestoreBackup {
+            path: "/tmp/backup.mab".to_string(),
+        },
     ]
 }
 
@@ -4213,10 +5565,12 @@ mod tests {
 
     #[test]
     fn every_effect_in_the_inventory_is_handled() {
-        // 55 个既有变体 + UI V2 新增的 18 个（历史导入 / 脚手架 / Office /
-        // 浏览器 4 个 / 自动化 CRUD 4 个 / 仓库连接 3 个 / 分页 / 委托 3 个）。
+        // 55 个 P0 变体 + UI V2 的 18 个（历史导入 / 脚手架 / Office / 浏览器 4 个
+        // / 自动化 CRUD 4 个 / 仓库连接 3 个 / 分页 / 委托 3 个）+ UI P1 的 15 个
+        // （多标签 3 / 分支 3 / 丢弃待办 / 自动化历史 / 看板列数 / Office 切表与
+        // 系统打开 2 / 自定义 Agent 3 / 备份恢复）。
         // 以源码为真源钉住数量：新增变体时 `execute` 的穷尽 match 会先编译失败。
-        assert_eq!(effect_inventory().len(), 73);
+        assert_eq!(effect_inventory().len(), 88);
     }
 
     #[test]
@@ -5076,6 +6430,7 @@ mod v2_tests {
             "帮我看看".to_string(),
             "no-such-agent".to_string(),
             workspace.id.clone(),
+            4,
         )
         .await;
         let updates = rig.updates();
@@ -5148,6 +6503,7 @@ mod v2_tests {
                     "[slow] 慢慢做".to_string(),
                     "fake".to_string(),
                     workspace_id,
+                    4,
                 )
                 .await;
             })
@@ -5175,7 +6531,12 @@ mod v2_tests {
         crate::delegations::steer(&services, &table, &task_id, "换个方向").await;
         let receipt = table.message_of(&task_id).unwrap_or_default();
         assert!(
-            receipt.contains("队列") || receipt.contains("送达") || receipt.contains("未送达"),
+            receipt.contains("队列")
+                || receipt.contains("送达")
+                || receipt.contains("未送达")
+                // 并行负载下 steer 可能落在「ACP 正在启动」的窗口里；这同样是
+                // 一条有效的回执，不该让整个用例变红。
+                || receipt.contains("启动"),
             "steer 回执异常：{receipt}"
         );
         if receipt.contains("未送达") {
@@ -5226,5 +6587,1188 @@ mod v2_tests {
             BridgeFrame::Progress { task_id, .. } if task_id == "delegation-1"
         )));
         Ok(())
+    }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// UI P1：15 个新 Effect / P1 数据闭环的单测
+// ═══════════════════════════════════════════════════════════════════════════
+
+#[cfg(test)]
+mod p1_tests {
+    use agents_db::{Todo, TodoStatus, Workspace};
+    use agents_ui::ViewUpdate;
+    use std::path::{Path, PathBuf};
+
+    use super::*;
+    use crate::test_support::TestRig;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    /// 改进程环境变量的测试必须串行：环境是进程全局的，并行跑会互相覆盖。
+    ///
+    /// 用 `tokio::sync::Mutex` 而不是 `std`：这几个用例要在持锁期间 `await`
+    /// 完整的恢复流程，std 的 guard 跨 await 会被 clippy 判为隐患（也确实可能
+    /// 在 await 期间把锁带给别的任务）。
+    static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    async fn env_lock() -> tokio::sync::MutexGuard<'static, ()> {
+        ENV_LOCK.lock().await
+    }
+
+    fn context(rig: &TestRig) -> EffectContext {
+        EffectContext {
+            settings: crate::settings::Settings::default(),
+            authorized_dirs: vec![rig.authorized.path().to_path_buf()],
+            workspace_id: None,
+            workspace_root: None,
+            active_session: None,
+        }
+    }
+
+    fn context_for(rig: &TestRig, workspace: &Workspace) -> EffectContext {
+        EffectContext {
+            settings: crate::settings::Settings::default(),
+            authorized_dirs: vec![rig.authorized.path().to_path_buf()],
+            workspace_id: Some(workspace.id.clone()),
+            workspace_root: Some(PathBuf::from(&workspace.root_path)),
+            active_session: None,
+        }
+    }
+
+    fn errors(updates: &[ViewUpdate]) -> String {
+        updates
+            .iter()
+            .filter_map(|update| match update {
+                ViewUpdate::Error { message } => Some(message.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join(" | ")
+    }
+
+    /// 从一批总线消息里挑出 `ViewUpdate`（同时断言「数据帧」与「Reload」用）。
+    fn collect_updates(messages: &[Msg]) -> Vec<ViewUpdate> {
+        messages
+            .iter()
+            .filter_map(|message| match message {
+                Msg::Update(update) => Some(update.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn file_tabs(updates: &[ViewUpdate]) -> Option<(Vec<String>, Option<String>)> {
+        updates.iter().rev().find_map(|update| match update {
+            ViewUpdate::FileTabs { tabs, active } => Some((
+                tabs.iter().map(|tab| tab.path.clone()).collect(),
+                active.clone(),
+            )),
+            _ => None,
+        })
+    }
+
+    fn last_file_path(updates: &[ViewUpdate]) -> Option<String> {
+        updates.iter().rev().find_map(|update| match update {
+            ViewUpdate::FileContent { file } if !file.path.is_empty() => Some(file.path.clone()),
+            _ => None,
+        })
+    }
+
+    fn branch_list(updates: &[ViewUpdate]) -> Option<(Vec<String>, String)> {
+        updates.iter().rev().find_map(|update| match update {
+            ViewUpdate::BranchList { items, current } => Some((
+                items.iter().map(|item| item.name.clone()).collect(),
+                current.clone(),
+            )),
+            _ => None,
+        })
+    }
+
+    fn history(updates: &[ViewUpdate]) -> Option<Vec<agents_ui::AutomationRunVm>> {
+        updates.iter().rev().find_map(|update| match update {
+            ViewUpdate::AutomationHistory { runs, .. } => Some(runs.clone()),
+            _ => None,
+        })
+    }
+
+    /// 一次 Office 预览推送的快照（避免在测试里摆一个四元组）。
+    struct OfficeSnapshot {
+        sheets: Vec<String>,
+        active: String,
+        rows: Option<Vec<Vec<String>>>,
+        markdown: Option<String>,
+    }
+
+    fn office(updates: &[ViewUpdate]) -> Option<OfficeSnapshot> {
+        updates.iter().rev().find_map(|update| match update {
+            ViewUpdate::OfficePreview {
+                sheets,
+                active_sheet,
+                rows,
+                markdown,
+                ..
+            } => Some(OfficeSnapshot {
+                sheets: sheets.clone(),
+                active: active_sheet.clone(),
+                rows: rows.clone(),
+                markdown: markdown.clone(),
+            }),
+            _ => None,
+        })
+    }
+
+    fn custom_agent_items(updates: &[ViewUpdate]) -> Option<Vec<agents_ui::CustomAgentVm>> {
+        updates.iter().rev().find_map(|update| match update {
+            ViewUpdate::CustomAgents { items } => Some(items.clone()),
+            _ => None,
+        })
+    }
+
+    fn history_import(updates: &[ViewUpdate]) -> Option<(u32, u32, u32)> {
+        updates.iter().find_map(|update| match update {
+            ViewUpdate::HistoryImported {
+                sessions,
+                messages,
+                skipped,
+                ..
+            } => Some((*sessions, *messages, *skipped)),
+            _ => None,
+        })
+    }
+
+    fn notice_levels(updates: &[ViewUpdate]) -> Vec<(agents_ui::NoticeLevel, String)> {
+        updates
+            .iter()
+            .filter_map(|update| match update {
+                ViewUpdate::Notifications { notices } => Some(
+                    notices
+                        .iter()
+                        .map(|notice| (notice.level, notice.title.clone()))
+                        .collect::<Vec<_>>(),
+                ),
+                _ => None,
+            })
+            .flatten()
+            .collect()
+    }
+
+    fn write_file(path: &Path, text: &str) -> TestResult {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(path, text)?;
+        Ok(())
+    }
+
+    /// 跑一条 git 命令（测试自己造仓库，失败时把 stderr 带出来）。
+    fn git(root: &Path, args: &[&str]) -> Result<String, String> {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .output()
+            .map_err(|error| format!("无法启动 git：{error}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "git {:?} 失败：{}",
+                args,
+                String::from_utf8_lossy(&output.stderr)
+            ));
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).to_string())
+    }
+
+    /// 造一个有一个提交的仓库（`main` 分支）。
+    fn init_repo(root: &Path) -> Result<(), String> {
+        std::fs::create_dir_all(root).map_err(|error| error.to_string())?;
+        git(root, &["init", "-b", "main"])?;
+        git(root, &["config", "user.email", "test@example.com"])?;
+        git(root, &["config", "user.name", "测试"])?;
+        git(root, &["config", "commit.gpgsign", "false"])?;
+        std::fs::write(root.join("README.md"), "初始\n").map_err(|error| error.to_string())?;
+        git(root, &["add", "-A"])?;
+        git(root, &["commit", "-m", "初始提交"])?;
+        Ok(())
+    }
+
+    // ── 多文件标签 ───────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn open_file_tab_reads_content_and_persists() -> TestResult {
+        let mut rig = TestRig::new()?;
+        let workspace = rig.add_workspace_blocking("项目", rig.authorized.path())?;
+        let ctx = context_for(&rig, &workspace);
+        let path = rig.authorized.path().join("note.md");
+        write_file(&path, "# 标题\n正文")?;
+
+        crate::file_tabs::open(&rig.services, &ctx, &path.to_string_lossy()).await;
+        let updates = rig.updates();
+        assert_eq!(
+            last_file_path(&updates).as_deref(),
+            Some(path.to_string_lossy().as_ref()),
+            "应当推 FileContent：{updates:?}"
+        );
+        let (tabs, active) = match file_tabs(&updates) {
+            Some(values) => values,
+            None => return Err(format!("没有 FileTabs：{updates:?}").into()),
+        };
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(active.as_deref(), Some(path.to_string_lossy().as_ref()));
+
+        // 持久化：数据库里能看到这条标签。
+        let row = rig
+            .services
+            .repos
+            .workspaces
+            .get(&workspace.id)?
+            .ok_or("工作区不见了")?;
+        assert_eq!(row.open_tabs(), vec![path.to_string_lossy().to_string()]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn open_activate_and_close_tabs_track_the_active_one() -> TestResult {
+        let mut rig = TestRig::new()?;
+        let workspace = rig.add_workspace_blocking("项目", rig.authorized.path())?;
+        let ctx = context_for(&rig, &workspace);
+        let first = rig.authorized.path().join("a.md");
+        let second = rig.authorized.path().join("b.md");
+        write_file(&first, "甲")?;
+        write_file(&second, "乙")?;
+
+        crate::file_tabs::open(&rig.services, &ctx, &first.to_string_lossy()).await;
+        crate::file_tabs::open(&rig.services, &ctx, &second.to_string_lossy()).await;
+        let updates = rig.updates();
+        let (tabs, active) = file_tabs(&updates).ok_or("没有 FileTabs")?;
+        assert_eq!(tabs.len(), 2, "两个文件都要有标签：{tabs:?}");
+        assert_eq!(active.as_deref(), Some(second.to_string_lossy().as_ref()));
+        assert_eq!(
+            last_file_path(&updates).as_deref(),
+            Some(second.to_string_lossy().as_ref())
+        );
+
+        // 再打开一次已存在的文件：不新增标签，只切 active。
+        crate::file_tabs::open(&rig.services, &ctx, &first.to_string_lossy()).await;
+        let updates = rig.updates();
+        let (tabs, active) = file_tabs(&updates).ok_or("没有 FileTabs")?;
+        assert_eq!(tabs.len(), 2, "重复打开不应新增标签");
+        assert_eq!(active.as_deref(), Some(first.to_string_lossy().as_ref()));
+
+        // 关掉激活项：顺延到相邻标签并重读内容。
+        crate::file_tabs::close(&rig.services, &ctx, &first.to_string_lossy()).await;
+        let updates = rig.updates();
+        let (tabs, active) = file_tabs(&updates).ok_or("没有 FileTabs")?;
+        assert_eq!(tabs, vec![second.to_string_lossy().to_string()]);
+        assert_eq!(active.as_deref(), Some(second.to_string_lossy().as_ref()));
+        assert_eq!(
+            last_file_path(&updates).as_deref(),
+            Some(second.to_string_lossy().as_ref()),
+            "关掉激活项后要把顺延到的内容读过来"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn activating_a_closed_tab_is_rejected() -> TestResult {
+        let mut rig = TestRig::new()?;
+        let workspace = rig.add_workspace_blocking("项目", rig.authorized.path())?;
+        let ctx = context_for(&rig, &workspace);
+        let path = rig.authorized.path().join("a.md");
+        write_file(&path, "甲")?;
+        crate::file_tabs::activate(&rig.services, &ctx, &path.to_string_lossy()).await;
+        let updates = rig.updates();
+        assert!(
+            errors(&updates).contains("不在打开中的标签里"),
+            "未打开的标签不能激活：{}",
+            errors(&updates)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn file_tabs_outside_authorized_dirs_are_rejected() -> TestResult {
+        let mut rig = TestRig::new()?;
+        let workspace = rig.add_workspace_blocking("项目", rig.authorized.path())?;
+        let ctx = context_for(&rig, &workspace);
+        let outside = tempfile::tempdir()?;
+        let path = outside.path().join("secret.md");
+        write_file(&path, "机密")?;
+        crate::file_tabs::open(&rig.services, &ctx, &path.to_string_lossy()).await;
+        let updates = rig.updates();
+        assert!(
+            errors(&updates).contains("拒绝读取"),
+            "授权目录外必须拒绝：{}",
+            errors(&updates)
+        );
+        assert!(file_tabs(&updates).is_none(), "失败时不该推标签");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn restoring_tabs_skips_missing_files_and_reports_them() -> TestResult {
+        let mut rig = TestRig::new()?;
+        let workspace = rig.add_workspace_blocking("项目", rig.authorized.path())?;
+        let ctx = context_for(&rig, &workspace);
+        let keep = rig.authorized.path().join("keep.md");
+        let gone = rig.authorized.path().join("gone.md");
+        write_file(&keep, "还在")?;
+        write_file(&gone, "要被删")?;
+        crate::file_tabs::open(&rig.services, &ctx, &keep.to_string_lossy()).await;
+        crate::file_tabs::open(&rig.services, &ctx, &gone.to_string_lossy()).await;
+        let _ = rig.updates();
+        std::fs::remove_file(&gone)?;
+
+        // 模拟重启：清掉内存态，从数据库恢复。
+        rig.services.file_tabs.forget(&workspace.id);
+        crate::file_tabs::restore(&rig.services, &workspace.id).await;
+        let updates = rig.updates();
+        let (tabs, active) = file_tabs(&updates).ok_or("没有 FileTabs")?;
+        assert_eq!(tabs, vec![keep.to_string_lossy().to_string()]);
+        assert_eq!(active.as_deref(), Some(keep.to_string_lossy().as_ref()));
+        let message = errors(&updates);
+        assert!(message.contains("未能恢复"), "缺失标签要说明：{message}");
+        assert!(message.contains("gone.md"), "缺失清单要点名：{message}");
+        // 回写：数据库里只剩存在的那个。
+        let row = rig
+            .services
+            .repos
+            .workspaces
+            .get(&workspace.id)?
+            .ok_or("工作区不见了")?;
+        assert_eq!(row.open_tabs(), vec![keep.to_string_lossy().to_string()]);
+        Ok(())
+    }
+
+    // ── 分支 ─────────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn create_checkout_and_delete_branches_use_real_git() -> TestResult {
+        let mut rig = TestRig::new()?;
+        let workspace = rig.add_workspace_blocking("项目", rig.authorized.path())?;
+        init_repo(Path::new(&workspace.root_path))?;
+        let ctx = context_for(&rig, &workspace);
+
+        create_branch(&rig.services, &ctx, "feat/login").await;
+        let updates = rig.updates();
+        let (items, current) = match branch_list(&updates) {
+            Some(values) => values,
+            None => return Err(format!("没有 BranchList：{updates:?}").into()),
+        };
+        assert!(items.contains(&"feat/login".to_string()), "{items:?}");
+        assert_eq!(current, "main");
+
+        checkout_branch(&rig.services, &ctx, "feat/login").await;
+        let updates = rig.updates();
+        let (_, current) = branch_list(&updates).ok_or("没有 BranchList")?;
+        assert_eq!(current, "feat/login", "切换后当前分支要变");
+
+        // 删当前分支：拒绝。
+        delete_branch(&rig.services, &ctx, "feat/login").await;
+        let updates = rig.updates();
+        assert!(
+            errors(&updates).contains("不能删除当前分支"),
+            "删当前分支必须被拒：{}",
+            errors(&updates)
+        );
+
+        // 切回 main 再删：成功且列表里消失。
+        checkout_branch(&rig.services, &ctx, "main").await;
+        delete_branch(&rig.services, &ctx, "feat/login").await;
+        let updates = rig.updates();
+        let (items, current) = branch_list(&updates).ok_or("没有 BranchList")?;
+        assert!(!items.contains(&"feat/login".to_string()), "{items:?}");
+        assert_eq!(current, "main");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn invalid_branch_names_are_rejected_with_a_reason() -> TestResult {
+        let mut rig = TestRig::new()?;
+        let workspace = rig.add_workspace_blocking("项目", rig.authorized.path())?;
+        init_repo(Path::new(&workspace.root_path))?;
+        let ctx = context_for(&rig, &workspace);
+        create_branch(&rig.services, &ctx, "bad..name").await;
+        let updates = rig.updates();
+        assert!(
+            errors(&updates).contains("新建分支失败"),
+            "非法分支名要给中文原因：{}",
+            errors(&updates)
+        );
+        Ok(())
+    }
+
+    // ── 待办门禁与丢弃 ───────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn merge_todo_requires_review_status() -> TestResult {
+        let mut rig = TestRig::new()?;
+        let workspace = rig.add_workspace_blocking("项目", rig.authorized.path())?;
+        let mut todo = Todo::new(&workspace.id, "还没跑的任务");
+        todo.status = TodoStatus::Queued;
+        rig.services.repos.todos.insert(&todo)?;
+
+        merge_todo(&rig.services, &todo.id).await;
+        let updates = rig.updates();
+        assert!(
+            errors(&updates).contains("只有待审查"),
+            "queued 不能合并：{}",
+            errors(&updates)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn discard_todo_removes_worktree_and_branch() -> TestResult {
+        let mut rig = TestRig::new()?;
+        let workspace = rig.add_workspace_blocking("项目", rig.authorized.path())?;
+        let root = PathBuf::from(&workspace.root_path);
+        init_repo(&root)?;
+        // 造一个和真实待办一样的 worktree + 分支。
+        let worktree = rig.authorized.path().join("wt-discard");
+        git(
+            &root,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "agents/todo-discard",
+                &worktree.to_string_lossy(),
+            ],
+        )?;
+        let mut todo = Todo::new(&workspace.id, "要被丢弃");
+        todo.status = TodoStatus::Running;
+        todo.worktree_path = Some(worktree.to_string_lossy().to_string());
+        todo.branch_name = Some("agents/todo-discard".to_string());
+        rig.services.repos.todos.insert(&todo)?;
+        rig.services.set_worktree("s-discard", worktree.clone());
+
+        discard_todo(&rig.services, &todo.id).await;
+        let messages = rig.messages();
+        let updates = collect_updates(&messages);
+        assert!(
+            errors(&updates).is_empty(),
+            "丢弃不该报错：{}",
+            errors(&updates)
+        );
+        assert!(!worktree.exists(), "worktree 目录必须被删掉");
+        let branches = git(&root, &["branch", "--list", "agents/todo-discard"])?;
+        assert!(branches.trim().is_empty(), "分支必须被删掉：{branches}");
+        let row = rig
+            .services
+            .repos
+            .todos
+            .get(&todo.id)?
+            .ok_or("待办不见了")?;
+        assert_eq!(row.status, TodoStatus::Cancelled);
+        assert!(
+            messages
+                .iter()
+                .any(|message| matches!(message, Msg::Reload(ReloadWhat::Todos))),
+            "丢弃后要刷新待办列表"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn todo_diff_summary_reads_the_worktree_diff() -> TestResult {
+        let rig = TestRig::new()?;
+        let workspace = rig.add_workspace_blocking("项目", rig.authorized.path())?;
+        let root = PathBuf::from(&workspace.root_path);
+        init_repo(&root)?;
+        let worktree = rig.authorized.path().join("wt-summary");
+        git(
+            &root,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "agents/todo-summary",
+                &worktree.to_string_lossy(),
+            ],
+        )?;
+        // 在 worktree 里改一行已跟踪的文件。
+        std::fs::write(worktree.join("README.md"), "初始\n新加一行\n")?;
+        let summary = todo_diff_summary(&worktree);
+        assert!(summary.contains("1 个文件"), "摘要要点出文件数：{summary}");
+        assert!(summary.contains("README.md"), "摘要要点出文件名：{summary}");
+        assert!(summary.contains("+1"), "摘要要带增删行数：{summary}");
+        assert!(summary.len() <= 4 * 1024, "摘要不能超 4 KiB");
+        // 不存在的目录：空串（不报错、不 panic）。
+        assert!(todo_diff_summary(&rig.authorized.path().join("nope")).is_empty());
+        Ok(())
+    }
+
+    // ── 自动化 ───────────────────────────────────────────────────────
+
+    fn seed_automation(
+        rig: &TestRig,
+        workspace: &Workspace,
+        name: &str,
+    ) -> Result<agents_db::Automation, Box<dyn std::error::Error>> {
+        let mut row = agents_db::Automation::new(&workspace.id, name, "*/5 * * * *");
+        row.composer_json =
+            Some(serde_json::json!({ "prompt": "跑一遍测试", "agent": "claude-code" }).to_string());
+        rig.services.repos.automations.insert(&row)?;
+        Ok(row)
+    }
+
+    #[tokio::test]
+    async fn automation_run_writes_history_and_sends_a_frame() -> TestResult {
+        let mut rig = TestRig::new()?;
+        let workspace = rig.add_workspace_blocking("项目", rig.authorized.path())?;
+        let automation = seed_automation(&rig, &workspace, "每五分钟")?;
+
+        run_automation(&rig.services, &automation).await;
+        let messages = rig.messages();
+        let runs = rig
+            .services
+            .repos
+            .automation_runs
+            .list_recent(&automation.id, 50)?;
+        assert_eq!(runs.len(), 1, "一次触发要留一条运行记录");
+        assert!(
+            matches!(runs[0].status.as_str(), "success" | "failed"),
+            "结束状态必须是终态：{}",
+            runs[0].status
+        );
+        assert!(runs[0].finished_at.is_some(), "结束时间要回填");
+        assert!(runs[0].session_id.is_some(), "会话 id 要回填");
+
+        let finished = messages
+            .iter()
+            .any(|message| matches!(message, Msg::AutomationFinished { success: false, .. }));
+        // 没有安装 claude-code 时 ACP 起不来，结果应当是「失败」而不是假成功；
+        // 装了则会走成功分支。两种都允许，但必须真的发了一帧。
+        let any_finished = messages
+            .iter()
+            .any(|message| matches!(message, Msg::AutomationFinished { .. }));
+        assert!(
+            any_finished,
+            "结束必须发 AutomationFinished（共 {} 条消息）",
+            messages.len()
+        );
+        if runs[0].status == "failed" {
+            assert!(finished, "失败要如实上报");
+        }
+        // 历史帧也推了一次。
+        assert!(
+            messages.iter().any(|message| matches!(
+                message,
+                Msg::Update(ViewUpdate::AutomationHistory { runs, .. }) if runs.len() == 1
+            )),
+            "结束时要刷新运行历史"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn automation_history_lists_recent_runs_in_seconds() -> TestResult {
+        let mut rig = TestRig::new()?;
+        let workspace = rig.add_workspace_blocking("项目", rig.authorized.path())?;
+        let automation = seed_automation(&rig, &workspace, "历史")?;
+        for status in ["success", "failed"] {
+            let mut run = agents_db::AutomationRun::new_running(&automation.id);
+            run.started_at = agents_db::now_ms();
+            rig.services.repos.automation_runs.insert_running(&run)?;
+            rig.services.repos.automation_runs.finish(
+                &run.id,
+                status,
+                "摘要",
+                agents_db::now_ms(),
+            )?;
+        }
+        refresh_automation_history(&rig.services, &automation.id).await;
+        let updates = rig.updates();
+        let runs = history(&updates).ok_or("没有 AutomationHistory")?;
+        assert_eq!(runs.len(), 2);
+        assert!(runs[0].started_at < 10_000_000_000, "started_at 必须是秒");
+        assert!(runs.iter().any(|run| run.status == "failed"));
+        Ok(())
+    }
+
+    #[test]
+    fn automation_vm_carries_prompt_and_next_run() -> TestResult {
+        let row = agents_db::Automation::new("w", "九点", "0 9 * * *");
+        let next = automation_next_run(&row, agents_db::now_ms())?;
+        let vm = convert::automation_vm(&row, next);
+        assert_eq!(vm.cron, "0 9 * * *");
+        assert!(vm.prompt.is_none(), "空 composer 时 prompt 为空");
+        assert!(vm.next_run_at.is_some(), "启用的自动化要有下次运行时间");
+
+        let mut row = row;
+        row.composer_json = Some(serde_json::json!({"prompt": "整理日志"}).to_string());
+        let vm = convert::automation_vm(&row, None);
+        assert_eq!(vm.prompt.as_deref(), Some("整理日志"));
+        Ok(())
+    }
+
+    // ── 自定义 Agent ─────────────────────────────────────────────────
+
+    /// 造一个能响应 `--version` 的可执行脚本。
+    #[cfg(unix)]
+    fn fake_agent_script(dir: &Path) -> TestResult {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("fake-agent.sh");
+        std::fs::write(&path, "#!/bin/sh\necho \"fake-agent 1.2.3\"\n")?;
+        let mut permissions = std::fs::metadata(&path)?.permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&path, permissions)?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn custom_agents_create_probe_and_remove() -> TestResult {
+        let mut rig = TestRig::new()?;
+        fake_agent_script(rig.authorized.path())?;
+        let command = rig.authorized.path().join("fake-agent.sh");
+        create_custom_agent(
+            &rig.services,
+            "本地假 Agent",
+            &command.to_string_lossy(),
+            "--acp",
+            "FOO=bar",
+        )
+        .await;
+        let updates = rig.updates();
+        let items = custom_agent_items(&updates).ok_or("没有 CustomAgents")?;
+        let created = items
+            .iter()
+            .find(|item| item.name == "本地假 Agent")
+            .ok_or("新建的 Agent 不在列表里")?;
+        assert!(!created.builtin, "自定义项不能标成内置");
+        assert!(
+            items.iter().any(|item| item.builtin),
+            "内置预设也要在列表里"
+        );
+
+        let rows = rig.services.repos.custom_agents.list(0, 10)?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].args_json.as_deref(), Some("[\"--acp\"]"));
+        assert!(rows[0]
+            .env_json
+            .as_deref()
+            .unwrap_or_default()
+            .contains("FOO"));
+
+        // 探针：真跑 `--version`，拿到版本号并推一条成功通知。
+        test_custom_agent(&rig.services, &created.id).await;
+        let updates = rig.updates();
+        let notices = notice_levels(&updates);
+        assert!(
+            notices
+                .iter()
+                .any(|(level, _)| *level == agents_ui::NoticeLevel::Success),
+            "探测应成功：{notices:?}"
+        );
+
+        remove_custom_agent(&rig.services, &created.id).await;
+        let updates = rig.updates();
+        let items = custom_agent_items(&updates).ok_or("没有 CustomAgents")?;
+        assert!(items.iter().all(|item| item.name != "本地假 Agent"));
+        assert!(rig.services.repos.custom_agents.list(0, 10)?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn custom_agent_rejects_empty_or_unknown_commands() -> TestResult {
+        let mut rig = TestRig::new()?;
+        create_custom_agent(&rig.services, "", "sh", "", "").await;
+        let updates = rig.updates();
+        assert!(
+            errors(&updates).contains("展示名不能为空"),
+            "{}",
+            errors(&updates)
+        );
+
+        create_custom_agent(&rig.services, "空命令", "", "", "").await;
+        let updates = rig.updates();
+        assert!(
+            errors(&updates).contains("启动命令不能为空"),
+            "{}",
+            errors(&updates)
+        );
+
+        create_custom_agent(&rig.services, "找不到", "/definitely/not/here", "", "").await;
+        let updates = rig.updates();
+        assert!(
+            errors(&updates).contains("找不到启动命令"),
+            "{}",
+            errors(&updates)
+        );
+        assert!(rig.services.repos.custom_agents.list(0, 10)?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn removing_a_builtin_agent_is_refused() -> TestResult {
+        let mut rig = TestRig::new()?;
+        let builtin = rig
+            .services
+            .registry
+            .list()
+            .first()
+            .map(|preset| preset.id.clone())
+            .ok_or("内置注册表为空")?;
+        remove_custom_agent(&rig.services, &builtin).await;
+        let updates = rig.updates();
+        assert!(
+            errors(&updates).contains("内置预设"),
+            "删内置预设要说明原因：{}",
+            errors(&updates)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn env_and_args_parsing_is_defensive() {
+        let env = parse_env_lines("A=1\n\nBAD\n B = 2 \n");
+        assert_eq!(env.get("A").map(String::as_str), Some("1"));
+        assert_eq!(env.get("B").map(String::as_str), Some("2"));
+        assert!(!env.contains_key("BAD"));
+
+        assert_eq!(
+            parse_args("--a b"),
+            vec!["--a".to_string(), "b".to_string()]
+        );
+        assert_eq!(
+            parse_args("--msg \"hello world\" 'x y'"),
+            vec![
+                "--msg".to_string(),
+                "hello world".to_string(),
+                "x y".to_string()
+            ]
+        );
+        assert!(parse_args("   ").is_empty());
+    }
+
+    // ── 备份恢复 ─────────────────────────────────────────────────────
+
+    /// 造一份加密备份，返回 (临时目录守卫, 归档路径, 口令)。
+    fn make_backup(
+        rig: &TestRig,
+        passphrase: &str,
+    ) -> Result<(tempfile::TempDir, PathBuf), Box<dyn std::error::Error>> {
+        let source = tempfile::tempdir()?;
+        std::fs::write(source.path().join("agents.db"), b"fake-db")?;
+        std::fs::write(source.path().join("state.json"), b"{}")?;
+        let archive = rig.authorized.path().join("backup.mab");
+        let report = agents_runtime::backup::BackupService::new().create(
+            source.path(),
+            &archive,
+            passphrase,
+        )?;
+        assert_eq!(report.files, 2);
+        Ok((source, archive))
+    }
+
+    #[tokio::test]
+    async fn backup_round_trip_restores_into_a_fresh_directory() -> TestResult {
+        let _guard = env_lock().await;
+        let mut rig = TestRig::new()?;
+        let passphrase = "correct horse battery";
+        let (_source, archive) = make_backup(&rig, passphrase)?;
+        std::env::set_var(ENV_BACKUP_PASSPHRASE, passphrase);
+        restore_backup(&rig.services, &archive.to_string_lossy()).await;
+        std::env::remove_var(ENV_BACKUP_PASSPHRASE);
+
+        let updates = rig.updates();
+        let restored = updates.iter().find_map(|update| match update {
+            ViewUpdate::BackupRestored { path, message } => Some((path.clone(), message.clone())),
+            _ => None,
+        });
+        let (path, message) = match restored {
+            Some(values) => values,
+            None => {
+                return Err(format!(
+                    "没有 BackupRestored（错误：{}）：{updates:?}",
+                    errors(&updates)
+                )
+                .into())
+            }
+        };
+        let dest = PathBuf::from(&path);
+        assert!(
+            dest.starts_with(rig.config.path()),
+            "恢复目录必须在配置目录下：{path}"
+        );
+        assert!(dest.is_dir(), "恢复目录要真的建出来");
+        assert!(dest.join("agents.db").is_file(), "备份里的文件要落盘");
+        assert!(
+            message.contains("未被覆盖"),
+            "说明要讲清楚不覆盖运行中的配置"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn restore_backup_without_passphrase_is_rejected() -> TestResult {
+        let _guard = env_lock().await;
+        let mut rig = TestRig::new()?;
+        let (_source, archive) = make_backup(&rig, "correct horse battery")?;
+        std::env::remove_var(ENV_BACKUP_PASSPHRASE);
+        restore_backup(&rig.services, &archive.to_string_lossy()).await;
+        let updates = rig.updates();
+        assert!(
+            errors(&updates).contains("未配置备份口令"),
+            "缺口令要说明环境变量：{}",
+            errors(&updates)
+        );
+        assert!(
+            updates
+                .iter()
+                .all(|update| !matches!(update, ViewUpdate::BackupRestored { .. })),
+            "失败时不能报「已恢复」"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn restore_backup_with_a_wrong_passphrase_reports_decryption_failure() -> TestResult {
+        let _guard = env_lock().await;
+        let mut rig = TestRig::new()?;
+        let (_source, archive) = make_backup(&rig, "correct horse battery")?;
+        std::env::set_var(ENV_BACKUP_PASSPHRASE, "wrong horse battery");
+        restore_backup(&rig.services, &archive.to_string_lossy()).await;
+        std::env::remove_var(ENV_BACKUP_PASSPHRASE);
+        let updates = rig.updates();
+        let message = errors(&updates);
+        assert!(
+            message.contains("口令错误") || message.contains("无法解密"),
+            "错口令要说清是解密失败：{message}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn restore_backup_rejects_a_non_archive_file() -> TestResult {
+        let _guard = env_lock().await;
+        let mut rig = TestRig::new()?;
+        std::env::set_var(ENV_BACKUP_PASSPHRASE, "correct horse battery");
+        let bogus = rig.authorized.path().join("notes.txt");
+        std::fs::write(&bogus, b"not a backup")?;
+        restore_backup(&rig.services, &bogus.to_string_lossy()).await;
+        std::env::remove_var(ENV_BACKUP_PASSPHRASE);
+        let updates = rig.updates();
+        assert!(
+            errors(&updates).contains("无法读取备份文件"),
+            "坏包要报格式问题：{}",
+            errors(&updates)
+        );
+        Ok(())
+    }
+
+    // ── Office ───────────────────────────────────────────────────────
+
+    /// 现场生成一个有两个工作表的最小 xlsx。
+    fn write_xlsx(path: &Path) -> TestResult {
+        use std::io::Write;
+        let file = std::fs::File::create(path)?;
+        let mut writer = zip::ZipWriter::new(file);
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        writer.start_file("[Content_Types].xml", options)?;
+        writer.write_all(br#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>"#)?;
+        writer.start_file("xl/workbook.xml", options)?;
+        writer.write_all(
+            r#"<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="一月" sheetId="1" r:id="rId1"/><sheet name="二月" sheetId="2" r:id="rId2"/></sheets></workbook>"#
+                .as_bytes(),
+        )?;
+        writer.start_file("xl/_rels/workbook.xml.rels", options)?;
+        writer.write_all(
+            r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/></Relationships>"#
+                .as_bytes(),
+        )?;
+        for (name, cell) in [("sheet1.xml", "一月数据"), ("sheet2.xml", "二月数据")] {
+            writer.start_file(format!("xl/worksheets/{name}"), options)?;
+            let xml = format!(
+                r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>{cell}</t></is></c></row></sheetData></worksheet>"#
+            );
+            writer.write_all(xml.as_bytes())?;
+        }
+        writer.finish()?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn office_preview_switches_between_sheets() -> TestResult {
+        let mut rig = TestRig::new()?;
+        let ctx = context(&rig);
+        let path = rig.authorized.path().join("账目.xlsx");
+        write_xlsx(&path)?;
+
+        preview_office(&rig.services, &ctx, &path.to_string_lossy()).await;
+        let updates = rig.updates();
+        let snapshot = match office(&updates) {
+            Some(values) => values,
+            None => {
+                return Err(format!(
+                    "没有 OfficePreview（错误：{}）：{updates:?}",
+                    errors(&updates)
+                )
+                .into())
+            }
+        };
+        assert_eq!(
+            snapshot.sheets,
+            vec!["一月".to_string(), "二月".to_string()]
+        );
+        assert_eq!(snapshot.active, "一月", "默认展示第一个工作表");
+        assert!(
+            snapshot.markdown.is_none(),
+            "表格类走 rows，不该再拼一份 markdown"
+        );
+        let rows = snapshot.rows.unwrap_or_default();
+        assert_eq!(
+            rows.first().map(|row| row.join("")),
+            Some("一月数据".to_string())
+        );
+
+        preview_office_sheet(&rig.services, &ctx, &path.to_string_lossy(), "二月").await;
+        let updates = rig.updates();
+        let snapshot = office(&updates).ok_or("没有 OfficePreview")?;
+        assert_eq!(snapshot.sheets.len(), 2);
+        assert_eq!(snapshot.active, "二月");
+        assert_eq!(
+            snapshot
+                .rows
+                .unwrap_or_default()
+                .first()
+                .map(|row| row.join("")),
+            Some("二月数据".to_string())
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn office_preview_rejects_an_unknown_sheet() -> TestResult {
+        let mut rig = TestRig::new()?;
+        let ctx = context(&rig);
+        let path = rig.authorized.path().join("账目.xlsx");
+        write_xlsx(&path)?;
+        preview_office_sheet(&rig.services, &ctx, &path.to_string_lossy(), "三月").await;
+        let updates = rig.updates();
+        let message = errors(&updates);
+        assert!(message.contains("没有名为"), "未知工作表要说明：{message}");
+        // 仍然推了一份「首张」的预览，界面不会空着。
+        let snapshot = office(&updates).ok_or("没有 OfficePreview")?;
+        assert_eq!(snapshot.active, "一月");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn open_with_system_only_reports_in_headless_mode() -> TestResult {
+        let mut rig = TestRig::new()?;
+        let ctx = context(&rig);
+        let path = rig.authorized.path().join("文档.docx");
+        std::fs::write(&path, b"x")?;
+        open_with_system_with(&rig.services, &ctx, &path.to_string_lossy(), false).await;
+        let messages = rig.messages();
+        let noticed = messages.iter().any(|message| match message {
+            Msg::Notice { title, .. } => title.contains("测试环境"),
+            _ => false,
+        });
+        assert!(
+            noticed,
+            "无头环境要回明确说明（共 {} 条消息）",
+            messages.len()
+        );
+        Ok(())
+    }
+
+    // ── 合并方式 ─────────────────────────────────────────────────────
+
+    #[test]
+    fn merge_methods_parse_strictly() {
+        assert_eq!(parse_merge_method("").ok(), Some(MergeMethod::Merge));
+        assert_eq!(parse_merge_method("MERGE").ok(), Some(MergeMethod::Merge));
+        assert_eq!(parse_merge_method("squash").ok(), Some(MergeMethod::Squash));
+        assert_eq!(
+            parse_merge_method(" rebase ").ok(),
+            Some(MergeMethod::Rebase)
+        );
+        let error = parse_merge_method("fast-forward").err().unwrap_or_default();
+        assert!(error.contains("未知的合并方式"), "{error}");
+    }
+
+    // ── 历史导入增量 ─────────────────────────────────────────────────
+
+    fn write_transcript(dir: &Path, name: &str, text: &str) -> TestResult {
+        std::fs::create_dir_all(dir)?;
+        let lines = [
+            serde_json::json!({
+                "type": "user",
+                "message": { "role": "user", "content": text },
+                "timestamp": "2025-01-01T00:00:00Z"
+            })
+            .to_string(),
+            serde_json::json!({
+                "type": "assistant",
+                "message": { "role": "assistant", "content": [{ "type": "text", "text": "收到" }] },
+                "timestamp": "2025-01-01T00:00:01Z"
+            })
+            .to_string(),
+        ];
+        std::fs::write(dir.join(name), lines.join("\n"))?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn history_import_only_rescans_changed_files() -> TestResult {
+        let mut rig = TestRig::new()?;
+        rig.add_workspace_blocking("项目", rig.authorized.path())?;
+        let ctx = context(&rig);
+        let home = tempfile::tempdir()?;
+        let projects = home.path().join(".claude").join("projects");
+        write_transcript(&projects.join("a"), "s1.jsonl", "第一件事")?;
+        write_transcript(&projects.join("b"), "s2.jsonl", "第二件事")?;
+
+        import_history_from_home(&rig.services, &ctx, None, home.path().to_path_buf()).await;
+        let updates = rig.updates();
+        let (sessions, _, _) = history_import(&updates).ok_or("没有 HistoryImported")?;
+        assert_eq!(sessions, 2);
+        assert_eq!(rig.services.repos.sessions.list(0, 10)?.len(), 2);
+
+        // 不变：第二次应当 0 新增且全部计入 skipped_unchanged。
+        import_history_from_home(&rig.services, &ctx, None, home.path().to_path_buf()).await;
+        let updates = rig.updates();
+        let (again, _, skipped) = history_import(&updates).ok_or("没有 HistoryImported")?;
+        assert_eq!(again, 0);
+        assert!(skipped >= 2, "未变化的文件要计入 skipped：{skipped}");
+
+        // 改一个文件的内容（大小变化）→ 只重扫它。
+        write_transcript(&projects.join("a"), "s1.jsonl", "第一件事（改长了）")?;
+        import_history_from_home(&rig.services, &ctx, None, home.path().to_path_buf()).await;
+        let updates = rig.updates();
+        let (changed, _, _) = history_import(&updates).ok_or("没有 HistoryImported")?;
+        assert_eq!(changed, 1, "只应重扫被改动的那个文件");
+        Ok(())
+    }
+
+    // ── MCP 扫描 ────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn scanning_local_mcp_configs_merges_without_enabling() -> TestResult {
+        let mut rig = TestRig::new()?;
+        let home = tempfile::tempdir()?;
+        let config = home.path().join(".claude").join("mcp.json");
+        write_file(
+            &config,
+            &serde_json::json!({
+                "mcpServers": {
+                    "files": { "command": "npx", "args": ["-y", "server-files"] },
+                    "remote": { "url": "https://mcp.example.com/sse" }
+                }
+            })
+            .to_string(),
+        )?;
+
+        merge_scanned_mcp(&rig.services, home.path().to_path_buf()).await;
+        let messages = rig.messages();
+        assert!(
+            messages
+                .iter()
+                .any(|message| matches!(message, Msg::Reload(ReloadWhat::Mcp))),
+            "扫描完要刷新 MCP 列表"
+        );
+
+        let rows = rig.services.repos.mcp.list_by_agent("builtin", 0, 10)?;
+        assert_eq!(rows.len(), 2);
+        assert!(rows
+            .iter()
+            .all(|row| row.source.as_deref() == Some(config.to_string_lossy().as_ref())));
+
+        // 再扫一次：同名跳过，不重复插入。
+        merge_scanned_mcp(&rig.services, home.path().to_path_buf()).await;
+        assert_eq!(
+            rig.services
+                .repos
+                .mcp
+                .list_by_agent("builtin", 0, 10)?
+                .len(),
+            2
+        );
+        Ok(())
+    }
+
+    // ── 并发委托上限（与设置里的 max_parallel 一致） ──────────────────
+
+    #[tokio::test]
+    async fn delegation_limit_matches_the_max_parallel_setting() -> TestResult {
+        let mut rig = TestRig::new()?;
+        let workspace = rig.add_workspace_blocking("w", rig.authorized.path())?;
+        // 造两条「运行中」的委托占满名额。
+        for index in 0..2 {
+            let record = crate::delegations::Record {
+                task_id: format!("delegation-{index}"),
+                agent: "Claude Code".to_string(),
+                agent_id: "claude-code".to_string(),
+                prompt: "占位".to_string(),
+                percent: 10,
+                message: "运行中".to_string(),
+                status: "running".to_string(),
+                cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                client: std::sync::Arc::new(std::sync::Mutex::new(None)),
+                created_at: agents_db::now_ms(),
+            };
+            rig.services.delegations.register(record)?;
+        }
+        assert_eq!(rig.services.delegations.active_count(), 2);
+
+        crate::delegations::start(
+            &rig.services,
+            &rig.services.delegations,
+            "再来一个".to_string(),
+            rig.services.default_agent(),
+            workspace.id.clone(),
+            2,
+        )
+        .await;
+        let updates = rig.updates();
+        assert!(
+            errors(&updates).contains("并发委托已达上限"),
+            "超并发要明确拒绝：{}",
+            errors(&updates)
+        );
+        assert_eq!(rig.services.delegations.len(), 2, "被拒的委托不该入表");
+        Ok(())
+    }
+
+    // ── Token 成本 ──────────────────────────────────────────────────
+
+    #[test]
+    fn estimated_cost_uses_the_builtin_price_table() {
+        // gpt-4o：输入 2.5 / 输出 10 美元每百万 token。
+        let cost = crate::app::estimated_cost_usd("gpt-4o", 1_000_000, 1_000_000, 0, 0);
+        assert!((cost - 12.5).abs() < 1e-9, "成本算错：{cost}");
+        // 版本后缀归一到同一条目（不是另一个型号）。
+        let tagged = crate::app::estimated_cost_usd("gpt-4o-2024-11-20", 1_000_000, 0, 0, 0);
+        assert!((tagged - 2.5).abs() < 1e-9, "带版本后缀要能定价：{tagged}");
+        // 未定价的模型记 0。
+        assert_eq!(
+            crate::app::estimated_cost_usd("mystery-model", 1_000_000, 0, 0, 0),
+            0.0
+        );
+        assert_eq!(crate::app::estimated_cost_usd("", 10, 10, 0, 0), 0.0);
+    }
+
+    #[test]
+    fn unpriced_models_are_named_in_the_summary_note() {
+        let priced = agents_db::UsageBucket {
+            key: "gpt-4o".to_string(),
+            summary: agents_db::TokenSummary::zero(),
+        };
+        assert!(
+            crate::app::unpriced_note(std::slice::from_ref(&priced)).is_empty(),
+            "全都定价时不该有提示"
+        );
+
+        let unpriced = agents_db::UsageBucket {
+            key: "mystery-model".to_string(),
+            summary: agents_db::TokenSummary::zero(),
+        };
+        let note = crate::app::unpriced_note(&[priced, unpriced]);
+        assert!(note.contains("未定价"), "{note}");
+        assert!(note.contains("mystery-model"), "要点名：{note}");
     }
 }

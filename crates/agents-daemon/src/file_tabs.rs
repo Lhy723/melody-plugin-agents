@@ -1,0 +1,459 @@
+//! 多文件标签：每工作区一份「打开中的文件列表 + 当前激活项」。
+//!
+//! 三件事必须分开看：
+//!
+//! 1. **持久化**在 `workspaces.open_tabs_json`（JSON 字符串数组）——重启后
+//!    还能把用户的工作现场拉回来；
+//! 2. **内存态**（[`FileTabs`]）多存一个「当前激活的是哪个」：这一位只会被
+//!    标签点击改变，没必要每点一次都写一次库；
+//! 3. **给 UI 的推送**永远是整体替换（[`ViewUpdate::FileTabs`]）：标签条是
+//!    结构变化，增量补丁定位不到。
+//!
+//! 缺文件不是错误而是常态（用户删了文件、切了分支），恢复时跳过并在一条中文
+//! 提示里点名，而不是让整个标签条消失。
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+
+use agents_db::Workspace;
+use agents_ui::{FileTabVm, OpenFileVm, ViewUpdate};
+
+use crate::app::EffectContext;
+use crate::bus::Services;
+use crate::files;
+use crate::paths::Guard;
+
+/// 一个工作区最多保留的标签数（再多就该用搜索，而不是标签条）。
+pub const MAX_TABS: usize = 32;
+
+/// 一个工作区的标签状态。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TabState {
+    /// 按打开顺序排列的文件路径。
+    pub tabs: Vec<String>,
+    /// 当前激活的路径（不在 `tabs` 里时视为没有激活项）。
+    pub active: Option<String>,
+}
+
+impl TabState {
+    /// 标签列表是否包含某个路径。
+    pub fn contains(&self, path: &str) -> bool {
+        self.tabs.iter().any(|tab| tab == path)
+    }
+
+    /// 转成给 UI 的标签 VM 列表。
+    pub fn vms(&self) -> Vec<FileTabVm> {
+        self.tabs
+            .iter()
+            .map(|path| FileTabVm {
+                title: agents_ui::file_name(path),
+                dirty: false,
+                path: path.clone(),
+            })
+            .collect()
+    }
+}
+
+/// 工作区 id → 标签状态。
+#[derive(Debug, Clone, Default)]
+pub struct FileTabs {
+    inner: Arc<Mutex<BTreeMap<String, TabState>>>,
+}
+
+impl FileTabs {
+    /// 新建空登记表。
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 取某个工作区的状态（没加载过时返回 `None`）。
+    pub fn snapshot(&self, workspace_id: &str) -> Option<TabState> {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|map| map.get(workspace_id).cloned())
+    }
+
+    /// 写入某个工作区的状态。
+    pub fn set(&self, workspace_id: &str, state: TabState) {
+        if let Ok(mut map) = self.inner.lock() {
+            map.insert(workspace_id.to_string(), state);
+        }
+    }
+
+    /// 忘记某个工作区（工作区被移除时）。
+    pub fn forget(&self, workspace_id: &str) {
+        if let Ok(mut map) = self.inner.lock() {
+            map.remove(workspace_id);
+        }
+    }
+}
+
+/// 当前工作区 id（没有选中工作区时给中文原因）。
+fn require_workspace(context: &EffectContext) -> Result<String, String> {
+    context
+        .workspace_id
+        .clone()
+        .ok_or_else(|| "还没有选中工作区：请先在侧栏选择一个工作区".to_string())
+}
+
+/// 从数据库读工作区的已保存标签（内存里已有则直接用内存）。
+async fn load_state(services: &Services, workspace_id: &str) -> Result<TabState, String> {
+    if let Some(state) = services.file_tabs.snapshot(workspace_id) {
+        return Ok(state);
+    }
+    let repos = services.repos.clone();
+    let id = workspace_id.to_string();
+    let row = crate::blocking(move || {
+        repos
+            .workspaces
+            .get(&id)
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "工作区不存在（可能已经被移除）".to_string())
+    })
+    .await?;
+    let state = TabState {
+        active: None,
+        tabs: row.open_tabs(),
+    };
+    services.file_tabs.set(workspace_id, state.clone());
+    Ok(state)
+}
+
+/// 把标签列表写回 `workspaces.open_tabs_json`。
+async fn persist(services: &Services, workspace_id: &str, tabs: &[String]) {
+    let encoded = if tabs.is_empty() {
+        None
+    } else {
+        serde_json::to_string(tabs).ok()
+    };
+    let repos = services.repos.clone();
+    let id = workspace_id.to_string();
+    let result = crate::blocking(move || {
+        repos
+            .workspaces
+            .set_open_tabs(&id, encoded.as_deref())
+            .map_err(|error| error.to_string())
+    })
+    .await;
+    if let Err(error) = result {
+        services.error(format!("保存文件标签失败：{error}")).await;
+    }
+}
+
+/// 读一个文件并推给 UI（内容 + 语言高亮信息）。
+async fn push_file(services: &Services, context: &EffectContext, path: &str) {
+    let guard = Guard::new(&context.authorized_dirs);
+    let resolved = match guard.read_file(path) {
+        Ok(path) => path,
+        Err(error) => {
+            services.error(error).await;
+            return;
+        }
+    };
+    let language = files::language_for(&resolved);
+    let display = resolved.to_string_lossy().to_string();
+    let read = crate::blocking(move || {
+        let (text, _truncated) =
+            files::read_text_limited(&resolved).map_err(|error| error.to_string())?;
+        Ok(text)
+    })
+    .await;
+    match read {
+        Ok(content) => {
+            services
+                .update(ViewUpdate::FileContent {
+                    file: OpenFileVm {
+                        path: display,
+                        language,
+                        content,
+                        dirty: false,
+                    },
+                })
+                .await;
+        }
+        Err(error) => services.error(format!("读取文件失败：{error}")).await,
+    }
+}
+
+/// 推一次标签条（整体替换）。
+async fn push_tabs(services: &Services, state: &TabState) {
+    services
+        .update(ViewUpdate::FileTabs {
+            tabs: state.vms(),
+            active: state.active.clone(),
+        })
+        .await;
+}
+
+/// 在新标签里打开一个文件（已打开时等价于激活）。
+pub async fn open(services: &Services, context: &EffectContext, path: &str) {
+    let workspace_id = match require_workspace(context) {
+        Ok(id) => id,
+        Err(error) => {
+            services.error(error).await;
+            return;
+        }
+    };
+    let guard = Guard::new(&context.authorized_dirs);
+    let resolved = match guard.read_file(path) {
+        Ok(path) => path,
+        Err(error) => {
+            services.error(error).await;
+            return;
+        }
+    };
+    let display = resolved.to_string_lossy().to_string();
+    let mut state = match load_state(services, &workspace_id).await {
+        Ok(state) => state,
+        Err(error) => {
+            services.error(error).await;
+            return;
+        }
+    };
+    if !state.contains(&display) {
+        if state.tabs.len() >= MAX_TABS {
+            services
+                .error(format!(
+                    "标签已达上限（{MAX_TABS} 个）：请先关闭几个再打开新的文件"
+                ))
+                .await;
+            return;
+        }
+        state.tabs.push(display.clone());
+    }
+    state.active = Some(display.clone());
+    services.file_tabs.set(&workspace_id, state.clone());
+    persist(services, &workspace_id, &state.tabs).await;
+    push_tabs(services, &state).await;
+    push_file(services, context, &display).await;
+}
+
+/// 切换到一个已经打开的标签并重读内容。
+pub async fn activate(services: &Services, context: &EffectContext, path: &str) {
+    let workspace_id = match require_workspace(context) {
+        Ok(id) => id,
+        Err(error) => {
+            services.error(error).await;
+            return;
+        }
+    };
+    let guard = Guard::new(&context.authorized_dirs);
+    let resolved = match guard.read_file(path) {
+        Ok(path) => path,
+        Err(error) => {
+            services.error(error).await;
+            return;
+        }
+    };
+    let display = resolved.to_string_lossy().to_string();
+    let mut state = match load_state(services, &workspace_id).await {
+        Ok(state) => state,
+        Err(error) => {
+            services.error(error).await;
+            return;
+        }
+    };
+    if !state.contains(&display) {
+        // UI 已经关掉了这个标签，再点就是过期事件；不该偷偷把它加回来。
+        services
+            .error(format!(
+                "`{}` 不在打开中的标签里，无法激活",
+                agents_ui::file_name(&display)
+            ))
+            .await;
+        return;
+    }
+    state.active = Some(display.clone());
+    services.file_tabs.set(&workspace_id, state.clone());
+    push_tabs(services, &state).await;
+    push_file(services, context, &display).await;
+}
+
+/// 关闭一个标签（不删磁盘文件）。关闭激活项时顺延到相邻标签。
+pub async fn close(services: &Services, context: &EffectContext, path: &str) {
+    let workspace_id = match require_workspace(context) {
+        Ok(id) => id,
+        Err(error) => {
+            services.error(error).await;
+            return;
+        }
+    };
+    let mut state = match load_state(services, &workspace_id).await {
+        Ok(state) => state,
+        Err(error) => {
+            services.error(error).await;
+            return;
+        }
+    };
+    let Some(index) = state.tabs.iter().position(|tab| tab == path) else {
+        // 幂等：两次关闭同一条（UI 连点）不该报错。
+        return;
+    };
+    state.tabs.remove(index);
+    let was_active = state.active.as_deref() == Some(path);
+    if was_active || state.active.is_none() {
+        state.active = state
+            .tabs
+            .get(index.saturating_sub(1))
+            .or_else(|| state.tabs.first())
+            .cloned();
+    }
+    if state.active.is_none() {
+        state.active = state.tabs.first().cloned();
+    }
+    services.file_tabs.set(&workspace_id, state.clone());
+    persist(services, &workspace_id, &state.tabs).await;
+    push_tabs(services, &state).await;
+    // 关掉的是当前在看的那一份：把顺延到的标签内容读过来；一个都不剩就推空。
+    match state.active.clone() {
+        Some(next) if was_active => push_file(services, context, &next).await,
+        None if was_active => {
+            services
+                .update(ViewUpdate::FileContent {
+                    file: OpenFileVm::default(),
+                })
+                .await;
+        }
+        _ => {}
+    }
+}
+
+/// 按数据库里的 `open_tabs` 重建标签（启动、切工作区时调用）。
+///
+/// 缺失的文件跳过并点名；列表因此发生变化时回写数据库，避免每次启动都重复
+/// 报告同一批已经不存在的文件。
+pub async fn restore(services: &Services, workspace_id: &str) {
+    let state = match load_state(services, workspace_id).await {
+        Ok(state) => state,
+        Err(_) => {
+            // 工作区不存在：交给上层其它路径报告，这里不重复刷错误。
+            return;
+        }
+    };
+    if state.tabs.is_empty() {
+        services.file_tabs.set(workspace_id, state);
+        return;
+    }
+    let guard = Guard::new(&services.authorized_dirs());
+    let mut kept: Vec<String> = Vec::new();
+    let mut missing: Vec<String> = Vec::new();
+    for path in &state.tabs {
+        match guard.read_file(path) {
+            Ok(resolved) => {
+                let display = resolved.to_string_lossy().to_string();
+                if !kept.contains(&display) {
+                    kept.push(display);
+                }
+            }
+            Err(_) => missing.push(path.clone()),
+        }
+    }
+    let active = state
+        .active
+        .clone()
+        .filter(|path| kept.iter().any(|item| item == path))
+        .or_else(|| kept.first().cloned());
+    let next = TabState {
+        tabs: kept.clone(),
+        active: active.clone(),
+    };
+    services.file_tabs.set(workspace_id, next.clone());
+    push_tabs(services, &next).await;
+    if !missing.is_empty() {
+        let names: Vec<String> = missing
+            .iter()
+            .take(3)
+            .map(|path| agents_ui::file_name(path))
+            .collect();
+        let more = if missing.len() > names.len() {
+            format!(" 等 {} 个", missing.len())
+        } else {
+            String::new()
+        };
+        services
+            .error(format!(
+                "以下标签未能恢复（文件不存在或不可读）：{}{more}",
+                names.join("、")
+            ))
+            .await;
+    }
+    if kept.len() != state.tabs.len() {
+        persist(services, workspace_id, &kept).await;
+    }
+    if let Some(path) = active {
+        let digests = Guard::new(&services.authorized_dirs());
+        if let Ok(resolved) = digests.read_file(&path) {
+            let language = files::language_for(&resolved);
+            let display = resolved.to_string_lossy().to_string();
+            let read = crate::blocking(move || {
+                files::read_text_limited(&resolved).map_err(|error| error.to_string())
+            })
+            .await;
+            if let Ok((content, _)) = read {
+                services
+                    .update(ViewUpdate::FileContent {
+                        file: OpenFileVm {
+                            path: display,
+                            language,
+                            content,
+                            dirty: false,
+                        },
+                    })
+                    .await;
+            }
+        }
+    }
+}
+
+/// 工作区行 → 内存态（首次加载时用，便于 App 在推列表前就对好状态）。
+pub fn adopt(services: &Services, workspace: &Workspace) {
+    if services.file_tabs.snapshot(&workspace.id).is_none() {
+        services.file_tabs.set(
+            &workspace.id,
+            TabState {
+                active: None,
+                tabs: workspace.open_tabs(),
+            },
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tab_state_vms_use_the_file_name() {
+        let state = TabState {
+            tabs: vec![
+                "/repo/src/main.rs".to_string(),
+                "/repo/README.md".to_string(),
+            ],
+            active: Some("/repo/src/main.rs".to_string()),
+        };
+        let vms = state.vms();
+        assert_eq!(vms.len(), 2);
+        assert_eq!(vms[0].title, "main.rs");
+        assert_eq!(vms[1].title, "README.md");
+        assert!(state.contains("/repo/README.md"));
+        assert!(!state.contains("/repo/gone.rs"));
+    }
+
+    #[test]
+    fn registry_is_keyed_by_workspace() {
+        let tabs = FileTabs::new();
+        assert!(tabs.snapshot("w1").is_none());
+        tabs.set(
+            "w1",
+            TabState {
+                tabs: vec!["/a".to_string()],
+                active: Some("/a".to_string()),
+            },
+        );
+        let state = tabs.snapshot("w1").unwrap_or_default();
+        assert_eq!(state.tabs, vec!["/a".to_string()]);
+        tabs.forget("w1");
+        assert!(tabs.snapshot("w1").is_none());
+    }
+}

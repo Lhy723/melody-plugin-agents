@@ -88,6 +88,7 @@ impl TestRig {
             browser: BrowserSession::with_default_transport(),
             delegations: Delegations::new(),
             message_pages: Arc::new(Mutex::new(BTreeMap::new())),
+            file_tabs: crate::file_tabs::FileTabs::new(),
         };
         Ok(Self {
             services,
@@ -127,6 +128,15 @@ impl TestRig {
             *slot = Some(Arc::clone(&service));
         }
         service
+    }
+
+    /// 取出所有已经排队的消息（包含 `Update` 之外的 `AutomationFinished` 等）。
+    pub fn messages(&mut self) -> Vec<Msg> {
+        let mut messages = Vec::new();
+        while let Ok(message) = self.rx.try_recv() {
+            messages.push(message);
+        }
+        messages
     }
 
     /// 取出所有已经排队的 `ViewUpdate`。

@@ -143,6 +143,21 @@ impl WorkspaceRepo {
         })
     }
 
+    /// 只更新打开中的文件标签（`open_tabs_json`）。
+    ///
+    /// 与 [`WorkspaceRepo::update_layout`] 分开：那个函数会把三个列一起写，
+    /// 传 `None` 等于把分栏比例清成 NULL。标签的增删不该顺手抹掉用户拖好的分栏。
+    pub fn set_open_tabs(&self, id: &str, open_tabs_json: Option<&str>) -> DbResult<bool> {
+        self.db.with_conn(|conn| {
+            let changed = execute(
+                conn,
+                "UPDATE workspaces SET open_tabs_json = ?2, updated_at = ?3 WHERE id = ?1",
+                params![id, open_tabs_json, now_ms()],
+            )?;
+            Ok(changed > 0)
+        })
+    }
+
     /// 删除工作区（会话/待办/自动化/用量按外键级联，仓库连接不受影响）。
     pub fn delete(&self, id: &str) -> DbResult<bool> {
         self.db.with_conn(|conn| {

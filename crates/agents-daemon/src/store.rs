@@ -6,8 +6,9 @@
 //! 在每次使用时临时构造。
 
 use agents_db::{
-    AutomationRepo, CustomAgentRepo, Db, McpServerRepo, MessageRepo, RepoConnectionRepo,
-    SessionRepo, SkillRepo, SyncConfigRepo, TagRepo, TodoRepo, TokenUsageRepo, WorkspaceRepo,
+    AutomationRepo, AutomationRunRepo, CustomAgentRepo, Db, McpServerRepo, MessageRepo,
+    RepoConnectionRepo, SessionRepo, SkillRepo, SyncConfigRepo, TagRepo, TodoRepo, TokenUsageRepo,
+    WorkspaceRepo,
 };
 
 /// 全部仓储的集合。
@@ -24,6 +25,8 @@ pub struct Repos {
     pub todos: TodoRepo,
     /// 自动化。
     pub automations: AutomationRepo,
+    /// 自动化运行历史。
+    pub automation_runs: AutomationRunRepo,
     /// Token 用量。
     pub tokens: TokenUsageRepo,
     /// 技能。
@@ -55,6 +58,7 @@ impl Repos {
             messages: MessageRepo::new(db.clone()),
             todos: TodoRepo::new(db.clone()),
             automations: AutomationRepo::new(db.clone()),
+            automation_runs: AutomationRunRepo::new(db.clone()),
             tokens: TokenUsageRepo::new(db.clone()),
             skills: SkillRepo::new(db.clone()),
             mcp: McpServerRepo::new(db.clone()),

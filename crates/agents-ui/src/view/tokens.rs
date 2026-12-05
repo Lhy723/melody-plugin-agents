@@ -46,6 +46,12 @@ impl AgentsView {
             ],
         });
 
+        if !summary.note.trim().is_empty() {
+            // 「未定价」是一个会让人误读成本的坑：明确说出来，别让 0 美元
+            // 看起来像「这个月没花钱」。
+            children.push(muted_text(crate::text::truncate_chars(&summary.note, 200)));
+        }
+
         children.push(ViewNode::Canvas {
             id: TOKENS_TREND.to_string(),
             width: TREND_WIDTH,

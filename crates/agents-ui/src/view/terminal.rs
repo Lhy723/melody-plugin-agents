@@ -52,6 +52,7 @@ impl AgentsView {
             header.push(tabs(TERMINAL_TABS, tab_specs, &selected));
         }
 
+        header.push(self.build_terminal_status());
         header.push(ViewNode::Spacer);
         if self.terminal_bytes > 0 {
             header.push(muted_text(format!("累计输出 {} 字节", self.terminal_bytes)));
@@ -91,6 +92,31 @@ impl AgentsView {
             Spacing::Sm,
             vstack_gap(Spacing::Xs, vec![hstack(header), title, body]),
         )
+    }
+
+    /// 当前 pane 的运行状态：运行中 / 已退出（退出码）。
+    ///
+    /// 终端里的命令跑没跑完、上一次退出码是多少，是「这条命令到底成没成」唯一
+    /// 的答案；没有它，用户只能去终端里敲 `echo $?`。
+    fn build_terminal_status(&self) -> ViewNode {
+        let Some(pane) = self.active_pane() else {
+            return ViewNode::Spacer;
+        };
+        let state = self
+            .terminal_state
+            .get(&pane.pane_id)
+            .copied()
+            .unwrap_or_default();
+        let (label, tone) = if state.running {
+            ("运行中".to_string(), ColorToken::Primary)
+        } else {
+            match state.exit_code {
+                Some(0) => ("已退出（0）".to_string(), ColorToken::Success),
+                Some(code) => (format!("已退出（{code}）"), ColorToken::Danger),
+                None => ("已退出".to_string(), ColorToken::Muted),
+            }
+        };
+        boxed(TERMINAL_STATUS, Spacing::None, badge(label, tone))
     }
 
     fn active_pane(&self) -> Option<&TerminalPaneVm> {

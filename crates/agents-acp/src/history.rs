@@ -33,8 +33,10 @@
 //! （XDG / `%APPDATA%` 等）在指定了另一个 home 时会被丢弃，避免把本机真实数据
 //! 误当成导入源。
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
 
 use crate::error::{AcpError, AcpResult};
 use crate::parsers::all_parsers;
@@ -79,7 +81,7 @@ impl ImportOptions {
 }
 
 /// 一个待导入的会话（已从源格式归一化）。
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ImportedTranscript {
     /// 产出的 Agent id（与 `AgentPreset::id` 同一套命名）。
     pub agent_id: String,
@@ -94,12 +96,17 @@ pub struct ImportedTranscript {
 }
 
 /// 一次扫描的汇总。
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ImportScan {
     /// 解析成功的会话，按 `updated_at` 倒序（最近活跃的在前）。
     pub transcripts: Vec<ImportedTranscript>,
     /// 被跳过的文件数：解析失败 + 空会话 + 超出 `max_files` 的部分。
     pub skipped_files: usize,
+    /// 增量扫描里「mtime 与大小都没变」而直接跳过的文件数（不解析、不报错）。
+    ///
+    /// 老版本序列化出来的 JSON 没有这个字段，`serde(default)` 让反序列化保持兼容。
+    #[serde(default)]
+    pub skipped_unchanged: usize,
     /// 人话说明（每个跳过/截断动作一条），可直接显示给用户。
     pub errors: Vec<String>,
 }
@@ -109,6 +116,43 @@ pub struct ImportScan {
 /// 只读：不创建目录、不写数据库、不调用外部命令。返回的 `transcripts` 已经按
 /// 最近活动时间倒序排好，调用方可以直接按顺序展示/落库。
 pub fn scan_transcripts(opts: &ImportOptions) -> AcpResult<ImportScan> {
+    scan_candidates(opts, None)
+}
+
+/// 增量扫描：`known` 里「mtime 与大小都没变」的文件直接跳过（**不解析、不读文件内容**）。
+///
+/// `known` 的每一项是 `(源文件路径, 最后修改时间毫秒, 文件字节数)`——调用方一般直接
+/// 用上次落库的 `sessions.external_path` / `updated_at` / 文件大小构造。判定只在
+/// 「两个值都相同」时跳过：大小不变但 mtime 变了（或反过来）都要重扫，宁多扫不漏扫。
+///
+/// 未变化的文件不占 [`ImportOptions::max_files`] 的名额，也不计入
+/// [`ImportScan::skipped_files`]（它不是「跳过了一个坏文件」，而是「不用再扫」）。
+pub fn scan_transcripts_incremental(
+    opts: &ImportOptions,
+    known: &[(PathBuf, i64, u64)],
+) -> AcpResult<ImportScan> {
+    let known: BTreeMap<PathBuf, (i64, u64)> = known
+        .iter()
+        .map(|(path, mtime, size)| (path.clone(), (*mtime, *size)))
+        .collect();
+    scan_candidates(opts, Some(&known))
+}
+
+/// 源文件是否仍然可用（存在、是文件、且不是空文件）。
+///
+/// 空文件对解析器来说等同于「没有可导入的消息」，UI 上应该显示成「源已失效」，
+/// 而不是留一条永远导入不进来的记录。
+pub fn transcript_alive(path: &Path) -> bool {
+    std::fs::metadata(path)
+        .map(|metadata| metadata.is_file() && metadata.len() > 0)
+        .unwrap_or(false)
+}
+
+/// `scan_transcripts` 与 `scan_transcripts_incremental` 的共同实现。
+fn scan_candidates(
+    opts: &ImportOptions,
+    known: Option<&BTreeMap<PathBuf, (i64, u64)>>,
+) -> AcpResult<ImportScan> {
     let mut parsers = all_parsers();
     if let Some(agent) = opts
         .agent
@@ -145,6 +189,24 @@ pub fn scan_transcripts(opts: &ImportOptions) -> AcpResult<ImportScan> {
                 });
             }
         }
+    }
+
+    // 增量：mtime 与大小都一样的文件直接跳过（不 parse、不占 max_files 名额）。
+    let mut skipped_unchanged = 0usize;
+    if let Some(known) = known {
+        let mut fresh: Vec<Candidate> = Vec::with_capacity(candidates.len());
+        for candidate in candidates {
+            let size = std::fs::metadata(&candidate.path)
+                .map(|metadata| metadata.len())
+                .unwrap_or(0);
+            match known.get(&candidate.path) {
+                Some((mtime, known_size)) if *mtime == candidate.mtime && *known_size == size => {
+                    skipped_unchanged += 1;
+                }
+                _ => fresh.push(candidate),
+            }
+        }
+        candidates = fresh;
     }
 
     // 最近修改的优先；时间相同按路径稳定排序，保证同一份磁盘每次扫描结果一致。
@@ -238,6 +300,7 @@ pub fn scan_transcripts(opts: &ImportOptions) -> AcpResult<ImportScan> {
     Ok(ImportScan {
         transcripts,
         skipped_files,
+        skipped_unchanged,
         errors,
     })
 }
@@ -535,6 +598,112 @@ mod tests {
         })?;
         assert_eq!(scan.transcripts.len(), 3);
         assert_eq!(scan.skipped_files, 0);
+        Ok(())
+    }
+
+    /// 把一次扫描的结果变成「已落库快照」：`(path, mtime_ms, size)`。
+    fn known_from(scan: &ImportScan) -> Vec<(PathBuf, i64, u64)> {
+        scan.transcripts
+            .iter()
+            .map(|transcript| {
+                let path = transcript.source_path.clone();
+                let mtime = file_mtime_ms(&path).unwrap_or(0);
+                let size = std::fs::metadata(&path)
+                    .map(|metadata| metadata.len())
+                    .unwrap_or(0);
+                (path, mtime, size)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn incremental_scan_skips_unchanged_files() -> Result<(), Box<dyn std::error::Error>> {
+        let home = TempHome::new("incremental")?;
+        seed_three_formats(&home)?;
+
+        let first = scan_transcripts(&options(&home))?;
+        assert_eq!(first.transcripts.len(), 3);
+        assert_eq!(first.skipped_unchanged, 0);
+
+        // 第二次：三个文件都没变 → 一个都不解析。
+        let known = known_from(&first);
+        let second = scan_transcripts_incremental(&options(&home), &known)?;
+        assert!(
+            second.transcripts.is_empty(),
+            "未变化的文件不应再产出：{:?}",
+            second.transcripts
+        );
+        assert_eq!(second.skipped_unchanged, 3);
+        assert_eq!(second.skipped_files, 0, "未变化不是「跳过坏文件」");
+        assert!(second.errors.is_empty());
+
+        // 改动一个文件的 mtime（内容不变）→ 只有它重扫。
+        let claude = home.path().join(".claude/projects/demo/session.jsonl");
+        home.set_mtime(&claude, 50)?;
+        let third = scan_transcripts_incremental(&options(&home), &known)?;
+        assert_eq!(third.transcripts.len(), 1);
+        assert_eq!(third.transcripts[0].source_path, claude);
+        assert_eq!(third.skipped_unchanged, 2);
+
+        // 新出现的文件不在 known 里 → 照常解析。
+        home.write(".claude/projects/demo/session2.jsonl", CLAUDE_FIXTURE)?;
+        let fourth = scan_transcripts_incremental(&options(&home), &known)?;
+        assert_eq!(fourth.transcripts.len(), 2, "改过的 claude + 新增文件");
+        assert_eq!(fourth.skipped_unchanged, 2);
+        assert_eq!(fourth.skipped_files, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn incremental_scan_keeps_max_files_budget_for_changed_files(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let home = TempHome::new("incremental-budget")?;
+        seed_three_formats(&home)?;
+        let first = scan_transcripts(&options(&home))?;
+        let known = known_from(&first);
+
+        // 三个都算「未变化」时，max_files=1 也不会把任何一个挤掉，更不会报超限。
+        let scan = scan_transcripts_incremental(&options(&home).with_limits(1, 0), &known)?;
+        assert!(scan.transcripts.is_empty());
+        assert_eq!(scan.skipped_unchanged, 3);
+        assert!(
+            scan.errors.is_empty(),
+            "未变化的文件不占名额：{:?}",
+            scan.errors
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn transcript_alive_checks_existence_and_size() -> Result<(), Box<dyn std::error::Error>> {
+        let home = TempHome::new("alive")?;
+        let path = home.write(".claude/projects/demo/session.jsonl", CLAUDE_FIXTURE)?;
+        assert!(transcript_alive(&path));
+
+        // 空文件：存在但不可导入 → 视为失效。
+        std::fs::write(&path, b"")?;
+        assert!(!transcript_alive(&path));
+
+        // 删掉文件 → 失效；目录不算文件。
+        std::fs::remove_file(&path)?;
+        assert!(!transcript_alive(&path));
+        assert!(!transcript_alive(home.path()));
+        Ok(())
+    }
+
+    #[test]
+    fn import_scan_json_stays_backward_compatible() -> Result<(), Box<dyn std::error::Error>> {
+        // 老版本（没有 skipped_unchanged）写出的 JSON 仍要能反序列化。
+        let legacy = r#"{"transcripts":[],"skipped_files":2,"errors":["坏文件"]}"#;
+        let scan: ImportScan = serde_json::from_str(legacy)?;
+        assert_eq!(scan.skipped_unchanged, 0);
+        assert_eq!(scan.skipped_files, 2);
+
+        // 新版本序列化会带上字段，再读回来一致。
+        let text = serde_json::to_string(&scan)?;
+        assert!(text.contains("\"skipped_unchanged\""), "{text}");
+        let roundtrip: ImportScan = serde_json::from_str(&text)?;
+        assert_eq!(roundtrip, scan);
         Ok(())
     }
 

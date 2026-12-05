@@ -126,6 +126,27 @@ impl SessionRepo {
         })
     }
 
+    /// 列出带 `external_path` 的会话（历史导入的增量判定用）。
+    ///
+    /// 只返回「从外部导入」的行：`external_path` 是导入的去重键，也是增量扫描
+    /// 里「源文件 → 上次导入时间」的映射来源。
+    pub fn list_external(&self, offset: i64, limit: i64) -> DbResult<Vec<Session>> {
+        let (offset, limit) = checked_paging(offset, limit)?;
+        self.db.with_conn(|conn| {
+            query_all(
+                conn,
+                &format!(
+                    "SELECT {COLUMNS} FROM sessions
+                     WHERE external_path IS NOT NULL AND external_path <> ''
+                     ORDER BY updated_at ASC, id ASC
+                     LIMIT ?1 OFFSET ?2"
+                ),
+                params![limit, offset],
+                map_row,
+            )
+        })
+    }
+
     /// 分页列出全部会话（按最后活动时间倒序）。
     pub fn list(&self, offset: i64, limit: i64) -> DbResult<Vec<Session>> {
         let (offset, limit) = checked_paging(offset, limit)?;

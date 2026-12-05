@@ -27,7 +27,8 @@ use crate::convert;
 use crate::files;
 use crate::paths::Guard;
 use crate::settings::{
-    schema, Settings, KEY_ENABLE_LOCAL_SERVER, KEY_LOCAL_SERVER_PORT, KEY_TERMINAL_SHELL,
+    schema, Settings, KEY_BOARD_COLUMNS, KEY_ENABLE_LOCAL_SERVER, KEY_LOCAL_SERVER_PORT,
+    KEY_TERMINAL_SHELL,
 };
 use crate::sink::Publisher;
 
@@ -113,6 +114,19 @@ impl TurnState {
     }
 }
 
+/// 看板卡片上「活的」那几列（当前工具 / 最近输出 / 本回合 token）。
+///
+/// 只存在于内存：它们描述「这一秒在干什么」，不是业务实体，落库没有意义。
+#[derive(Debug, Clone, Default)]
+struct BoardLive {
+    /// 最近一次工具调用的名字。
+    current_tool: String,
+    /// 最近一段输出（已截成一行）。
+    recent: String,
+    /// 本回合累计 token（输入 + 输出 + 缓存）。
+    tokens: u64,
+}
+
 /// Effect 执行快照。
 ///
 /// 后台任务不能借用 `App`，所以在派发那一刻把「当前工作区、授权目录、设置」
@@ -158,6 +172,8 @@ pub struct App {
     turns: HashMap<String, TurnState>,
     /// 会话 → 最近一次发送的消息窗口。
     message_snapshots: HashMap<String, MessageSnapshot>,
+    /// 会话 → 看板卡片上的实时字段。
+    board_live: HashMap<String, BoardLive>,
     started: bool,
     /// 停机请求（主循环看到后走优雅停机）。
     pub exit_requested: bool,
@@ -179,6 +195,7 @@ impl App {
             selected_workspace: None,
             turns: HashMap::new(),
             message_snapshots: HashMap::new(),
+            board_live: HashMap::new(),
             started: false,
             exit_requested: false,
         }
@@ -427,10 +444,14 @@ impl App {
             self.exit_requested = true;
             return;
         }
-        self.settings = Settings::from_values(settings);
+        // 设置合并：宿主快照为底，插件持久化值补齐（宿主显式改过的项仍然赢）。
+        let persisted = crate::settings::load_persisted(self.services.env.config_dir());
+        self.settings = Settings::from_host_and_persisted(settings, persisted);
         self.services
             .set_default_agent(self.settings.default_agent());
         self.ui = AgentsView::new(self.settings.values().clone(), schema());
+        // 把插件私有设置（看板列数）也送进 UI：它不在 Schema 里，`new` 不会读。
+        self.ui.apply_settings(self.settings.values().clone());
 
         // 授权目录取「进程环境 ∪ start 帧」：宿主两种渠道都可能带，缺一不可。
         for raw in authorized_dirs {
@@ -456,6 +477,17 @@ impl App {
         self.started = true;
         self.sync_bundled_skills().await;
         self.push_startup_updates().await;
+        // 恢复「上次退出时的打开标签」并按需重建激活文件的内容。
+        if let Some(workspace_id) = self.selected_workspace.clone() {
+            crate::file_tabs::restore(&self.services, &workspace_id).await;
+        }
+        // 仓库页的分支条：不是 Git 仓库时给空列表（不算错误）。
+        let context = self.effect_context();
+        crate::effects::push_branch_list(&self.services, &context).await;
+        // 本机 MCP 配置扫描（只读、不自动启用）。
+        crate::effects::scan_local_mcp(&self.services).await;
+        // 自定义 Agent 注册表：设置页第一次渲染就能看到内置 + 自定义。
+        crate::effects::push_custom_agents(&self.services).await;
         if self.settings.enable_local_server() {
             self.apply_local_server().await;
         }
@@ -529,6 +561,7 @@ impl App {
                 self.services
                     .set_default_agent(self.settings.default_agent());
                 self.ui.apply_settings(self.settings.values().clone());
+                self.persist_settings();
                 self.apply_update(ViewUpdate::SettingSaved {
                     key: key.to_string(),
                     value: coerced,
@@ -547,6 +580,16 @@ impl App {
             Err(error) => self.apply_update(ViewUpdate::Error {
                 message: format!("设置 `{key}` 保存失败：{error}"),
             }),
+        }
+    }
+
+    /// 把当前设置写进 `$CONFIG_DIR/settings.json`（原子写，失败只提示不中断）。
+    fn persist_settings(&mut self) {
+        let config_dir = self.services.env.config_dir();
+        if let Err(error) = crate::settings::save_persisted(config_dir, self.settings.values()) {
+            self.apply_update(ViewUpdate::Error {
+                message: format!("设置已生效，但写入 settings.json 失败：{error}"),
+            });
         }
     }
 
@@ -705,6 +748,10 @@ impl App {
     }
 
     fn push_workspaces(&mut self) {
+        // 推之前先把每个工作区的标签状态装进内存表（首次加载来自数据库）。
+        for workspace in &self.workspaces {
+            crate::file_tabs::adopt(&self.services, workspace);
+        }
         let workspaces = self
             .workspaces
             .iter()
@@ -829,7 +876,36 @@ impl App {
         .await;
         match loaded {
             Ok(todos) => {
-                let vms = todos.iter().map(convert::todo_vm).collect();
+                // 改动摘要要读 worktree 的 git 状态：放在阻塞线程里一次性算完，
+                // 不让 N 个待办各自 await 一轮。
+                let worktrees: Vec<(String, String)> = todos
+                    .iter()
+                    .filter_map(|todo| {
+                        let path = todo.worktree_path.clone()?;
+                        Some((todo.id.clone(), path))
+                    })
+                    .collect();
+                let summaries = crate::blocking(move || {
+                    let mut out = std::collections::BTreeMap::new();
+                    for (id, path) in worktrees {
+                        let summary =
+                            crate::effects::todo_diff_summary(std::path::Path::new(&path));
+                        out.insert(id, summary);
+                    }
+                    Ok(out)
+                })
+                .await
+                .unwrap_or_default();
+                let vms = todos
+                    .iter()
+                    .map(|todo| {
+                        let mut vm = convert::todo_vm(todo);
+                        if let Some(summary) = summaries.get(&todo.id) {
+                            vm.diff_summary = summary.clone();
+                        }
+                        vm
+                    })
+                    .collect();
                 self.apply_update(ViewUpdate::Todos { todos: vms });
             }
             Err(error) => self.apply_update(ViewUpdate::Error { message: error }),
@@ -882,6 +958,7 @@ impl App {
                     total_output: totals.output_tokens.max(0) as u64,
                     total_cache: (totals.cache_read + totals.cache_write).max(0) as u64,
                     total_cost_usd: totals.estimated_cost_usd,
+                    note: unpriced_note(&models),
                 };
                 self.apply_update(ViewUpdate::TokenSummary { summary });
             }
@@ -983,12 +1060,28 @@ impl App {
 
     async fn reload_automations(&mut self) {
         let repos = self.services.repos.clone();
+        let workspace = self.selected_workspace.clone();
         let loaded = crate::blocking(move || {
-            repos
-                .automations
-                .list_enabled(0, 200)
-                .map(|items| items.iter().map(convert::automation_vm).collect::<Vec<_>>())
-                .map_err(|error| error.to_string())
+            let rows = match workspace {
+                // 有当前工作区就列它的全部自动化（含已停用：停用后消失就再也
+                // 点不回来了）；没有工作区时退回「全部已启用」。
+                Some(id) => repos.automations.list_by_workspace(&id, 0, 200),
+                None => repos.automations.list_enabled(0, 200),
+            }
+            .map_err(|error| error.to_string())?;
+            let now = agents_db::now_ms();
+            let items = rows
+                .iter()
+                .map(|row| {
+                    let next = crate::effects::automation_next_run(row, now)
+                        .ok()
+                        .flatten()
+                        // UI 的 `format_unix_minute` 吃秒；调度器给的是毫秒。
+                        .map(|ms| ms / 1000);
+                    convert::automation_vm(row, next)
+                })
+                .collect();
+            Ok(items)
         })
         .await;
         match loaded {
@@ -1043,24 +1136,47 @@ impl App {
         }
     }
 
-    /// 刷新看板快照（每个运行中的会话一张卡）。
-    pub async fn reload_board(&mut self) {
-        let cards = self
-            .sessions
+    /// 终端进程退出：先把「退出码」推给 UI（状态条从运行中变成已退出）。
+    fn mark_terminal_exited(&mut self, pane_id: &str, code: u32) {
+        self.apply_update(ViewUpdate::TerminalStatus {
+            pane_id: pane_id.to_string(),
+            running: false,
+            exit_code: Some(i32::try_from(code).unwrap_or(i32::MAX)),
+        });
+    }
+
+    /// 按当前状态拼出看板卡片（纯读，便于单测直接断言字段）。
+    fn build_board_cards(&self) -> Vec<agents_ui::BoardCardVm> {
+        let now = agents_db::now_ms();
+        self.sessions
             .iter()
-            .map(|session| agents_ui::BoardCardVm {
-                session_id: session.id.clone(),
-                title: session.title.clone(),
-                agent_label: session.agent_id.clone(),
-                status: crate::status::session_board_ui(session.status),
-                progress: if session.status == SessionStatus::Running {
-                    0.5
-                } else {
-                    0.0
-                },
-                elapsed_label: convert::format_time(session.updated_at),
+            .map(|session| {
+                let live = self.board_live.get(&session.id);
+                let turn_tokens = self
+                    .turns
+                    .get(&session.id)
+                    .map(|turn| turn.billable_tokens())
+                    .unwrap_or(0);
+                agents_ui::BoardCardVm {
+                    session_id: session.id.clone(),
+                    title: session.title.clone(),
+                    agent_label: session.agent_id.clone(),
+                    status: crate::status::session_board_ui(session.status),
+                    progress: board_progress(session.status),
+                    elapsed_label: board_elapsed(session.created_at, now),
+                    current_tool: live
+                        .map(|live| live.current_tool.clone())
+                        .unwrap_or_default(),
+                    tokens: live.map(|live| live.tokens).unwrap_or(0).max(turn_tokens),
+                    recent: live.map(|live| live.recent.clone()).unwrap_or_default(),
+                }
             })
-            .collect::<Vec<_>>();
+            .collect()
+    }
+
+    /// 刷新看板快照（每个会话一张卡）。
+    pub async fn reload_board(&mut self) {
+        let cards = self.build_board_cards();
         self.apply_update(ViewUpdate::BoardSnapshot { cards });
     }
 
@@ -1118,7 +1234,42 @@ impl App {
                 if code != 0 {
                     eprintln!("melody.agents：终端 {pane_id} 退出，退出码 {code}");
                 }
-                self.apply_update(ViewUpdate::TerminalClosed { pane_id });
+                // 只推状态、不摘 pane：终端进程退出后保留「已退出（code）」，
+                // 让用户能看到退出码与最后一屏；真正移除要等用户点「关闭」
+                // （`CloseTerminal` → `PtyManager::remove` 释放回放缓冲）。
+                self.mark_terminal_exited(&pane_id, code);
+            }
+            Msg::SetBoardColumns { columns } => {
+                self.settings.insert_extra(
+                    KEY_BOARD_COLUMNS,
+                    agents_protocol::SettingValue::Number(f64::from(columns)),
+                );
+                self.ui.apply_settings(self.settings.values().clone());
+                self.persist_settings();
+                // 列数是结构性变化（Grid 的 columns），整树重发最省心。
+                self.push_view();
+            }
+            Msg::AutomationFinished {
+                automation_id,
+                name,
+                success,
+                summary,
+            } => {
+                let level = if success { "success" } else { "danger" };
+                let title = if success {
+                    format!("自动化完成：{name}")
+                } else {
+                    format!("自动化失败：{name}")
+                };
+                self.notify(level, &title, summary.clone());
+                if self.settings.enable_notifications() {
+                    self.publish(&PluginFrame::Notification {
+                        title,
+                        subtitle: Some(automation_id),
+                        body: summary,
+                        silent: false,
+                    });
+                }
             }
             Msg::FlushDeltas => self.flush_all_turns(),
             Msg::TaskChanged => self.reload_board().await,
@@ -1182,7 +1333,11 @@ impl App {
                 request_id,
                 settings,
             } => {
-                self.settings = Settings::from_values(settings);
+                // 宿主整份替换设置：走与启动同一套合并规则，插件持久化的值
+                // （包括不在宿主 Schema 里的看板列数）不会被宿主那份「没改过」
+                // 的默认值冲掉；宿主显式改过的项仍然赢。
+                let persisted = crate::settings::load_persisted(self.services.env.config_dir());
+                self.settings = Settings::from_host_and_persisted(settings, persisted);
                 self.services
                     .set_default_agent(self.settings.default_agent());
                 self.ui.apply_settings(self.settings.values().clone());
@@ -1284,12 +1439,20 @@ impl App {
                 self.finish_turn(session_id, usage, Some(stop_reason)).await;
             }
             SessionEvent::Usage { usage } => {
+                let total = usage
+                    .input_tokens
+                    .saturating_add(usage.output_tokens)
+                    .saturating_add(usage.cache_read_tokens)
+                    .saturating_add(usage.cache_write_tokens);
                 if let Some(turn) = self.turns.get_mut(session_id) {
                     turn.input_tokens = turn.input_tokens.saturating_add(usage.input_tokens);
                     turn.output_tokens = turn.output_tokens.saturating_add(usage.output_tokens);
                     turn.cache_read = turn.cache_read.saturating_add(usage.cache_read_tokens);
                     turn.cache_write = turn.cache_write.saturating_add(usage.cache_write_tokens);
                 }
+                // 看板卡片上的 token 累计（进程内，不落库）。
+                let live = self.board_live.entry(session_id.to_string()).or_default();
+                live.tokens = live.tokens.saturating_add(total);
             }
             SessionEvent::Error { message, fatal } => {
                 self.apply_update(ViewUpdate::Error {
@@ -1314,12 +1477,27 @@ impl App {
         }
     }
 
+    /// 记下「这段输出是会话最近的内容」（看板卡片的一行摘要）。
+    fn note_board_output(&mut self, session_id: &str, text: &str) {
+        let line = text
+            .lines()
+            .rev()
+            .map(str::trim)
+            .find(|line| !line.is_empty());
+        let Some(line) = line else {
+            return;
+        };
+        let live = self.board_live.entry(session_id.to_string()).or_default();
+        live.recent = convert::truncate_chars(line, 96);
+    }
+
     /// 追加一段流式增量（正文或思考），按「16 KiB 或 50ms」合批。
     fn push_delta(&mut self, session_id: &str, text: &str, thinking: bool) {
         let Some(turn) = self.turns.get_mut(session_id) else {
             eprintln!("melody.agents：收到没有回合归属的流式增量（会话 {session_id}），已忽略");
             return;
         };
+        let mut noted: Option<String> = None;
         let should_flush = if thinking {
             turn.thinking.push_str(text);
             turn.pending_thinking.push_str(text);
@@ -1327,12 +1505,21 @@ impl App {
         } else {
             turn.content.push_str(text);
             turn.pending_content.push_str(text);
+            noted = Some(text.to_string());
             turn.pending_content.len() >= DELTA_FLUSH_BYTES
         };
+        // 先把「要不要挂定时器」定下来：`turn` 的借用到这里结束，后面才能
+        // 同时借 `board_live` / `services`。
+        let needs_timer = !should_flush && !turn.flush_scheduled;
+        if needs_timer {
+            turn.flush_scheduled = true;
+        }
+        if let Some(text) = noted {
+            self.note_board_output(session_id, &text);
+        }
         if should_flush {
             self.flush_turn(session_id);
-        } else if !turn.flush_scheduled {
-            turn.flush_scheduled = true;
+        } else if needs_timer {
             let tx = self.services.tx.clone();
             tokio::spawn(async move {
                 tokio::time::sleep(DELTA_FLUSH_INTERVAL).await;
@@ -1388,6 +1575,13 @@ impl App {
         }
         let message_id = turn.message_id.clone();
         turn.upsert_tool(vm.clone());
+        {
+            let live = self.board_live.entry(session_id.to_string()).or_default();
+            live.current_tool = vm.name.clone();
+            if !vm.summary.trim().is_empty() {
+                live.recent = convert::truncate_chars(&vm.summary, 96);
+            }
+        }
         self.apply_update(ViewUpdate::ToolCallStarted {
             session_id: session_id.to_string(),
             message_id,
@@ -1426,6 +1620,13 @@ impl App {
         }
         let message_id = turn.message_id.clone();
         turn.upsert_tool(vm.clone());
+        {
+            let live = self.board_live.entry(session_id.to_string()).or_default();
+            live.current_tool = vm.name.clone();
+            if !vm.summary.trim().is_empty() {
+                live.recent = convert::truncate_chars(&vm.summary, 96);
+            }
+        }
         self.apply_update(ViewUpdate::ToolCallUpdated {
             session_id: session_id.to_string(),
             message_id,
@@ -1529,6 +1730,15 @@ impl App {
         let usage_total = turn.billable_tokens();
         let session = self.sessions.iter().find(|s| s.id == session_id).cloned();
         let today = agents_db::now_ms();
+        // 成本在这里算：收到 Usage 的同一时刻按运行时的价格表折算，写进
+        // `token_usage.estimated_cost_usd`。未知型号按 0 记，并在 TokenSummary
+        // 的 note 里点名（不是静默当成免费）。
+        let model = session
+            .as_ref()
+            .and_then(|s| s.model.clone())
+            .unwrap_or_else(|| agents_ui::DEFAULT_MODEL.to_string());
+        let estimated_cost =
+            estimated_cost_usd(&model, input_tokens, output_tokens, cache_read, cache_write);
         let _ = crate::blocking(move || {
             if let Ok(Some(mut row)) = repos.messages.get(&message_id) {
                 row.content_md = content;
@@ -1554,6 +1764,7 @@ impl App {
                 usage_row.output_tokens = output_tokens as i64;
                 usage_row.cache_read = cache_read as i64;
                 usage_row.cache_write = cache_write as i64;
+                usage_row.estimated_cost_usd = estimated_cost;
                 let _ = repos.tokens.insert(&usage_row);
             }
             Ok(())
@@ -1718,6 +1929,66 @@ fn sync_label(config: &SyncConfig) -> String {
     }
 }
 
+/// 一次回合的估算成本（美元）：按内置价格表查；查不到的型号记 0。
+pub(crate) fn estimated_cost_usd(
+    model: &str,
+    input: u64,
+    output: u64,
+    cache_read: u64,
+    cache_write: u64,
+) -> f64 {
+    let prices = agents_runtime::tokens::PriceTable::with_builtin();
+    prices
+        .resolve(model)
+        .map(|price| price.cost(input, output, cache_read, cache_write))
+        .unwrap_or(0.0)
+}
+
+/// Token 汇总的「未定价」提示（没有未定价型号时是空串）。
+pub(crate) fn unpriced_note(models: &[agents_db::UsageBucket]) -> String {
+    let prices = agents_runtime::tokens::PriceTable::with_builtin();
+    let mut unpriced: Vec<String> = models
+        .iter()
+        .map(|bucket| bucket.key.clone())
+        .filter(|key| !key.trim().is_empty())
+        .filter(|key| prices.resolve(key).is_none())
+        .collect();
+    unpriced.sort();
+    unpriced.dedup();
+    if unpriced.is_empty() {
+        return String::new();
+    }
+    let shown: Vec<String> = unpriced.iter().take(3).cloned().collect();
+    let more = if unpriced.len() > shown.len() {
+        format!(" 等 {} 个", unpriced.len())
+    } else {
+        String::new()
+    };
+    format!(
+        "有 {} 个模型未定价，成本按 0 计：{}{more}（可在设置里补充价格表前先按 token 数估算）",
+        unpriced.len(),
+        shown.join("、")
+    )
+}
+
+/// 看板进度：空闲 0、跑着（含等审批）0.5、出错 1.0。
+///
+/// 数据库的会话状态只有四态，没有「完成」；`Error` 是唯一能确定「这一回合已经
+/// 结束」的状态，所以它拿满分。卡片消失前最后一帧停在 1.0，符合「进度条走到头」。
+fn board_progress(status: SessionStatus) -> f32 {
+    match status {
+        SessionStatus::Idle => 0.0,
+        SessionStatus::Running | SessionStatus::WaitingApproval => 0.5,
+        SessionStatus::Error => 1.0,
+    }
+}
+
+/// 看板耗时：「N 分钟」（不足一分钟按 1 分钟算，不摆一个 0 分钟给人看）。
+fn board_elapsed(created_at: i64, now: i64) -> String {
+    let minutes = (now - created_at).max(0) / 60_000;
+    format!("{} 分钟", minutes.max(1))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1806,6 +2077,7 @@ mod tests {
                 name: "w".to_string(),
                 root_path: rig.authorized.path().to_string_lossy().to_string(),
                 default_agent: "claude-code".to_string(),
+                ..Default::default()
             }],
         });
         app.apply_update(ViewUpdate::Sessions {
@@ -1968,6 +2240,213 @@ mod tests {
             props: serde_json::json!({ "markdown": "短" }),
         }]);
         assert!(recorder.wait_for("view_patched"), "小补丁应当直接下发");
+        Ok(())
+    }
+
+    // ── UI P1：终端状态 / 看板字段 / 设置持久化 / 看板列数 ──────────────
+
+    #[tokio::test]
+    async fn terminal_exit_reports_the_status_before_the_pane_is_removed(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (mut app, _rig, _recorder) = app_with_active_session()?;
+        app.apply_update(ViewUpdate::TerminalOpened {
+            pane: agents_ui::TerminalPaneVm {
+                pane_id: "term-1".to_string(),
+                title: "终端".to_string(),
+                cols: 80,
+                rows: 24,
+            },
+        });
+        app.handle(Msg::TerminalExited {
+            pane_id: "term-1".to_string(),
+            code: 3,
+        })
+        .await;
+        let rendered = serde_json::to_string(&app.render())?;
+        assert!(
+            rendered.contains("已退出（3）"),
+            "终端状态条要显示退出码：{rendered}"
+        );
+        // pane 不会自动消失（否则退出码根本来不及看）：由用户点「关闭」清理。
+        assert!(rendered.contains("term-1"), "退出后 pane 仍然保留");
+        Ok(())
+    }
+
+    #[test]
+    fn board_cards_carry_tool_tokens_and_recent_output() -> Result<(), Box<dyn std::error::Error>> {
+        let (mut app, _rig, _recorder) = app_with_active_session()?;
+        // 会话进入运行态 + 一个回合（否则 token 只来自 board_live）。
+        let mut session = Session::new("w1", "claude-code", "看板卡片");
+        session.id = "s1".to_string();
+        session.status = SessionStatus::Running;
+        app.sessions.push(session);
+        app.turns
+            .insert("s1".to_string(), TurnState::new("m1".to_string()));
+        app.board_live.insert(
+            "s1".to_string(),
+            BoardLive {
+                current_tool: "read_file".to_string(),
+                recent: "看见了 src/main.rs".to_string(),
+                tokens: 1234,
+            },
+        );
+        let cards = app.build_board_cards();
+        let card = cards.first().ok_or("应当有一张卡片")?;
+        assert_eq!(card.current_tool, "read_file");
+        assert_eq!(card.tokens, 1234);
+        assert_eq!(card.recent, "看见了 src/main.rs");
+        assert!((card.progress - 0.5).abs() < f32::EPSILON, "运行中进度 0.5");
+        assert!(
+            card.elapsed_label.ends_with("分钟"),
+            "{}",
+            card.elapsed_label
+        );
+        Ok(())
+    }
+
+    /// ACP 事件真的会写进看板字段（不是只有手工塞的 `board_live`）。
+    #[tokio::test]
+    async fn acp_events_feed_the_board_live_fields() -> Result<(), Box<dyn std::error::Error>> {
+        let (mut app, _rig, _recorder) = app_with_active_session()?;
+        let mut session = Session::new("w1", "claude-code", "看板卡片");
+        session.id = "s1".to_string();
+        session.status = SessionStatus::Running;
+        app.sessions.push(session);
+        app.turns
+            .insert("s1".to_string(), TurnState::new("m1".to_string()));
+        let call = ToolCall {
+            tool_call_id: "t1".to_string(),
+            title: "读取文件".to_string(),
+            ..ToolCall::default()
+        };
+        app.handle(Msg::Acp {
+            session_id: "s1".to_string(),
+            event: SessionEvent::ToolCall { tool_call: call },
+        })
+        .await;
+        app.handle(Msg::Acp {
+            session_id: "s1".to_string(),
+            event: SessionEvent::Usage {
+                usage: agents_acp::Usage {
+                    input_tokens: 100,
+                    output_tokens: 40,
+                    cache_read_tokens: 10,
+                    cache_write_tokens: 0,
+                    total_tokens: 0,
+                },
+            },
+        })
+        .await;
+        let cards = app.build_board_cards();
+        let card = cards.first().ok_or("应当有一张卡片")?;
+        assert_eq!(card.current_tool, "读取文件");
+        assert_eq!(card.tokens, 150, "token 要累加输入/输出/缓存");
+        Ok(())
+    }
+
+    #[test]
+    fn board_progress_maps_the_four_session_states() {
+        assert!((board_progress(SessionStatus::Idle) - 0.0).abs() < f32::EPSILON);
+        assert!((board_progress(SessionStatus::Running) - 0.5).abs() < f32::EPSILON);
+        assert!((board_progress(SessionStatus::WaitingApproval) - 0.5).abs() < f32::EPSILON);
+        assert!((board_progress(SessionStatus::Error) - 1.0).abs() < f32::EPSILON);
+        assert_eq!(board_elapsed(0, 30_000), "1 分钟");
+        assert_eq!(board_elapsed(0, 5 * 60_000), "5 分钟");
+    }
+
+    #[tokio::test]
+    async fn settings_are_persisted_and_survive_a_restart() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let (mut app, rig, _recorder) = app_with_active_session()?;
+        app.apply_setting(
+            crate::settings::KEY_MAX_PARALLEL,
+            agents_protocol::SettingValue::Number(9.0),
+        )
+        .await;
+        let path = crate::settings::settings_path(rig.config.path());
+        assert!(path.is_file(), "设置应当落盘：{}", path.display());
+        let persisted = crate::settings::load_persisted(rig.config.path());
+        assert_eq!(
+            persisted
+                .get(crate::settings::KEY_MAX_PARALLEL)
+                .and_then(|value| value.as_number()),
+            Some(9.0)
+        );
+
+        // 模拟重启：宿主给的默认值不该覆盖插件持久化的值。
+        let host = Settings::from_values(SettingsValues::new());
+        let merged = Settings::from_host_and_persisted(SettingsValues::new(), persisted.clone());
+        assert_eq!(merged.max_parallel(), 9, "重启后要读回插件的值");
+        assert_eq!(host.max_parallel(), 4);
+
+        // 宿主显式改成 2：宿主赢。
+        let mut explicit = SettingsValues::new();
+        explicit.insert(
+            crate::settings::KEY_MAX_PARALLEL,
+            agents_protocol::SettingValue::Number(2.0),
+        );
+        let merged = Settings::from_host_and_persisted(explicit, persisted);
+        assert_eq!(merged.max_parallel(), 2, "宿主的显式设置优先");
+        Ok(())
+    }
+
+    #[test]
+    fn board_columns_are_persisted_as_a_plugin_private_key(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (mut app, rig, _recorder) = app_with_active_session()?;
+        app.settings.insert_extra(
+            KEY_BOARD_COLUMNS,
+            agents_protocol::SettingValue::Number(4.0),
+        );
+        app.persist_settings();
+        let text = std::fs::read_to_string(crate::settings::settings_path(rig.config.path()))?;
+        assert!(text.contains("board_columns"), "{text}");
+        let persisted = crate::settings::load_persisted(rig.config.path());
+        let merged = Settings::from_host_and_persisted(SettingsValues::new(), persisted);
+        assert_eq!(merged.board_columns(), 4);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn set_board_columns_clamps_and_republishes_the_view(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (mut app, rig, recorder) = app_with_active_session()?;
+        app.handle(Msg::SetBoardColumns { columns: 9 }).await;
+        assert_eq!(app.settings().board_columns(), 4, "越界值要夹紧");
+        assert!(
+            recorder.wait_for("view_replaced"),
+            "列数是结构变化，应当整树重发"
+        );
+        let text = std::fs::read_to_string(crate::settings::settings_path(rig.config.path()))?;
+        assert!(text.contains("board_columns"), "{text}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn finish_turn_writes_the_estimated_cost() -> Result<(), Box<dyn std::error::Error>> {
+        let (mut app, rig, _recorder) = app_with_active_session()?;
+        // `token_usage.session_id` 有外键：会话要先真的落库，否则插入会被
+        // SQLite 静默拒绝（`foreign_keys = ON`）。
+        let workspace = Workspace::new("w1", rig.authorized.path().to_string_lossy().to_string());
+        rig.services.repos.workspaces.insert(&workspace)?;
+        let mut session = Session::new(&workspace.id, "claude-code", "成本");
+        session.id = "s1".to_string();
+        session.model = Some("gpt-4o".to_string());
+        rig.services.repos.sessions.insert(&session)?;
+        app.sessions.push(session);
+        let mut turn = TurnState::new("m1".to_string());
+        turn.input_tokens = 1_000_000;
+        turn.output_tokens = 1_000_000;
+        app.turns.insert("s1".to_string(), turn);
+        app.finish_turn("s1", None, None).await;
+
+        let rows = rig.services.repos.tokens.list_page(0, 10)?;
+        assert_eq!(rows.len(), 1, "一回合应当记一行用量");
+        assert!(
+            (rows[0].estimated_cost_usd - 12.5).abs() < 1e-6,
+            "gpt-4o 一百万输入 + 一百万输出应当是 12.5 美元：{}",
+            rows[0].estimated_cost_usd
+        );
         Ok(())
     }
 }

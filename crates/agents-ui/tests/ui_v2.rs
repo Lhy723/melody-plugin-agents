@@ -291,6 +291,12 @@ fn automation_edit_prefills_and_emits_update() {
     assert_eq!(value, "0 9 * * 1-5");
     let enabled = some(find(&tree, "automations-enabled"), "启用开关");
     assert!(matches!(enabled, ViewNode::Switch { value: true, .. }));
+    // 提示词也要回填：编辑时看到空白的提示词框，用户会以为原来的提示词丢了。
+    let prompt = some(find(&tree, "automations-prompt"), "提示词输入框");
+    let ViewNode::Textarea { value, .. } = prompt else {
+        panic!("提示词必须是 Textarea");
+    };
+    assert_eq!(value, "跑完整回归并汇总失败用例");
 
     view.handle(input("automations-name", "每日回归（改）"));
     let effects = view.handle(click("automations-confirm"));
@@ -300,7 +306,7 @@ fn automation_edit_prefills_and_emits_update() {
             id: "auto-1".to_string(),
             name: "每日回归（改）".to_string(),
             cron_expr: "0 9 * * 1-5".to_string(),
-            prompt: String::new(),
+            prompt: "跑完整回归并汇总失败用例".to_string(),
             enabled: true,
         }]
     );
@@ -762,6 +768,8 @@ fn office_preview_renders_markdown_tables_and_notes() {
         markdown: Some("# 结论\n\n增长 12%".to_string()),
         rows: None,
         note: "页眉页脚已忽略".to_string(),
+        sheets: Vec::new(),
+        active_sheet: String::new(),
     });
     let tree = rendered(&view);
     let widget = some(find(&tree, "office-markdown"), "Markdown 槽");
@@ -789,6 +797,8 @@ fn office_preview_renders_markdown_tables_and_notes() {
         markdown: None,
         rows: Some(wide),
         note: String::new(),
+        sheets: vec!["汇总".to_string(), "明细".to_string()],
+        active_sheet: "汇总".to_string(),
     });
     let tree = rendered(&view);
     assert!(flat_text(&tree).contains("表格过大，已截断"));

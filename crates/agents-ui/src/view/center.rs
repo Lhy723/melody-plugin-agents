@@ -39,7 +39,54 @@ impl AgentsView {
         vstack(vec![hstack(header), self.build_code_body(scope)])
     }
 
+    /// 文件标签条：一排 chip（文件名 + 关闭）。
+    ///
+    /// 容器始终存在（空态也占位），这样「标签被关完」时用户看到的是一句解释，
+    /// 而不是代码页凭空少了一行。
+    pub(crate) fn build_file_tab_strip(&self) -> ViewNode {
+        let body = if self.file_tabs.is_empty() {
+            empty(
+                "没有打开的文件标签",
+                "在「文件」页点一个文件，这里会出现标签",
+            )
+        } else {
+            let mut chips: Vec<ViewNode> = Vec::with_capacity(self.file_tabs.len() * 2);
+            for (index, tab) in self.file_tabs.iter().take(MAX_FILE_TABS).enumerate() {
+                let active = self.active_file_tab.as_deref() == Some(tab.path.as_str());
+                let title = crate::text::truncate_chars(&tab.display_title(), 28);
+                chips.push(ViewNode::Button {
+                    id: indexed(FILE_TAB_PREFIX, index),
+                    label: if tab.dirty {
+                        format!("{title} ·")
+                    } else {
+                        title
+                    },
+                    style: if active {
+                        ButtonStyle::Primary
+                    } else {
+                        ButtonStyle::Ghost
+                    },
+                    disabled: false,
+                    icon: None,
+                    tooltip: Some(tab.path.clone()),
+                    loading: false,
+                    size: ControlSize::Sm,
+                });
+                chips.push(icon_button(
+                    &indexed(FILE_TAB_CLOSE_PREFIX, index),
+                    "x",
+                    &format!("关闭标签 {}", tab.display_title()),
+                ));
+            }
+            hstack_wrap(chips)
+        };
+        boxed(RIGHT_FILE_TABS, Spacing::None, body)
+    }
+
     /// 代码面板主体（带 id 的容器，补丁整块替换它）。
+    ///
+    /// 右抽屉的标签条放在**这个容器内部**：`FileContent` 到达时补丁只替换
+    /// `{scope}-code-pane`，标签条要是摆在容器外面，新文件读完标签也不会出现。
     pub(crate) fn build_code_body(&self, scope: &str) -> ViewNode {
         let id = format!("{scope}-code-pane");
         let body = match &self.open_file {
@@ -94,6 +141,13 @@ impl AgentsView {
                 placeholder: None,
                 rows: 18,
             },
+        };
+        // 右抽屉是「多文件工作区」：顶上一排标签，点一个切一个。中间区不再
+        // 重复一份 —— 两处同 id 会被宿主整棵拒掉。
+        let body = if scope == "right" {
+            vstack_gap(Spacing::Xs, vec![self.build_file_tab_strip(), body])
+        } else {
+            body
         };
         boxed(&id, Spacing::None, body)
     }

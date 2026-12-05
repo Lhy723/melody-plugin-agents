@@ -46,7 +46,105 @@ impl AgentsView {
         if self.import.open {
             modals.push(self.build_import_modal());
         }
+        if self.merge_open {
+            modals.push(self.build_merge_modal());
+        }
+        if self.automation_history_open.is_some() {
+            modals.push(self.build_automation_history_modal());
+        }
+        if self.restore_confirm {
+            modals.push(self.build_restore_modal());
+        }
         modals
+    }
+
+    /// 合并拉取请求的确认弹窗（含合并方式）。
+    ///
+    /// 合并不可逆，所以不提供「点一下就合」的快捷路径：先看清编号与方式，再确认。
+    fn build_merge_modal(&self) -> ViewNode {
+        let target = self.pull_select.and_then(|number| {
+            self.pulls
+                .iter()
+                .find(|pull| pull.number == number)
+                .map(|pull| (pull.number, pull.title.clone(), pull.branch.clone()))
+        });
+        let mut children: Vec<ViewNode> = Vec::new();
+        match &target {
+            Some((number, title, branch)) => {
+                children.push(text(format!(
+                    "#{number} {}",
+                    crate::text::truncate_chars(title, 80)
+                )));
+                children.push(muted_text(format!(
+                    "源分支：{}",
+                    crate::text::truncate_chars(branch, 60)
+                )));
+            }
+            None => children.push(muted_text("还没有选中拉取请求")),
+        }
+        children.push(select(
+            REPO_MERGE_METHOD,
+            Some("合并方式"),
+            merge_method_options(),
+            &self.merge_method,
+        ));
+        children.push(muted_text("合并后源分支不会自动删除，需要时请手动清理。"));
+        children.push(hstack(vec![
+            ViewNode::Spacer,
+            small_button(REPO_MERGE_CANCEL, "取消", None),
+            ViewNode::Button {
+                id: REPO_MERGE_CONFIRM.to_string(),
+                label: "确认合并".to_string(),
+                style: ButtonStyle::Primary,
+                disabled: target.is_none(),
+                icon: Some("git-merge".to_string()),
+                tooltip: Some("按选中的方式合并到目标分支".to_string()),
+                loading: false,
+                size: ControlSize::Sm,
+            },
+        ]));
+        ViewNode::Modal {
+            id: MODAL_MERGE_PR.to_string(),
+            open: true,
+            title: "合并拉取请求".to_string(),
+            child: Box::new(vstack_gap(Spacing::Sm, children)),
+        }
+    }
+
+    /// 从备份恢复的二次确认。
+    fn build_restore_modal(&self) -> ViewNode {
+        ViewNode::Modal {
+            id: MODAL_RESTORE_BACKUP.to_string(),
+            open: true,
+            title: "从备份恢复".to_string(),
+            child: Box::new(vstack_gap(
+                Spacing::Sm,
+                vec![
+                    alert(
+                        "这会覆盖当前数据",
+                        Some(format!(
+                            "将从 {} 读回会话、待办与设置；恢复前建议先做一次备份。",
+                            crate::text::truncate_chars(self.restore_path.trim(), 120)
+                        )),
+                        ColorToken::Warning,
+                    ),
+                    hstack(vec![
+                        ViewNode::Spacer,
+                        small_button(RESTORE_CANCEL, "取消", None),
+                        ViewNode::Button {
+                            id: RESTORE_CONFIRM.to_string(),
+                            label: "确认恢复".to_string(),
+                            style: ButtonStyle::Danger,
+                            disabled: self.restore_path.trim().is_empty(),
+                            icon: Some("archive-restore".to_string()),
+                            tooltip: Some("覆盖当前数据库后重启读取".to_string()),
+                            loading: false,
+                            size: ControlSize::Sm,
+                        },
+                    ]),
+                ],
+            )),
+        }
     }
 
     /// 权限审批弹窗。

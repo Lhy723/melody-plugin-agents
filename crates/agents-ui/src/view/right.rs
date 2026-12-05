@@ -60,21 +60,40 @@ impl AgentsView {
                 "配置 GitHub / GitLab / Gitea 连接后，这里会显示议题、拉取请求与检查结果",
             )
         } else {
+            // 筛选是客户端行为：列表本来就在内存里，再请求一次既慢又会闪。
+            let issues = self.visible_issues();
+            let pulls = self.visible_pulls();
             let mut children: Vec<ViewNode> = vec![hstack_wrap(vec![
+                select(
+                    REPO_FILTER_STATE,
+                    None,
+                    repo_filter_options(),
+                    &self.repo_filter_state,
+                ),
+                ViewNode::Input {
+                    id: REPO_FILTER_QUERY.to_string(),
+                    value: self.repo_filter_query.clone(),
+                    label: None,
+                    placeholder: Some("筛选标题 / 分支".to_string()),
+                    secret: false,
+                },
+            ])];
+
+            children.push(hstack_wrap(vec![
                 text("议题"),
                 ViewNode::Spacer,
                 select(
                     REPO_ISSUE_SELECT,
                     None,
-                    issue_options(&self.issues),
+                    issue_options(&issues),
                     &self
                         .issue_select
                         .map(|number| number.to_string())
                         .unwrap_or_default(),
                 ),
                 small_button(REPO_ISSUE_TO_TODO, "转待办", Some("list-todo")),
-            ])];
-            children.push(issue_table(&self.issues));
+            ]));
+            children.push(issue_table(&issues));
             children.push(divider());
 
             children.push(hstack_wrap(vec![
@@ -83,7 +102,7 @@ impl AgentsView {
                 select(
                     REPO_PR_SELECT,
                     None,
-                    pull_options(&self.pulls),
+                    pull_options(&pulls),
                     &self
                         .pull_select
                         .map(|number| number.to_string())
@@ -92,7 +111,7 @@ impl AgentsView {
                 small_button(REPO_MERGE_PR, "合并", Some("git-merge")),
                 small_button(REPO_OPEN_PR, "打开", Some("external-link")),
             ]));
-            children.push(pull_table(&self.pulls));
+            children.push(pull_table(&pulls));
             children.push(divider());
 
             children.push(text("检查"));

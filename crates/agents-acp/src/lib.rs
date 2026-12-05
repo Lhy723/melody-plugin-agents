@@ -69,7 +69,8 @@ pub use client::{
 pub use error::{AcpError, AcpResult};
 pub use handoff::{handoff, HandoffAttachment, HandoffBundle, HandoffMode, HandoffOptions};
 pub use history::{
-    available_import_agents, scan_transcripts, ImportOptions, ImportScan, ImportedTranscript,
+    available_import_agents, scan_transcripts, scan_transcripts_incremental, transcript_alive,
+    ImportOptions, ImportScan, ImportedTranscript,
 };
 pub use parsers::{all_parsers, parser_for, Flavor, LayoutParser, ParserConfig};
 pub use paths::{AuthorizedDirs, AUTHORIZED_DIRS_ENV};

@@ -72,13 +72,14 @@ use rusqlite::Connection;
 pub use error::{DbError, DbResult};
 pub use fts::{cjk_split, SNIPPET_CLOSE, SNIPPET_ELLIPSIS, SNIPPET_OPEN, SNIPPET_TOKENS};
 pub use model::{
-    Automation, CustomAgent, McpServer, Message, MessageRole, RepoConnection, SearchHit, Session,
-    SessionStatus, Skill, SyncConfig, Tag, Todo, TodoStatus, TokenSummary, TokenUsage, UsageBucket,
-    Workspace,
+    Automation, AutomationRun, CustomAgent, McpServer, Message, MessageRole, RepoConnection,
+    SearchHit, Session, SessionStatus, Skill, SyncConfig, Tag, Todo, TodoStatus, TokenSummary,
+    TokenUsage, UsageBucket, Workspace,
 };
 pub use repo::{
-    AutomationRepo, CustomAgentRepo, McpServerRepo, MessageRepo, RepoConnectionRepo, SessionRepo,
-    SkillRepo, SyncConfigRepo, TagRepo, TodoRepo, TokenUsageRepo, WorkspaceRepo,
+    AutomationRepo, AutomationRunRepo, CustomAgentRepo, McpServerRepo, MessageRepo,
+    RepoConnectionRepo, SessionRepo, SkillRepo, SyncConfigRepo, TagRepo, TodoRepo, TokenUsageRepo,
+    WorkspaceRepo,
 };
 pub use schema::{Migration, BUSINESS_TABLES, LATEST_VERSION, MIGRATIONS};
 pub use util::{

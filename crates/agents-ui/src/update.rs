@@ -14,10 +14,10 @@ use agents_protocol::SettingValue;
 use crate::model::ViewSelectOption;
 
 use crate::model::{
-    AutomationVm, BoardCardVm, BrowserAuditVm, BrowserTabVm, CheckVm, DelegationVm, DiffVm,
-    FileNodeVm, IssueVm, McpServerVm, MessageVm, NoticeVm, OpenFileVm, PermissionVm, PullVm,
-    RepoConnectionVm, SearchHitVm, SessionVm, SkillVm, TerminalPaneVm, TodoVm, TokenSummaryVm,
-    ToolCallVm, UsageToday, WorkspaceVm,
+    AutomationRunVm, AutomationVm, BoardCardVm, BranchVm, BrowserAuditVm, BrowserTabVm, CheckVm,
+    CustomAgentVm, DelegationVm, DiffVm, FileNodeVm, FileTabVm, IssueVm, McpServerVm, MessageVm,
+    NoticeVm, OpenFileVm, PermissionVm, PullVm, RepoConnectionVm, SearchHitVm, SessionVm, SkillVm,
+    TerminalPaneVm, TodoVm, TokenSummaryVm, ToolCallVm, UsageToday, WorkspaceVm,
 };
 
 /// 一次数据注入。
@@ -145,6 +145,15 @@ pub enum ViewUpdate {
         /// 局部 pane id。
         pane_id: String,
     },
+    /// 终端运行状态（前台是否有进程、上一条命令的退出码）。
+    TerminalStatus {
+        /// 局部 pane id。
+        pane_id: String,
+        /// 是否有进程在前台运行。
+        running: bool,
+        /// 上一条命令的退出码（`None` 表示还没跑过 / 未知）。
+        exit_code: Option<i32>,
+    },
     /// `@` 提及候选刷新。
     Mentions {
         /// 候选列表。
@@ -169,6 +178,20 @@ pub enum ViewUpdate {
     FileSaved {
         /// 路径。
         path: String,
+    },
+    /// 文件标签整体替换（打开 / 关闭 / 恢复工作区之后由 daemon 重发）。
+    FileTabs {
+        /// 标签列表（按展示顺序）。
+        tabs: Vec<FileTabVm>,
+        /// 当前激活的路径。
+        active: Option<String>,
+    },
+    /// 分支列表整体替换（本地分支）。
+    BranchList {
+        /// 分支列表。
+        items: Vec<BranchVm>,
+        /// 当前分支名。
+        current: String,
     },
     /// 差异更新。
     DiffUpdated {
@@ -226,6 +249,25 @@ pub enum ViewUpdate {
         /// 自动化列表。
         automations: Vec<AutomationVm>,
     },
+    /// 一条自动化的运行历史（按 `automation_id` 覆盖）。
+    AutomationHistory {
+        /// 自动化 id。
+        automation_id: String,
+        /// 运行记录（daemon 决定顺序，UI 只截断条数）。
+        runs: Vec<AutomationRunVm>,
+    },
+    /// Agent 注册表（含内置预设与自定义 Agent）整体替换。
+    CustomAgents {
+        /// Agent 列表。
+        items: Vec<CustomAgentVm>,
+    },
+    /// 从备份恢复完成。
+    BackupRestored {
+        /// 备份目录。
+        path: String,
+        /// 给人看的一句话结论。
+        message: String,
+    },
     /// 同步目标列表（WebDAV / 备份位置）。
     SyncConfigs {
         /// 可选目标。
@@ -265,6 +307,12 @@ pub enum ViewUpdate {
         rows: Option<Vec<Vec<String>>>,
         /// 解析器的补充说明。
         note: String,
+        /// 可切换的工作表 / 页名（空表示只有一个）。
+        #[serde(default)]
+        sheets: Vec<String>,
+        /// 当前正在展示的工作表。
+        #[serde(default)]
+        active_sheet: String,
     },
     /// 浏览器快照（可用性、标签页、Computer Use 开关、审计日志）。
     BrowserState {

@@ -87,12 +87,19 @@ pub fn workspaces() -> Vec<WorkspaceVm> {
             name: "melody-alpha".to_string(),
             root_path: "/Users/dev/melody-alpha".to_string(),
             default_agent: "claude-code".to_string(),
+            // 老数据没有版式列：0.0 / 空列表表示「没保存过」，恢复逻辑会跳过。
+            split_ratio: 0.0,
+            bottom_ratio: 0.0,
+            open_tabs: Vec::new(),
         },
         WorkspaceVm {
             id: "w2".to_string(),
             name: "melody-agents".to_string(),
             root_path: "/Users/dev/melody-agents".to_string(),
             default_agent: "codex".to_string(),
+            split_ratio: 0.0,
+            bottom_ratio: 0.0,
+            open_tabs: Vec::new(),
         },
     ]
 }
@@ -274,14 +281,16 @@ pub fn checks() -> Vec<CheckVm> {
     ]
 }
 
-/// 待办。
+/// 待办：一条已进入审查、允许合并的（最能跑通「合并」路径）。
 pub fn todos() -> Vec<TodoVm> {
     vec![TodoVm {
         id: "todo-1".to_string(),
         title: "补齐会话解析器".to_string(),
-        status: TodoStatus::Queued,
+        status: TodoStatus::Review,
         agent_id: "claude-code".to_string(),
         worktree_path: "/tmp/wt/todo-1".to_string(),
+        diff_summary: "2 个文件 +48 −6".to_string(),
+        can_merge: true,
     }]
 }
 
@@ -294,6 +303,9 @@ pub fn board() -> Vec<BoardCardVm> {
         status: SessionStatus::Running,
         progress: 0.42,
         elapsed_label: "2 分 10 秒".to_string(),
+        current_tool: "apply_patch".to_string(),
+        tokens: 15_200,
+        recent: "正在改写 crates/app/src/session.rs".to_string(),
     }]
 }
 
@@ -321,6 +333,7 @@ pub fn tokens() -> TokenSummaryVm {
         total_output: 9_000,
         total_cache: 7_000,
         total_cost_usd: 1.23,
+        note: String::new(),
     }
 }
 
@@ -333,6 +346,9 @@ pub fn automations() -> Vec<AutomationVm> {
             cron: "0 9 * * 1-5".to_string(),
             enabled: true,
             last_status: "success".to_string(),
+            prompt: Some("跑完整回归并汇总失败用例".to_string()),
+            // 2025-12-08 01:00 UTC。
+            next_run_at: Some(1_765_155_600),
         },
         AutomationVm {
             id: "auto-2".to_string(),
@@ -340,6 +356,8 @@ pub fn automations() -> Vec<AutomationVm> {
             cron: "0 2 * * *".to_string(),
             enabled: false,
             last_status: "failure".to_string(),
+            prompt: None,
+            next_run_at: None,
         },
     ]
 }

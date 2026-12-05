@@ -59,6 +59,38 @@ pub(crate) fn format_cost(value: f64) -> String {
     format!("${value:.2}")
 }
 
+/// 把 Unix 秒格式化成 `YYYY-MM-DD HH:MM`（UTC）。
+///
+/// 纯整数运算：**不读系统时钟**，也不猜时区。daemon 送来的是 Unix 秒，展示层
+/// 只把它翻成可读的绝对时刻，并显式标注 UTC —— 把 UTC 当本地时间渲染，会让
+/// 「下次运行」在用户眼里永远差几个小时。
+pub(crate) fn format_unix_minute(seconds: i64) -> String {
+    const SECONDS_PER_DAY: i64 = 86_400;
+    let days = seconds.div_euclid(SECONDS_PER_DAY);
+    let rest = seconds.rem_euclid(SECONDS_PER_DAY);
+    let (year, month, day) = civil_from_days(days);
+    let hour = rest / 3_600;
+    let minute = (rest % 3_600) / 60;
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}（UTC）")
+}
+
+/// 「自 1970-01-01 起的天数」→ 公历年月日（Howard Hinnant 的 `civil_from_days`）。
+///
+/// 只用整数除法与取余，没有闰年表也没有查表数组；对负数（1970 年之前）同样成立。
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { year + 1 } else { year };
+    (year, month as u32, day as u32)
+}
+
 /// 百分比（0..=100 的入参按四舍五入取整），用于卡片上的进度文案。
 pub(crate) fn format_percent(ratio: f32) -> String {
     if !ratio.is_finite() {
@@ -94,6 +126,19 @@ mod tests {
         let text = "一二三四五";
         assert_eq!(truncate_chars(text, 3), "一二…");
         assert_eq!(truncate_chars("abc", 3), "abc");
+    }
+
+    #[test]
+    fn unix_seconds_become_a_readable_utc_stamp() {
+        assert_eq!(format_unix_minute(0), "1970-01-01 00:00（UTC）");
+        // 2025-12-05 09:20 UTC（与 `date -u -r 1764926400` 对齐）。
+        assert_eq!(format_unix_minute(1_764_926_400), "2025-12-05 09:20（UTC）");
+        // 跨年：2030-01-01 00:00 UTC。
+        assert_eq!(format_unix_minute(1_893_456_000), "2030-01-01 00:00（UTC）");
+        // 闰日：2024-02-29 12:00 UTC。
+        assert_eq!(format_unix_minute(1_709_208_000), "2024-02-29 12:00（UTC）");
+        // 1970 年之前也要落在合法日期上，而不是回落成 1970。
+        assert_eq!(format_unix_minute(-1), "1969-12-31 23:59（UTC）");
     }
 
     #[test]

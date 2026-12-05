@@ -267,6 +267,7 @@ mod tests {
             status: SessionStatus::Running,
             progress,
             elapsed_label: "1 秒".to_string(),
+            ..BoardCardVm::default()
         }
     }
 

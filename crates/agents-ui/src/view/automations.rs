@@ -1,10 +1,13 @@
-//! 自动化页：Cron 任务列表 + 新建/编辑模态。
+//! 自动化页：Cron 任务列表 + 新建/编辑模态 + 运行历史。
 //!
 //! 宿主 `Table` 的单元格只能是字符串，放不下按钮；所以页面拆成两段同一份数据：
-//! 上面一张 `Table` 给「名称 / Cron / 启用 / 上次状态」的横向对照，下面一行行
-//! 「立即运行 / 编辑 / 删除」给操作。两段都按**下标**取自动化，id 前缀相同
-//! （`automations-run-0` 与 `automations-edit-0` 指向同一条），不会出现
-//! 「表格第二行、按钮却作用在第一条」这种错位。
+//! 上面一张 `Table` 给「名称 / Cron / 启用 / 上次状态 / 下次运行」的横向对照，
+//! 下面一行行「立即运行 / 历史 / 编辑 / 删除」给操作。两段都按**下标**取自动化，
+//! id 前缀相同（`automations-run-0` 与 `automations-edit-0` 指向同一条），不会
+//! 出现「表格第二行、按钮却作用在第一条」这种错位。
+//!
+//! 运行历史是另一个弹窗：它按 `automation_id` 存，`RefreshAutomationHistory` 只
+//! 拉一条的记录，不重发整张自动化列表。
 
 use agents_protocol::{ButtonStyle, ColorToken, ControlSize, Spacing, ViewNode};
 
@@ -83,6 +86,11 @@ impl AgentsView {
                     &indexed(AUTOMATIONS_RUN_PREFIX, index),
                     "立即运行",
                     Some("play"),
+                ),
+                small_button(
+                    &indexed(AUTOMATIONS_HISTORY_PREFIX, index),
+                    "历史",
+                    Some("history"),
                 ),
                 small_button(
                     &indexed(AUTOMATIONS_EDIT_PREFIX, index),
@@ -213,6 +221,7 @@ fn automation_table(automations: &[AutomationVm]) -> ViewNode {
         "Cron".to_string(),
         "启用".to_string(),
         "上次状态".to_string(),
+        "下次运行".to_string(),
     ];
     let rows: Vec<Vec<String>> = automations
         .iter()
@@ -231,8 +240,83 @@ fn automation_table(automations: &[AutomationVm]) -> ViewNode {
                 } else {
                     status_label(&automation.last_status)
                 },
+                next_run_label(automation),
             ]
         })
         .collect();
     ViewNode::Table { headers, rows }
+}
+
+/// 「下次运行」列：停用的自动化不会跑，直接说明，而不是显示一个过去的时刻。
+fn next_run_label(automation: &AutomationVm) -> String {
+    if !automation.enabled {
+        return "已停用".to_string();
+    }
+    match automation.next_run_at {
+        Some(at) => crate::text::format_unix_minute(at),
+        None => "—".to_string(),
+    }
+}
+
+impl AgentsView {
+    /// 自动化运行历史（弹窗）。
+    pub(crate) fn build_automation_history_modal(&self) -> ViewNode {
+        let automation_id = self.automation_history_open.clone().unwrap_or_default();
+        let name = self
+            .automations
+            .iter()
+            .find(|automation| automation.id == automation_id)
+            .map(|automation| automation.name.clone())
+            .unwrap_or_default();
+        let runs = self
+            .automation_history
+            .get(&automation_id)
+            .cloned()
+            .unwrap_or_default();
+
+        let body = if runs.is_empty() {
+            empty(
+                "还没有运行记录",
+                "点「立即运行」或等到下一次触发后，这里会出现历史",
+            )
+        } else {
+            let headers = vec![
+                "开始时间".to_string(),
+                "状态".to_string(),
+                "摘要".to_string(),
+            ];
+            let rows: Vec<Vec<String>> = runs
+                .iter()
+                .take(MAX_AUTOMATION_RUNS)
+                .map(|run| {
+                    vec![
+                        crate::text::format_unix_minute(run.started_at),
+                        status_label(&run.status),
+                        crate::text::truncate_chars(&run.summary, 200),
+                    ]
+                })
+                .collect();
+            ViewNode::Table { headers, rows }
+        };
+
+        ViewNode::Modal {
+            id: MODAL_AUTOMATION_HISTORY.to_string(),
+            open: true,
+            title: if name.trim().is_empty() {
+                "运行历史".to_string()
+            } else {
+                format!("运行历史 · {}", crate::text::truncate_chars(&name, 40))
+            },
+            child: Box::new(vstack_gap(
+                Spacing::Sm,
+                vec![
+                    body,
+                    hstack(vec![
+                        ViewNode::Spacer,
+                        small_button(AUTOMATION_HISTORY_CLOSE, "关闭", Some("x")),
+                    ]),
+                ],
+            )),
+        }
+    }
 }

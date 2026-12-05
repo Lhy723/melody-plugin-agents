@@ -192,8 +192,37 @@ struct BrowserConfirmation {
     description: String,
 }
 
+/// 一个终端 pane 的运行状态。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct TerminalRunState {
+    /// 前台是否有进程。
+    running: bool,
+    /// 上一条命令的退出码。
+    exit_code: Option<i32>,
+}
+
+/// 一次自动化最多展示多少条历史。
+const MAX_AUTOMATION_RUNS: usize = 50;
+
+/// 自定义 Agent 列表的展示上限。
+const MAX_CUSTOM_AGENTS: usize = 48;
+
+/// 文件标签的展示上限（再多就翻不动了）。
+const MAX_FILE_TABS: usize = 24;
+
+/// 分栏比例的合法区间（与 [`AgentsView::on_split`] 的夹取一致）。
+fn valid_ratio(ratio: f64) -> Option<f32> {
+    if !ratio.is_finite() || !(0.05..=0.95).contains(&ratio) {
+        return None;
+    }
+    Some(ratio as f32)
+}
+
 /// 底部终端默认占比。
 const DEFAULT_BOTTOM_RATIO: f32 = 0.28;
+
+/// 插件私有设置键：看板列数（daemon 写进 `settings.json` 并在启动时送回来）。
+const BOARD_COLUMNS_SETTING: &str = "board_columns";
 /// 右抽屉默认占比（第一侧占比，即中间区占 72%）。
 const DEFAULT_RIGHT_RATIO: f32 = 0.72;
 
@@ -304,21 +333,23 @@ impl RightTab {
     }
 }
 
-/// 设置页的五个分区。
+/// 设置页的六个分区。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SettingsTab {
     General,
     Skills,
     Mcp,
+    Agents,
     Automations,
     Sync,
 }
 
 impl SettingsTab {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::General,
         Self::Skills,
         Self::Mcp,
+        Self::Agents,
         Self::Automations,
         Self::Sync,
     ];
@@ -328,6 +359,7 @@ impl SettingsTab {
             Self::General => "settings-tab-general",
             Self::Skills => "settings-tab-skills",
             Self::Mcp => "settings-tab-mcp",
+            Self::Agents => "settings-tab-agents",
             Self::Automations => "settings-tab-automations",
             Self::Sync => "settings-tab-sync",
         }
@@ -338,6 +370,7 @@ impl SettingsTab {
             Self::General => "通用",
             Self::Skills => "技能",
             Self::Mcp => "MCP",
+            Self::Agents => "Agent 管理",
             Self::Automations => "自动化",
             Self::Sync => "同步",
         }
@@ -553,6 +586,7 @@ pub struct AgentsView {
     terminals: Vec<TerminalPaneVm>,
     active_terminal: Option<String>,
     terminal_bytes: u64,
+    terminal_state: BTreeMap<String, TerminalRunState>,
 
     // —— 文件与差异 ——
     file_tree: Vec<agents_protocol::TreeNode>,
@@ -562,6 +596,10 @@ pub struct AgentsView {
     file_filter: String,
     open_file: Option<OpenFileVm>,
     file_loading: bool,
+    file_tabs: Vec<FileTabVm>,
+    active_file_tab: Option<String>,
+    /// 当前标签列表是按哪个工作区恢复出来的（`None` 表示还没恢复过）。
+    tabs_workspace: Option<String>,
     diff: Option<DiffVm>,
     diff_mode: DiffMode,
 
@@ -572,6 +610,14 @@ pub struct AgentsView {
     checks: Vec<CheckVm>,
     issue_select: Option<u64>,
     pull_select: Option<u64>,
+    repo_filter_state: String,
+    repo_filter_query: String,
+    branches: Vec<BranchVm>,
+    branch_current: String,
+    branch_selected: String,
+    branch_name: String,
+    merge_open: bool,
+    merge_method: String,
 
     // —— 看板 / 统计 ——
     todos: Vec<TodoVm>,
@@ -579,6 +625,7 @@ pub struct AgentsView {
     todo_prompt: String,
     todo_agent: String,
     board: Vec<BoardCardVm>,
+    board_columns: u8,
     tokens: TokenSummaryVm,
     usage_today: UsageToday,
 
@@ -590,12 +637,22 @@ pub struct AgentsView {
     skill_agent: String,
     mcp_spec: String,
     backup_path: String,
+    restore_path: String,
+    restore_confirm: bool,
+    restore_result: Option<(String, String)>,
+    custom_agents: Vec<CustomAgentVm>,
+    custom_agent_name: String,
+    custom_agent_command: String,
+    custom_agent_args: String,
+    custom_agent_env: String,
     local_server: bool,
     sync_config: String,
     sync_configs: Vec<ViewSelectOption>,
 
     // —— 自动化 / 仓库 / 预览 / 浏览器 / 委托 ——
     automation_modal: AutomationDraft,
+    automation_history: BTreeMap<String, Vec<AutomationRunVm>>,
+    automation_history_open: Option<String>,
     repo_connections: Vec<RepoConnectionVm>,
     repo_form: RepoForm,
     repo_test: Option<RepoTestResult>,
@@ -686,6 +743,7 @@ impl AgentsView {
             terminals: Vec::new(),
             active_terminal: None,
             terminal_bytes: 0,
+            terminal_state: BTreeMap::new(),
 
             file_tree: Vec::new(),
             file_paths: BTreeMap::new(),
@@ -694,6 +752,9 @@ impl AgentsView {
             file_filter: String::new(),
             open_file: None,
             file_loading: false,
+            file_tabs: Vec::new(),
+            active_file_tab: None,
+            tabs_workspace: None,
             diff: None,
             diff_mode: DiffMode::Unified,
 
@@ -703,12 +764,21 @@ impl AgentsView {
             checks: Vec::new(),
             issue_select: None,
             pull_select: None,
+            repo_filter_state: DEFAULT_REPO_FILTER.to_string(),
+            repo_filter_query: String::new(),
+            branches: Vec::new(),
+            branch_current: String::new(),
+            branch_selected: String::new(),
+            branch_name: String::new(),
+            merge_open: false,
+            merge_method: DEFAULT_MERGE_METHOD.to_string(),
 
             todos: Vec::new(),
             todo_title: String::new(),
             todo_prompt: String::new(),
             todo_agent: DEFAULT_AGENT.to_string(),
             board: Vec::new(),
+            board_columns: DEFAULT_BOARD_COLUMNS,
             tokens: TokenSummaryVm::default(),
             usage_today: UsageToday::default(),
 
@@ -719,11 +789,21 @@ impl AgentsView {
             skill_agent: DEFAULT_AGENT.to_string(),
             mcp_spec: String::new(),
             backup_path: String::new(),
+            restore_path: String::new(),
+            restore_confirm: false,
+            restore_result: None,
+            custom_agents: Vec::new(),
+            custom_agent_name: String::new(),
+            custom_agent_command: String::new(),
+            custom_agent_args: String::new(),
+            custom_agent_env: String::new(),
             local_server: false,
             sync_config: DEFAULT_SYNC_CONFIG.to_string(),
             sync_configs: default_sync_configs(),
 
             automation_modal: AutomationDraft::default(),
+            automation_history: BTreeMap::new(),
+            automation_history_open: None,
             repo_connections: Vec::new(),
             repo_form: RepoForm::default(),
             repo_test: None,
@@ -765,6 +845,16 @@ impl AgentsView {
     /// 如果用户正在设置页里改东西（草稿脏），保留草稿，避免用户的输入被一次
     /// 无关的外部刷新冲掉。
     pub fn apply_settings(&mut self, settings: SettingsValues) {
+        // 看板列数是插件私有设置（不在宿主 Schema 里），由 daemon 从
+        // `settings.json` 读回后随快照一起送进来；没有这个键就保持当前值。
+        if let Some(columns) = settings
+            .get(crate::view::BOARD_COLUMNS_SETTING)
+            .and_then(|value| value.as_number())
+        {
+            if columns.is_finite() {
+                self.board_columns = columns.round().clamp(2.0, 4.0) as u8;
+            }
+        }
         self.settings = settings;
         if !self.settings_dirty {
             self.draft = SettingsDraft::new(&self.schema, &self.settings);
@@ -1240,12 +1330,108 @@ impl AgentsView {
                 }
             }
             REPO_MERGE_PR => {
+                // 合并是不可逆的：先弹确认，用户在弹窗里选完合并方式再真正提交。
+                if self.repo_connection.is_some() && self.pull_select.is_some() {
+                    self.merge_open = true;
+                }
+            }
+            REPO_MERGE_CONFIRM => {
                 if let (Some(connection_id), Some(number)) =
                     (self.repo_connection.clone(), self.pull_select)
                 {
                     effects.push(Effect::MergePullRequest {
                         connection_id,
                         number,
+                        method: self.merge_method.clone(),
+                    });
+                    self.merge_open = false;
+                }
+            }
+            REPO_MERGE_CANCEL => self.merge_open = false,
+            REPO_BRANCH_CREATE => {
+                let name = self.branch_name.trim().to_string();
+                if !name.is_empty() {
+                    effects.push(Effect::CreateBranch { name });
+                    self.branch_name.clear();
+                }
+            }
+            REPO_BRANCH_CHECKOUT => {
+                if !self.branch_selected.is_empty() && self.branch_selected != self.branch_current {
+                    effects.push(Effect::CheckoutBranch {
+                        name: self.branch_selected.clone(),
+                    });
+                }
+            }
+            REPO_BRANCH_DELETE => {
+                if !self.branch_selected.is_empty() && self.branch_selected != self.branch_current {
+                    effects.push(Effect::DeleteBranch {
+                        name: self.branch_selected.clone(),
+                    });
+                }
+            }
+            AUTOMATION_HISTORY_CLOSE => self.automation_history_open = None,
+            SYNC_RESTORE_OPEN => {
+                if !self.restore_path.trim().is_empty() {
+                    self.restore_confirm = true;
+                }
+            }
+            RESTORE_CONFIRM => {
+                let path = self.restore_path.trim().to_string();
+                if !path.is_empty() {
+                    effects.push(Effect::RestoreBackup { path });
+                    self.restore_confirm = false;
+                }
+            }
+            RESTORE_CANCEL => self.restore_confirm = false,
+            CUSTOM_AGENT_CREATE => {
+                let name = self.custom_agent_name.trim().to_string();
+                let command = self.custom_agent_command.trim().to_string();
+                if !name.is_empty() && !command.is_empty() {
+                    effects.push(Effect::CreateCustomAgent {
+                        name,
+                        command,
+                        args: self.custom_agent_args.trim().to_string(),
+                        env: self.custom_agent_env.trim().to_string(),
+                    });
+                    self.custom_agent_name.clear();
+                    self.custom_agent_command.clear();
+                    self.custom_agent_args.clear();
+                    self.custom_agent_env.clear();
+                }
+            }
+            OFFICE_OPEN_SYSTEM => {
+                let path = self
+                    .office
+                    .as_ref()
+                    .map(|preview| preview.path.clone())
+                    .filter(|path| !path.trim().is_empty())
+                    .or_else(|| Some(self.office_path.trim().to_string()))
+                    .filter(|path| !path.is_empty());
+                if let Some(path) = path {
+                    effects.push(Effect::OpenWithSystem { path });
+                }
+            }
+            CONV_DELEGATION_STEER_SEND => {
+                // 对话页的委托条与委托页共用同一份草稿（按 task_id 存），
+                // 因此这里只要找到「当前活动的那一条」就能取到文本。
+                if let Some(delegation) = self.active_delegation().cloned() {
+                    let text = self
+                        .delegation_steer
+                        .get(&delegation.task_id)
+                        .map(|text| text.trim().to_string())
+                        .unwrap_or_default();
+                    if !text.is_empty() {
+                        effects.push(Effect::SteerDelegation {
+                            task_id: delegation.task_id.clone(),
+                            text,
+                        });
+                    }
+                }
+            }
+            CONV_DELEGATION_CANCEL => {
+                if let Some(delegation) = self.active_delegation().cloned() {
+                    effects.push(Effect::CancelDelegation {
+                        task_id: delegation.task_id.clone(),
                     });
                 }
             }
@@ -1562,6 +1748,58 @@ impl AgentsView {
             }
             return;
         }
+        // 「关闭标签」的前缀比「标签」长，必须先匹配，否则 `file-tab-close-0`
+        // 会被当成编号 `close-0` 的普通标签，解析失败后静默丢掉。
+        if let Some(rest) = id.strip_prefix(FILE_TAB_CLOSE_PREFIX) {
+            let index = parse_index(rest);
+            if let Some(tab) = self.file_tabs.get(index).cloned() {
+                self.close_file_tab(&tab.path, effects);
+            }
+            return;
+        }
+        if let Some(rest) = id.strip_prefix(FILE_TAB_PREFIX) {
+            let index = parse_index(rest);
+            if let Some(tab) = self.file_tabs.get(index).cloned() {
+                self.active_file_tab = Some(tab.path.clone());
+                effects.push(Effect::ActivateFileTab { path: tab.path });
+            }
+            return;
+        }
+        if let Some(rest) = id.strip_prefix(BOARD_TODO_DISCARD_PREFIX) {
+            if let Some(todo_id) = self.todo_id_at(rest) {
+                effects.push(Effect::DiscardTodo { id: todo_id });
+            }
+            return;
+        }
+        if let Some(rest) = id.strip_prefix(AUTOMATIONS_HISTORY_PREFIX) {
+            let index = parse_index(rest);
+            if let Some(automation) = self.automations.get(index) {
+                let id = automation.id.clone();
+                self.automation_history_open = Some(id.clone());
+                effects.push(Effect::RefreshAutomationHistory { id });
+            }
+            return;
+        }
+        if let Some(rest) = id.strip_prefix(CUSTOM_AGENT_TEST_PREFIX) {
+            if let Some(agent) = self.custom_agents.get(parse_index(rest)) {
+                effects.push(Effect::TestCustomAgent {
+                    id: agent.id.clone(),
+                });
+            }
+            return;
+        }
+        if let Some(rest) = id.strip_prefix(CUSTOM_AGENT_REMOVE_PREFIX) {
+            let index = parse_index(rest);
+            if let Some(agent) = self.custom_agents.get(index) {
+                // 内置预设不能删：按钮本身是禁用的，这里再挡一次过期事件。
+                if !agent.builtin {
+                    effects.push(Effect::RemoveCustomAgent {
+                        id: agent.id.clone(),
+                    });
+                }
+            }
+            return;
+        }
         if let Some(rest) = id.strip_prefix(CONV_TAG_REMOVE_PREFIX) {
             if let Ok(index) = rest.parse::<usize>() {
                 if let Some(tag) = self.active_session_tags().get(index).cloned() {
@@ -1591,8 +1829,18 @@ impl AgentsView {
             return;
         }
         if let Some(rest) = id.strip_prefix(BOARD_TODO_MERGE_PREFIX) {
-            if let Some(todo_id) = self.todo_id_at(rest) {
-                effects.push(Effect::MergeTodo { id: todo_id });
+            let index = parse_index(rest);
+            // 按钮在 `can_merge == false` 时是禁用的；这里再挡一次，过期事件
+            // 不能绕过「还没审查就不能合并」这条规则。
+            let mergeable = self
+                .todos
+                .get(index)
+                .map(|todo| todo.can_merge)
+                .unwrap_or(false);
+            if mergeable {
+                if let Some(todo_id) = self.todo_id_at(rest) {
+                    effects.push(Effect::MergeTodo { id: todo_id });
+                }
             }
             return;
         }
@@ -1641,14 +1889,14 @@ impl AgentsView {
         if let Some(rest) = id.strip_prefix(AUTOMATIONS_EDIT_PREFIX) {
             let index = parse_index(rest);
             if let Some(automation) = self.automations.get(index) {
-                // `AutomationVm` 只有名称 / Cron / 启用 / 上次状态，没有提示词与
-                // 工作区；编辑时先把能填的填上，提示词留空表示「不改」。
+                // 名称 / Cron / 启用 / 提示词都回填；工作区不在 VM 里（自动化建好
+                // 就绑定了工作区），用当前工作区兜底，用户不动它就不会改。
                 self.automation_modal = AutomationDraft {
                     open: true,
                     id: Some(automation.id.clone()),
                     name: automation.name.clone(),
                     cron: automation.cron.clone(),
-                    prompt: String::new(),
+                    prompt: automation.prompt.clone().unwrap_or_default(),
                     workspace_id: self.default_workspace_id(),
                     enabled: automation.enabled,
                 };
@@ -1762,6 +2010,24 @@ impl AgentsView {
             BOARD_TODO_TITLE => self.todo_title = value,
             SKILLS_NAME => self.skill_name = value,
             SYNC_BACKUP_PATH => self.backup_path = value,
+            SYNC_RESTORE_PATH => self.restore_path = value,
+            CUSTOM_AGENT_NAME => self.custom_agent_name = value,
+            CUSTOM_AGENT_COMMAND => self.custom_agent_command = value,
+            CUSTOM_AGENT_ARGS => self.custom_agent_args = value,
+            CUSTOM_AGENT_ENV => self.custom_agent_env = value,
+            REPO_BRANCH_INPUT => self.branch_name = value,
+            REPO_FILTER_QUERY => {
+                self.repo_filter_query = value;
+                // 过滤条件一变，之前选中的编号可能被筛掉；不重算的话「转待办 /
+                // 合并」会作用在一行已经看不见的记录上。
+                self.sync_issue_select();
+                self.sync_pull_select();
+            }
+            CONV_DELEGATION_STEER => {
+                if let Some(task_id) = self.active_delegation().map(|item| item.task_id.clone()) {
+                    self.delegation_steer.insert(task_id, value);
+                }
+            }
             ISSUE_TITLE => self.issue.title = value,
             RIGHT_FILE_FILTER => self.file_filter = value,
             COMPOSER => self.composer.draft = value,
@@ -1871,6 +2137,11 @@ impl AgentsView {
                 self.active_workspace = Some(value.to_string());
                 self.reconcile_session();
                 self.messages_loading = self.active_session.is_some();
+                // 切工作区就恢复那个工作区保存的分栏比例与文件标签：不等 daemon
+                // 回推 `Workspaces`，否则用户会先看到上一个工作区的版式闪一下。
+                self.restore_layout_ratios();
+                self.restore_file_tabs();
+                self.full_render_required.set(true);
                 effects.push(Effect::SelectWorkspace {
                     id: value.to_string(),
                 });
@@ -1891,6 +2162,32 @@ impl AgentsView {
             SKILLS_AGENT => self.skill_agent = value.to_string(),
             REPO_ISSUE_SELECT => self.issue_select = value.parse::<u64>().ok(),
             REPO_PR_SELECT => self.pull_select = value.parse::<u64>().ok(),
+            REPO_FILTER_STATE => {
+                self.repo_filter_state = value.to_string();
+                self.sync_issue_select();
+                self.sync_pull_select();
+            }
+            REPO_BRANCH_SELECT => self.branch_selected = value.to_string(),
+            REPO_MERGE_METHOD => self.merge_method = value.to_string(),
+            BOARD_COLUMNS_SELECT => {
+                // 只接受 2 / 3 / 4：下拉值是字符串，脏值直接忽略而不是把 Grid
+                // 拼成一个宿主会拒掉的列数。
+                if let Ok(columns) = value.parse::<u8>() {
+                    if (2..=4).contains(&columns) {
+                        self.board_columns = columns;
+                        effects.push(Effect::SetBoardColumns { columns });
+                    }
+                }
+            }
+            OFFICE_SHEET => {
+                if let Some(preview) = self.office.as_mut() {
+                    preview.active_sheet = value.to_string();
+                    effects.push(Effect::PreviewOfficeSheet {
+                        path: preview.path.clone(),
+                        sheet: value.to_string(),
+                    });
+                }
+            }
             SYNC_CONFIG => self.sync_config = value.to_string(),
             AUTOMATIONS_WORKSPACE => self.automation_modal.workspace_id = value.to_string(),
             REPO_CONNECT_PROVIDER => {
@@ -1938,7 +2235,13 @@ impl AgentsView {
                 self.file_selected = Some(node_id.to_string());
                 if let Some(path) = self.file_paths.get(node_id) {
                     self.file_loading = true;
+                    let path = path.clone();
+                    // 先登记标签再读内容：读文件是 daemon 的活，标签是「用户刚
+                    // 点了哪个文件」这件事本身，立刻生效才不会出现点完毫无反应。
+                    self.ensure_file_tab(&path, false);
+                    self.active_file_tab = Some(path.clone());
                     effects.push(Effect::OpenFile { path: path.clone() });
+                    effects.push(Effect::OpenFileTab { path });
                 }
             }
             _ => {}
@@ -1995,6 +2298,9 @@ impl AgentsView {
                 effects.push(Effect::CloseSettings);
             }
             MODAL_AUTOMATION => self.automation_modal = AutomationDraft::default(),
+            MODAL_AUTOMATION_HISTORY => self.automation_history_open = None,
+            MODAL_MERGE_PR => self.merge_open = false,
+            MODAL_RESTORE_BACKUP => self.restore_confirm = false,
             MODAL_DELEGATION => self.delegation_modal = DelegationDraft::default(),
             MODAL_SCAFFOLD => self.scaffold = ScaffoldDraft::default(),
             MODAL_IMPORT_HISTORY => self.import = ImportDraft::default(),
@@ -2120,11 +2426,18 @@ impl AgentsView {
             ViewUpdate::Workspaces { workspaces } => {
                 self.workspaces = dedupe_workspaces(workspaces);
                 self.reconcile_workspace();
+                // 版式跟着工作区走：比例每次都按数据库里的那一份恢复（它就是
+                // 真源，拖拽后 daemon 会写回来再推一次），标签只在**切换工作区**
+                // 时重建 —— 否则用户刚关掉一个标签，下一次工作区刷新又把它拉回来。
+                self.restore_layout_ratios();
+                self.restore_file_tabs();
                 self.full_render_required.set(true);
             }
             ViewUpdate::WorkspaceRemoved { id } => {
                 self.workspaces.retain(|workspace| workspace.id != id);
                 self.reconcile_workspace();
+                self.restore_layout_ratios();
+                self.restore_file_tabs();
                 self.full_render_required.set(true);
             }
             ViewUpdate::Sessions { sessions } => {
@@ -2391,6 +2704,9 @@ impl AgentsView {
                 }
             }
             ViewUpdate::FileContent { file } => {
+                // 内容到达 = 这个文件现在「正被看着」：没有标签就补一个，有就切过去。
+                self.ensure_file_tab(&file.path, file.dirty);
+                self.active_file_tab = Some(file.path.clone());
                 self.open_file = Some(file);
                 self.file_loading = false;
                 self.replace_code_panes(&mut ops);
@@ -2401,7 +2717,95 @@ impl AgentsView {
                         file.dirty = false;
                     }
                 }
+                for tab in &mut self.file_tabs {
+                    if tab.path == path {
+                        tab.dirty = false;
+                    }
+                }
                 self.replace_code_panes(&mut ops);
+            }
+            ViewUpdate::FileTabs { tabs, active } => {
+                self.file_tabs = dedupe_file_tabs(tabs);
+                self.active_file_tab = active
+                    .filter(|path| self.file_tabs.iter().any(|tab| &tab.path == path))
+                    .or_else(|| self.file_tabs.first().map(|tab| tab.path.clone()));
+                // 标签条是结构变化（数量会变），增量补丁定位不到就整树重发。
+                self.full_render_required.set(true);
+            }
+            ViewUpdate::BranchList { items, current } => {
+                self.branches = items;
+                self.branch_current = current;
+                // 选中值必须落在列表里：当前分支还在就选它，否则选第一个。
+                let known = |name: &str| self.branches.iter().any(|branch| branch.name == name);
+                if !known(&self.branch_selected) {
+                    self.branch_selected = if known(&self.branch_current) {
+                        self.branch_current.clone()
+                    } else {
+                        self.branches
+                            .first()
+                            .map(|branch| branch.name.clone())
+                            .unwrap_or_default()
+                    };
+                }
+                if self.was_rendered(REPO_PAGE_BODY) {
+                    let body = self.build_repo_page_body();
+                    ops.push(ViewPatchOp::ReplaceNode {
+                        id: REPO_PAGE_BODY.to_string(),
+                        node: body,
+                    });
+                }
+            }
+            ViewUpdate::AutomationHistory {
+                automation_id,
+                runs,
+            } => {
+                let mut runs = runs;
+                if runs.len() > MAX_AUTOMATION_RUNS {
+                    runs.truncate(MAX_AUTOMATION_RUNS);
+                }
+                self.automation_history.insert(automation_id, runs);
+                if self.was_rendered(MODAL_AUTOMATION_HISTORY) {
+                    let modal = self.build_automation_history_modal();
+                    ops.push(ViewPatchOp::ReplaceNode {
+                        id: MODAL_AUTOMATION_HISTORY.to_string(),
+                        node: modal,
+                    });
+                }
+            }
+            ViewUpdate::CustomAgents { items } => {
+                self.custom_agents = dedupe_custom_agents(items);
+                self.replace_settings_body(&mut ops);
+            }
+            ViewUpdate::BackupRestored { path, message } => {
+                let summary = if message.trim().is_empty() {
+                    format!("已从 {path} 恢复")
+                } else {
+                    message
+                };
+                self.notices.push(NoticeVm {
+                    level: NoticeLevel::Success,
+                    title: "备份已恢复".to_string(),
+                    body: summary.clone(),
+                });
+                self.trim_notices();
+                self.restore_result = Some((path, summary));
+                self.replace_notices(&mut ops);
+                self.replace_settings_body(&mut ops);
+            }
+            ViewUpdate::TerminalStatus {
+                pane_id,
+                running,
+                exit_code,
+            } => {
+                self.terminal_state
+                    .insert(pane_id, TerminalRunState { running, exit_code });
+                if self.was_rendered(TERMINAL_REGION) {
+                    let region = self.build_terminal_region();
+                    ops.push(ViewPatchOp::ReplaceNode {
+                        id: TERMINAL_REGION.to_string(),
+                        node: region,
+                    });
+                }
             }
             ViewUpdate::DiffUpdated { diff } => {
                 self.diff = Some(diff);
@@ -2549,6 +2953,8 @@ impl AgentsView {
                 markdown,
                 rows,
                 note,
+                sheets,
+                active_sheet,
             } => {
                 self.office = Some(office::OfficePreviewState {
                     path: path.clone(),
@@ -2557,6 +2963,8 @@ impl AgentsView {
                     markdown,
                     rows,
                     note,
+                    sheets,
+                    active_sheet,
                 });
                 self.office_path = path;
                 if self.was_rendered(OFFICE_BODY) {
@@ -2969,6 +3377,9 @@ impl AgentsView {
 
     fn remove_terminal(&mut self, pane_id: &str) {
         self.terminals.retain(|pane| pane.pane_id != pane_id);
+        // pane 关掉之后它的运行状态不会再有更新，留着只会在同名 pane 重建时
+        // 冒充「上一次的退出码」。
+        self.terminal_state.remove(pane_id);
         if self.active_terminal.as_deref() == Some(pane_id) {
             self.active_terminal = self.terminals.first().map(|pane| pane.pane_id.clone());
         }
@@ -3033,24 +3444,188 @@ impl AgentsView {
         self.todos.get(parse_index(raw)).map(|todo| todo.id.clone())
     }
 
+    /// 下拉里真正可选的议题（已过状态 + 关键词筛选）。
+    ///
+    /// 筛选是**纯客户端**的：数据全在内存里，再发一次网络请求既慢又会让
+    /// 「刚刷出来的列表」在筛选时闪一下。
+    fn visible_issues(&self) -> Vec<IssueVm> {
+        self.issues
+            .iter()
+            .filter(|issue| self.filter_matches(&issue.state, &[&issue.title, &issue.assignee]))
+            .cloned()
+            .collect()
+    }
+
+    fn visible_pulls(&self) -> Vec<PullVm> {
+        self.pulls
+            .iter()
+            .filter(|pull| self.filter_matches(&pull.state, &[&pull.title, &pull.branch]))
+            .cloned()
+            .collect()
+    }
+
+    /// 状态 + 关键词是否命中当前筛选。
+    fn filter_matches(&self, state: &str, haystacks: &[&str]) -> bool {
+        let wanted = self.repo_filter_state.trim().to_ascii_lowercase();
+        if !wanted.is_empty() && wanted != "all" && state.trim().to_ascii_lowercase() != wanted {
+            return false;
+        }
+        let query = self.repo_filter_query.trim().to_ascii_lowercase();
+        if query.is_empty() {
+            return true;
+        }
+        haystacks
+            .iter()
+            .any(|text| text.to_ascii_lowercase().contains(&query))
+    }
+
     fn sync_issue_select(&mut self) {
+        let visible = self.visible_issues();
         let valid = self
             .issue_select
-            .map(|number| self.issues.iter().any(|issue| issue.number == number))
+            .map(|number| visible.iter().any(|issue| issue.number == number))
             .unwrap_or(false);
         if !valid {
-            self.issue_select = self.issues.first().map(|issue| issue.number);
+            self.issue_select = visible.first().map(|issue| issue.number);
         }
     }
 
     fn sync_pull_select(&mut self) {
+        let visible = self.visible_pulls();
         let valid = self
             .pull_select
-            .map(|number| self.pulls.iter().any(|pull| pull.number == number))
+            .map(|number| visible.iter().any(|pull| pull.number == number))
             .unwrap_or(false);
         if !valid {
-            self.pull_select = self.pulls.first().map(|pull| pull.number);
+            self.pull_select = visible.first().map(|pull| pull.number);
         }
+    }
+
+    /// 当前「活动」的委托：先找运行中的，其次排队中的。
+    ///
+    /// 对话页只挂一条委托条 —— 把 N 条全铺在输入框上方会把输入区顶出屏幕，
+    /// 完整列表仍在「委托」标签页里。
+    fn active_delegation(&self) -> Option<&DelegationVm> {
+        self.delegations.iter().find(|delegation| {
+            let status = delegation.status.trim().to_ascii_lowercase();
+            status == "running" || status == "queued" || status == "pending"
+        })
+    }
+
+    /// 把数据库里的分栏比例恢复成当前布局。
+    ///
+    /// 0.0 / 越界值表示「这一列还没写过」，保持当前值不动 —— 老数据没有这两列，
+    /// 不能因为反序列化出 0 就把分栏压成一条线。
+    fn restore_layout_ratios(&mut self) {
+        let Some(workspace) = self
+            .active_workspace
+            .as_ref()
+            .and_then(|id| self.workspaces.iter().find(|workspace| &workspace.id == id))
+        else {
+            return;
+        };
+        if let Some(ratio) = valid_ratio(workspace.split_ratio) {
+            self.right_ratio = ratio;
+        }
+        if let Some(ratio) = valid_ratio(workspace.bottom_ratio) {
+            self.bottom_ratio = ratio;
+        }
+    }
+
+    /// 切换工作区后按 `open_tabs` 重建文件标签。
+    ///
+    /// 只在工作区真的换了时重建（[`AgentsView::tabs_workspace`] 记住上一次恢复
+    /// 的是谁），否则用户刚关掉一个标签，下一次工作区刷新又把它拉回来。
+    fn restore_file_tabs(&mut self) {
+        let Some(workspace_id) = self.active_workspace.clone() else {
+            self.file_tabs.clear();
+            self.active_file_tab = None;
+            self.open_file = None;
+            self.tabs_workspace = None;
+            return;
+        };
+        if self.tabs_workspace.as_deref() == Some(workspace_id.as_str()) {
+            return;
+        }
+        let paths = self
+            .workspaces
+            .iter()
+            .find(|workspace| workspace.id == workspace_id)
+            .map(|workspace| workspace.open_tabs.clone())
+            .unwrap_or_default();
+
+        // 文件树还没到（`file_paths` 为空）时无法判断「文件是否存在」，
+        // 这时全部照收，不要把每一个标签都标成缺失。
+        let known: BTreeSet<String> = self.file_paths.values().cloned().collect();
+        let mut missing: Vec<String> = Vec::new();
+        let mut tabs: Vec<FileTabVm> = Vec::new();
+        for path in paths {
+            if !known.is_empty() && !known.contains(&path) {
+                missing.push(path);
+                continue;
+            }
+            tabs.push(FileTabVm {
+                title: file_name(&path),
+                dirty: false,
+                path,
+            });
+        }
+        self.file_tabs = dedupe_file_tabs(tabs);
+        self.active_file_tab = self.file_tabs.first().map(|tab| tab.path.clone());
+        if self.file_tabs.is_empty() {
+            self.open_file = None;
+        }
+        self.tabs_workspace = Some(workspace_id);
+        if !missing.is_empty() {
+            let shown: Vec<String> = missing.iter().take(3).map(|path| file_name(path)).collect();
+            self.notices.push(NoticeVm {
+                level: NoticeLevel::Warning,
+                title: "部分标签未能恢复".to_string(),
+                body: format!("{} 个文件已不在工作区：{}", missing.len(), shown.join("、")),
+            });
+            self.trim_notices();
+        }
+    }
+
+    /// 确保某个路径有标签（没有就追加），并把内容状态同步过去。
+    fn ensure_file_tab(&mut self, path: &str, dirty: bool) {
+        if let Some(tab) = self.file_tabs.iter_mut().find(|tab| tab.path == path) {
+            tab.dirty = dirty;
+            return;
+        }
+        if self.file_tabs.len() >= MAX_FILE_TABS {
+            self.file_tabs.remove(0);
+        }
+        self.file_tabs.push(FileTabVm {
+            path: path.to_string(),
+            title: file_name(path),
+            dirty,
+        });
+    }
+
+    /// 关闭一个文件标签；关掉最后一个时页面回到空态。
+    fn close_file_tab(&mut self, path: &str, effects: &mut Vec<Effect>) {
+        let Some(index) = self.file_tabs.iter().position(|tab| tab.path == path) else {
+            return;
+        };
+        self.file_tabs.remove(index);
+        effects.push(Effect::CloseFileTab {
+            path: path.to_string(),
+        });
+        if self.active_file_tab.as_deref() == Some(path) {
+            let next = self
+                .file_tabs
+                .get(index)
+                .or_else(|| self.file_tabs.last())
+                .map(|tab| tab.path.clone());
+            self.active_file_tab = next.clone();
+            match next {
+                // 内容要跟着切过去，否则页面上留着一份「已经关掉的标签」的正文。
+                Some(next) => effects.push(Effect::ActivateFileTab { path: next }),
+                None => self.open_file = None,
+            }
+        }
+        self.full_render_required.set(true);
     }
 
     // ───────────────────────────── 设置 ─────────────────────────────
@@ -3192,6 +3767,31 @@ fn dedupe_workspaces(workspaces: Vec<WorkspaceVm>) -> Vec<WorkspaceVm> {
     workspaces
         .into_iter()
         .filter(|workspace| seen.insert(workspace.id.clone()))
+        .collect()
+}
+
+/// 标签按路径去重（保留第一次出现），并裁到展示上限。
+///
+/// 同一个文件被打开两次在数据上不该发生，但一旦发生就会得到两个同路径的标签，
+/// 点击时前半截匹配到的永远是第一个 —— 关都关不掉。
+fn dedupe_file_tabs(tabs: Vec<FileTabVm>) -> Vec<FileTabVm> {
+    let mut seen = BTreeSet::new();
+    let mut kept: Vec<FileTabVm> = tabs
+        .into_iter()
+        .filter(|tab| !tab.path.trim().is_empty())
+        .filter(|tab| seen.insert(tab.path.clone()))
+        .collect();
+    if kept.len() > MAX_FILE_TABS {
+        kept.truncate(MAX_FILE_TABS);
+    }
+    kept
+}
+
+fn dedupe_custom_agents(items: Vec<CustomAgentVm>) -> Vec<CustomAgentVm> {
+    let mut seen = BTreeSet::new();
+    items
+        .into_iter()
+        .filter(|agent| seen.insert(agent.id.clone()))
         .collect()
 }
 

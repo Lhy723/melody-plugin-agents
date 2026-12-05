@@ -47,7 +47,12 @@ pub enum PageId {
 }
 
 /// 工作区。
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// 三个新增字段都是「上次退出时的界面形态」：两个分栏比例与打开的文件标签。
+/// 它们由 daemon 从 `workspaces` 表读出后一并推送，切换工作区时据此恢复版式。
+/// 老数据没有这三列，`serde(default)` 让旧 JSON 照常反序列化（0.0 / 空列表表示
+/// 「没有保存过」，恢复逻辑会跳过而不是把分栏压成 0）。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct WorkspaceVm {
     /// 工作区 id（数据库主键）。
     pub id: String,
@@ -58,6 +63,15 @@ pub struct WorkspaceVm {
     /// 默认 Agent id（新建会话时预选）。
     #[serde(default)]
     pub default_agent: String,
+    /// 上次退出时的水平分栏比例（中间区占比，0..1）。
+    #[serde(default)]
+    pub split_ratio: f64,
+    /// 上次退出时的底部终端占比（0..1）。
+    #[serde(default)]
+    pub bottom_ratio: f64,
+    /// 上次退出时打开的文件标签（路径列表，按打开顺序）。
+    #[serde(default)]
+    pub open_tabs: Vec<String>,
 }
 
 /// 会话状态。
@@ -481,6 +495,15 @@ pub struct TodoVm {
     /// worktree 路径。
     #[serde(default)]
     pub worktree_path: String,
+    /// 改动摘要（daemon 用 `git diff --stat` 折算好的一句话）。
+    #[serde(default)]
+    pub diff_summary: String,
+    /// 是否允许合并。
+    ///
+    /// 由 daemon 判定（只有 `review` 且门禁通过才是真），UI 不猜：猜错的代价是
+    /// 让一个还没审查的改动被一键合进主分支。
+    #[serde(default)]
+    pub can_merge: bool,
 }
 
 /// 看板上的一张会话卡片。
@@ -503,6 +526,15 @@ pub struct BoardCardVm {
     /// 耗时展示文案。
     #[serde(default)]
     pub elapsed_label: String,
+    /// 当前正在执行/最近一次执行的工具名。
+    #[serde(default)]
+    pub current_tool: String,
+    /// 本回合已消耗的 token。
+    #[serde(default)]
+    pub tokens: u64,
+    /// 最近一段输出（daemon 已裁成一行摘要）。
+    #[serde(default)]
+    pub recent: String,
 }
 
 /// 单日用量。
@@ -564,6 +596,12 @@ pub struct TokenSummaryVm {
     /// 总计成本。
     #[serde(default)]
     pub total_cost_usd: f64,
+    /// 一句补充说明（如「有 2 个模型未定价，成本按 0 计」）。
+    ///
+    /// 由 daemon 判定并给出：UI 不能靠 `total_cost_usd == 0.0` 反推「没花钱」，
+    /// 那既可能是真的用了免费模型，也可能是压根没有价格表。
+    #[serde(default)]
+    pub note: String,
 }
 
 /// 今日用量（侧栏卡片）。
@@ -629,6 +667,95 @@ pub struct AutomationVm {
     /// 上次运行结果。
     #[serde(default)]
     pub last_status: String,
+    /// 到点后交给 Agent 的提示词（编辑时回填）。
+    #[serde(default)]
+    pub prompt: Option<String>,
+    /// 下次运行时刻（Unix 秒，UTC）。
+    #[serde(default)]
+    pub next_run_at: Option<i64>,
+}
+
+/// 一个打开的文件标签。
+///
+/// 标签是「用户的工作现场」，与 [`OpenFileVm`] 分开：`open_file` 是当前正在看的
+/// 那一份内容，标签列表是顶上一排 chip。关掉一个标签不等于关掉文件，切换标签
+/// 才会触发一次 `ActivateFileTab` 去把内容换过来。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileTabVm {
+    /// 文件路径（标签的唯一键）。
+    pub path: String,
+    /// 展示标题（daemon 可以给更短的名字；为空时取路径的文件名）。
+    #[serde(default)]
+    pub title: String,
+    /// 是否有未保存改动。
+    #[serde(default)]
+    pub dirty: bool,
+}
+
+impl FileTabVm {
+    /// 标签上实际显示的短标题。
+    pub fn display_title(&self) -> String {
+        if self.title.trim().is_empty() {
+            file_name(&self.path)
+        } else {
+            self.title.clone()
+        }
+    }
+}
+
+/// 路径的文件名部分（没有分隔符时原样返回）。
+pub fn file_name(path: &str) -> String {
+    let trimmed = path.trim_end_matches(['/', '\\']);
+    match trimmed.rsplit(['/', '\\']).next() {
+        Some(name) if !name.is_empty() => name.to_string(),
+        _ => trimmed.to_string(),
+    }
+}
+
+/// 一个本地分支。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BranchVm {
+    /// 分支名。
+    pub name: String,
+    /// 是否是当前分支。
+    #[serde(default)]
+    pub current: bool,
+}
+
+/// 一次自动化的运行记录。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutomationRunVm {
+    /// 开始时刻（Unix 秒，UTC）。
+    #[serde(default)]
+    pub started_at: i64,
+    /// 结果（`success` / `failure` …，展示前过 [`status_label`]）。
+    #[serde(default)]
+    pub status: String,
+    /// 一句话摘要。
+    #[serde(default)]
+    pub summary: String,
+}
+
+/// 一个自定义 Agent（`builtin` 为真时是内置预设）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomAgentVm {
+    /// id。
+    pub id: String,
+    /// 展示名。
+    #[serde(default)]
+    pub name: String,
+    /// 启动命令。
+    #[serde(default)]
+    pub command: String,
+    /// 启动参数。
+    #[serde(default)]
+    pub args: String,
+    /// 追加的环境变量（`KEY=VALUE` 一行一条）。
+    #[serde(default)]
+    pub env: String,
+    /// 是否是内置预设（内置项只能测，不能改/删）。
+    #[serde(default)]
+    pub builtin: bool,
 }
 
 /// 一个可调试的浏览器标签页。
@@ -926,6 +1053,43 @@ pub fn diff_mode_options() -> Vec<ViewSelectOption> {
 pub fn search_scope_options() -> Vec<ViewSelectOption> {
     vec![option("session", "当前会话"), option("all", "全部")]
 }
+
+/// 看板列数选项（宿主 `Grid` 允许 1..=6，这里按可读性只给三档）。
+pub fn board_column_options() -> Vec<ViewSelectOption> {
+    vec![
+        option("2", "两列"),
+        option("3", "三列"),
+        option("4", "四列"),
+    ]
+}
+
+/// 默认看板列数。
+pub const DEFAULT_BOARD_COLUMNS: u8 = 3;
+
+/// 拉取请求的合并方式（值必须与 daemon 的 `merge` / `squash` / `rebase` 对齐）。
+pub fn merge_method_options() -> Vec<ViewSelectOption> {
+    vec![
+        option("merge", "合并提交"),
+        option("squash", "压缩为一个提交"),
+        option("rebase", "变基"),
+    ]
+}
+
+/// 默认合并方式。
+pub const DEFAULT_MERGE_METHOD: &str = "merge";
+
+/// 仓库筛选项（对议题与拉取请求共用一套词表）。
+pub fn repo_filter_options() -> Vec<ViewSelectOption> {
+    vec![
+        option("all", "全部"),
+        option("open", "打开"),
+        option("closed", "已关闭"),
+        option("merged", "已合并"),
+    ]
+}
+
+/// 默认仓库筛选。
+pub const DEFAULT_REPO_FILTER: &str = "all";
 
 #[cfg(test)]
 mod tests {

@@ -34,8 +34,73 @@ impl AgentsView {
         }
         children.push(self.build_message_area());
         children.push(self.build_approval_panel());
+        children.push(self.build_delegation_bar());
         children.push(self.build_composer());
         vstack(children)
+    }
+
+    /// 活动委托条：贴在输入框上方的一行「谁在替我干活、到哪了」。
+    ///
+    /// 委托出去之后用户往往还留在对话页，把进度藏进另一个标签等于让他来回切。
+    /// 没有活动委托时返回 `Spacer`（空时不渲染）。
+    pub(crate) fn build_delegation_bar(&self) -> ViewNode {
+        let Some(delegation) = self.active_delegation() else {
+            return ViewNode::Spacer;
+        };
+        let percent = delegation.percent.min(100);
+        let steer = self
+            .delegation_steer
+            .get(&delegation.task_id)
+            .cloned()
+            .unwrap_or_default();
+        let body = vstack_gap(
+            Spacing::Xs,
+            vec![
+                hstack_wrap(vec![
+                    badge(status_label(&delegation.status), ColorToken::Primary),
+                    ViewNode::Text {
+                        content: format!(
+                            "委托给 {}",
+                            crate::text::truncate_chars(&delegation.agent, 40)
+                        ),
+                        style: TextStyle {
+                            size: TextSize::Sm,
+                            weight: TextWeight::Medium,
+                            ..TextStyle::default()
+                        },
+                    },
+                    ViewNode::Spacer,
+                    muted_text(format!("{percent}%")),
+                    small_button(CONV_DELEGATION_CANCEL, "取消", Some("x")),
+                ]),
+                ViewNode::Progress {
+                    value: f32::from(percent) / 100.0,
+                    label: Some(crate::text::format_percent(f32::from(percent) / 100.0)),
+                },
+                muted_text(crate::text::truncate_chars(&delegation.message, 120)),
+                hstack_wrap(vec![
+                    ViewNode::Input {
+                        id: CONV_DELEGATION_STEER.to_string(),
+                        value: steer,
+                        label: None,
+                        placeholder: Some("追加引导".to_string()),
+                        secret: false,
+                    },
+                    small_button(CONV_DELEGATION_STEER_SEND, "引导", Some("hand")),
+                ]),
+            ],
+        );
+        // 只给一个淡淡的底，暗示它是「浮在上面的一层」而不是对话流的一部分。
+        ViewNode::Box {
+            id: Some(CONV_DELEGATION_BAR.to_string()),
+            padding: Spacing::Sm,
+            radius: RadiusToken::Sm,
+            background: Some(ColorToken::Surface),
+            border: Some(ColorToken::Border),
+            max_width: None,
+            clickable: false,
+            child: Box::new(body),
+        }
     }
 
     /// 当前会话是否还有更早的消息。

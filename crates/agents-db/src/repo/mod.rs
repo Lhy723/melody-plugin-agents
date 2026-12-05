@@ -9,6 +9,7 @@
 //! - 仓储方法内部**不嵌套**调用其它仓储方法（[`crate::Db`] 的锁不可重入）。
 
 mod automation;
+mod automation_run;
 mod custom_agent;
 mod mcp_server;
 mod message;
@@ -22,6 +23,7 @@ mod token_usage;
 mod workspace;
 
 pub use automation::AutomationRepo;
+pub use automation_run::AutomationRunRepo;
 pub use custom_agent::CustomAgentRepo;
 pub use mcp_server::McpServerRepo;
 pub use message::MessageRepo;
