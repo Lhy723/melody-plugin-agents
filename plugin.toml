@@ -45,10 +45,6 @@ http_domains = [
   "codeberg.org",
   # Release 资产与 raw 文件下载（`*.` 前缀通配由宿主支持）
   "*.githubusercontent.com",
-  # IM 渠道适配器
-  "api.telegram.org",
-  "open.feishu.cn",
-  "qyapi.weixin.qq.com",
 ]
 # 能力总线白名单：本插件不主动调用其他插件的能力。
 bus_invoke = []

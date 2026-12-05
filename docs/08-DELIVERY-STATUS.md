@@ -1,6 +1,6 @@
 # 08. 交付状态与验收说明（melody.agents 0.1.0）
 
-> 基线：`99a8710`（2026-12-05，`main`）。本轮在其上提交安全修复 `fix: 封死大文件截断保存的数据损坏路径并补交付状态文档`（含本文），提交后工作区干净。
+> 基线：`bec6a3d`（2026-12-05，`main`，安全修复提交）。本版在其上提交 `chore: 移除未使用的 IM 域名白名单并明确本版范围`（含本文的范围说明），提交后工作区干净。
 >
 > 判定口径（三档）：
 > - **可用（关键行为 PASS）**：docs/07 该域核心用户路径可达，且有真实断言测试；
@@ -52,10 +52,10 @@
 
 | 命令 | 结果 |
 | :--- | :--- |
-| `cargo fmt --all --check` | 退出码 0，全绿（0.5s） |
-| `cargo clippy --workspace --all-targets -- -D warnings` | 退出码 0，0 warning（2.6s，缓存命中） |
-| `cargo test --workspace` | 退出码 0，845 passed / 0 failed / 4 ignored（48.9s） |
-| `./scripts/package.sh` | 退出码 0，release 构建 51.65s，脚本总耗时 52.1s，产出 zip 4,414,999 B |
+| `cargo fmt --all --check` | 退出码 0，全绿（0.6s） |
+| `cargo clippy --workspace --all-targets -- -D warnings` | 退出码 0，0 warning（0.8s，缓存命中） |
+| `cargo test --workspace` | 退出码 0，845 passed / 0 failed / 4 ignored（19.2s，缓存命中） |
+| `./scripts/package.sh` | 退出码 0，release 增量构建 0.15s（二进制未变），脚本总耗时 0.53s，产出 zip 4,414,942 B |
 
 本地使用 `CARGO_TARGET_DIR=/tmp/melody-agents-target-safety`，未在仓库内留 target。
 
@@ -63,9 +63,9 @@
 
 | 项 | 值 |
 | :--- | :--- |
-| 父提交 | `99a871060fee3bb0924f5b8a09d853e6de825441`（`99a8710`） |
-| 本次提交 | `fix: 封死大文件截断保存的数据损坏路径并补交付状态文档`（含本文；哈希以 `git log -1` 为准，文档无法内嵌自身哈希） |
-| 规模 | 15 files changed，+1,483 / −132 |
+| 父提交 | `bec6a3d66f048fe540ec1b8b7dfaa2d60cc23166`（`bec6a3d`，安全修复提交） |
+| 本次提交 | `chore: 移除未使用的 IM 域名白名单并明确本版范围`（含本文的收窄说明；哈希以 `git log -1` 为准，文档无法内嵌自身哈希） |
+| 规模 | 4 files changed（`plugin.toml`、`manifest.rs`、本文、README），产物 zip 大小与 sha256 已同步更新 |
 | 工作区 | `git status --porcelain` 空；`dist/` 被 `.gitignore` 忽略 |
 | 远端 | 未配置 remote；**未 push、未打 tag** |
 
@@ -74,15 +74,15 @@
 | 项 | 值 |
 | :--- | :--- |
 | 文件 | `dist/melody.agents-0.1.0-aarch64-apple-darwin.zip` |
-| 大小 | 4,414,999 B（4.2 MiB，上限 32 MiB） |
-| SHA-256 | `14909b438b7870f3fbdbb1c60e6ea8348acc1bba4d58269bdf0eee7f21a92096` |
+| 大小 | 4,414,942 B（4.2 MiB，上限 32 MiB） |
+| SHA-256 | `c80e01b858c3e66c039c3d8c9587aab7eb085b668b40dce4d15c3544bc470ebf` |
 | `.sha256` 文件 | 111 B，内容与上一致 |
-| 解压后 | 8,400,427 B（约 8.0 MiB，上限 64 MiB） |
+| 解压后 | 8,400,337 B（约 8.0 MiB，上限 64 MiB） |
 | 条目数 | 5（上限 64） |
 
 | 包内条目 | 字节 |
 | :--- | ---: |
-| `plugin.toml`（根级唯一文件） | 4,427 |
+| `plugin.toml`（根级唯一文件） | 4,337 |
 | `bin/`（目录） | 0 |
 | `bin/melody-agents-macos-aarch64` | 7,490,992 |
 | `bin/melody-agents-mcp-macos-aarch64` | 452,480 |
@@ -148,7 +148,7 @@
 | 15 | Token 用量与成本 | **可用** | 无工作区/Agent/模型筛选；明细表无分页 |
 | 16 | Office/PDF 预览 | 部分 | 无与对话并排的 Split；无手动刷新按钮 |
 | 17 | Browser/CUA | 部分 | DOM 树/console/截图 0 实现；CUA 执行后端未注入（`CapabilityDisabled`） |
-| 18 | 多端延伸与外围工具 | 部分 | IM 渠道 0 接线；无提示音/Dock 独立开关 |
+| 18 | 多端延伸与外围工具 | 部分 | 无提示音/Dock 独立开关；IM 渠道明确不做（2026-12-05 决定，库保留未接） |
 
 **合计**：可用 6 / 部分 12 / 未实现 0（严格口径 0 PASS / 18 PARTIAL / 0 FAIL）。
 
@@ -156,7 +156,7 @@
 
 1. **未做真实宿主 GUI 安装验收**：只做了临时目录解包 + 手工置 0755 的进程级冒烟（start/render/stop），没有经真实 melody-alpha 安装、逐页点验；Modal/Table/Terminal/Presence 等版式只做过协议与结构校验。下一步：装进真实宿主，按 §七 走一遍并肉眼验收。
 2. **Browser 只到「标签页」层**：已实现 DevTools 探测（`127.0.0.1:9222/json`）、标签页列表、打开 URL、CUA 动作逐次确认、审计日志；**DOM 树 / console 错误 / 截图未实现**，CUA 也没有注入执行后端（除打开 URL 外的动作返回 `CapabilityDisabled`）。
-3. **IM 渠道库存在但未接线**：`channels.rs`（Telegram/飞书/企微）在 daemon/ui 中 0 引用；`plugin.toml` 的域名白名单（`api.telegram.org`、`open.feishu.cn`、`qyapi.weixin.qq.com`）已就绪，缺适配器接线与「测试发送」。
+3. **IM 渠道本版明确不做（2026-12-05 决定）**：`channels.rs`（Telegram/飞书/企微）库保留但未接入 daemon/ui；`plugin.toml` 的 `http_domains` 已移除 `api.telegram.org`、`open.feishu.cn`、`qyapi.weixin.qq.com`，清单不再声明未使用的域名权限。后续若要接线，需同时恢复白名单并补「测试发送」路径。
 4. **MCP 只做了本地扫描**：已扫描 6 个常见配置位置（`.claude/mcp.json`、`.claude.json`、Claude Desktop macOS/Windows、`.codex/mcp.json`、`.cursor/mcp.json`）；**Registry 搜索、安装前权限预览未实现**，写回 `mcp.json` 也没有备份/回滚。
 5. **Windows 包未构建**：`dist/` 只有 macOS arm64 zip；`plugin.toml` 已声明 `windows-x86_64` 入口，但 Windows 宿主当前拿不到可执行文件。需 push 后由 `release.yml` 在 `windows-latest` 构建，不能把 macOS 包当双平台发。
 6. **大文件编辑：数据损坏路径已封死（本轮修复）**：打开文件统一走 `files::open_text`——**>5 MiB 直接拒绝**（且不进入标签）、非 UTF-8 只读、**>16 KiB 只读**并按字符边界截断；只读内容不渲染保存按钮（disabled + 原因 tooltip）。保存前依次校验：文件仍存在 → mtime/size 与打开时一致（外部修改给「文件已被外部修改，请重新打开后再保存」）→ 当前仍 ≤16 KiB → 仍为 UTF-8，全部通过才写；写入用「同目录 `create_new` 临时文件 + 保留权限 + `sync_all` + `rename`」原子替换，失败清理临时文件。剩余风险：temp+rename 不保留 xattrs/ACL、会打断硬链接；Windows 目标被其它进程占用时 rename 失败（给中文错误）；粗粒度 mtime 文件系统靠 size 兜底；16 KiB 字符的多字节内容首次保存后文件可能 >16 KiB 字节，之后再次保存会被双保险拒绝。行分页仍未实现（大文件只能只读）。
@@ -183,20 +183,20 @@
 | # | 优先级 | 项 | 完成标准 |
 | :-: | :---: | :--- | :--- |
 | 1 | P1 | Browser DOM 树 / console / 截图 + CUA 执行后端 | 可浏览节点并复制选择器、列出 console、截图落盘；CUA 动作可执行且逐次确认 |
-| 2 | P1 | IM 渠道接线（Telegram / 飞书 / 企微） | 配置、测试发送、外部消息归集到「外部消息」会话 |
-| 3 | P1 | MCP Registry 搜索 / 权限预览 / 写回备份回滚 | 搜索分页、安装前权限清单、失败回滚原配置 |
-| 4 | P1 | Agent 检测 / 一键安装升级 / 版本锁定 / 能力展示 | 列表显示已安装与版本；安装有流式日志；版本不符阻止启动；握手展示能力集 |
-| 5 | P1 | 动态 UI 白名单 + 消息级 Fork/导出 | card/table/line-chart/bar-chart 渲染；可从任意消息 Fork 并导出会话 |
-| 6 | P1 | 委托排队与对话内进度卡 | 超 `max_parallel` 显示位次而非拒绝；进度卡进消息流；嵌套深度 ≤2 |
-| 7 | P1 | 待办暂停/继续 + 重启恢复 | 队列可暂停/继续；daemon 重启后恢复未终结任务 |
-| 8 | P1 | 仓库 PR 文件变更 / Issue 标签筛选 / 分页 | PR 详情可看文件；Issue 可按标签筛；列表分页 |
-| 9 | P1 | 自动化重叠守卫与「已跳过」记录 | 手动运行查 running；错过计划落库并展示 |
-| 10 | P2 | 终端 replay + Cmd+K；Office 并排 Split/刷新；布局重置/窄窗自适应 | 重 render 回放 ring；清屏；预览可并排刷新；布局可复位 |
-| 11 | P2 | 状态词与列表收尾 | 未知状态词中文兜底；搜索命中分页；Token 维度筛选与明细分页 |
+| 2 | P1 | MCP Registry 搜索 / 权限预览 / 写回备份回滚 | 搜索分页、安装前权限清单、失败回滚原配置 |
+| 3 | P1 | Agent 检测 / 一键安装升级 / 版本锁定 / 能力展示 | 列表显示已安装与版本；安装有流式日志；版本不符阻止启动；握手展示能力集 |
+| 4 | P1 | 动态 UI 白名单 + 消息级 Fork/导出 | card/table/line-chart/bar-chart 渲染；可从任意消息 Fork 并导出会话 |
+| 5 | P1 | 委托排队与对话内进度卡 | 超 `max_parallel` 显示位次而非拒绝；进度卡进消息流；嵌套深度 ≤2 |
+| 6 | P1 | 待办暂停/继续 + 重启恢复 | 队列可暂停/继续；daemon 重启后恢复未终结任务 |
+| 7 | P1 | 仓库 PR 文件变更 / Issue 标签筛选 / 分页 | PR 详情可看文件；Issue 可按标签筛；列表分页 |
+| 8 | P1 | 自动化重叠守卫与「已跳过」记录 | 手动运行查 running；错过计划落库并展示 |
+| 9 | P2 | 终端 replay + Cmd+K；Office 并排 Split/刷新；布局重置/窄窗自适应 | 重 render 回放 ring；清屏；预览可并排刷新；布局可复位 |
+| 10 | P2 | 状态词与列表收尾 | 未知状态词中文兜底；搜索命中分页；Token 维度筛选与明细分页 |
 
 ## 九、发版注意
 
 - **版本仍是 `0.1.0`**：`plugin.toml` 与 workspace `Cargo.toml` 一致；发版前确认两处同步升级。
+- **本版不含 IM 渠道**：Telegram / 飞书 / 企微未接入 daemon/UI，`plugin.toml` 也不再声明三家域名；`agents-runtime/src/channels.rs` 仅作为库与测试保留。
 - **未 push、未打 tag**：仓库当前未配置 remote；CI（`ci.yml`）与 Release（`release.yml`）要等 push 后才会实际运行。
 - **Windows 必须走 CI**：`release.yml` 在 `macos-26` + `windows-latest` 双平台打包；在拿到 Windows zip 之前，不要把当前单平台产物当作双平台发布。
 - **发版前必须完成**：真实宿主 GUI 安装验收（§七）；docs/07 的状态列尚未打 ✅，以本文判定为准。

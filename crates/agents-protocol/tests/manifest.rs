@@ -48,17 +48,17 @@ fn http_domains_are_explicit_and_valid() -> Result<(), Box<dyn std::error::Error
     }
 
     // 域名集合本身就是契约：少一个会让功能静默失败，多一个则是越权。
+    // 只保留仓库面板四个平台 + Release/raw 下载；IM 渠道本版明确不做（2026-12-05
+    // 决定），库 `channels.rs` 保留但未接入 daemon/ui，所以清单里不声明三家域名。
     let mut expected = vec![
         "*.githubusercontent.com",
         "api.github.com",
-        "api.telegram.org",
         "codeberg.org",
         "gitea.com",
         "github.com",
         "gitlab.com",
-        "open.feishu.cn",
-        "qyapi.weixin.qq.com",
     ];
+    assert_eq!(domains.len(), 6, "http_domains 必须恰好 6 条");
     domains.sort();
     expected.sort_unstable();
     assert_eq!(domains, expected);
