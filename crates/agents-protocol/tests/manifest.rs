@@ -49,7 +49,8 @@ fn http_domains_are_explicit_and_valid() -> Result<(), Box<dyn std::error::Error
 
     // 域名集合本身就是契约：少一个会让功能静默失败，多一个则是越权。
     // 仓库面板四个平台 + Release/raw 下载 + 官方 MCP Registry；IM 渠道本版明确
-    // 不做（2026-12-05 决定），库 `channels.rs` 保留但未接入 daemon/ui，所以
+    // 不做（2026-12-05 决定）：IM 渠道模块已删除，域名白名单里不保留任何
+    // Telegram / 飞书 / 企业微信入口，所以
     // 清单里不声明三家域名。
     let mut expected = vec![
         "*.githubusercontent.com",
@@ -99,11 +100,11 @@ fn permissions_are_declared_explicitly() -> Result<(), Box<dyn std::error::Error
     let manifest = manifest()?;
     let permissions = &manifest.permissions;
 
-    // sidecar 需要的能力：读写授权目录、KV、通知、子进程、PTY、开机自启守护、
-    // 本地端口与系统自动化。少一项都会在运行期被宿主拒绝。
+    // sidecar 需要的能力：读写授权目录、通知、子进程、PTY、开机自启守护、
+    // 本地端口与系统自动化。少一项都会在运行期被宿主拒绝；`kv` 已移除
+    // （全仓没有 `host:kv` 调用，声明了也只是一个空授权）。
     assert!(permissions.fs_read);
     assert!(permissions.fs_write);
-    assert!(permissions.kv);
     assert!(permissions.notifications);
     assert!(permissions.process_exec);
     assert!(permissions.pty);

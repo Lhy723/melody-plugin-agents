@@ -62,7 +62,10 @@ impl AgentsView {
                 self.build_session_tree(),
                 divider(),
                 self.build_usage_card(),
-                small_button(SIDEBAR_BOARD, "看板与待办", Some("layout-dashboard")),
+                hstack(vec![
+                    small_button(SIDEBAR_BOARD, "看板与待办", Some("layout-dashboard")),
+                    small_button(SIDEBAR_RESET_LAYOUT, "重置布局", Some("rotate-ccw")),
+                ]),
             ],
         }
     }
@@ -320,13 +323,24 @@ fn session_tree_label(session: &SessionVm) -> String {
     } else {
         session.title.as_str()
     };
-    if session.status == SessionStatus::Idle {
+    let mut suffix: Vec<&str> = Vec::new();
+    if session.status != SessionStatus::Idle {
+        suffix.push(session.status.label());
+    }
+    if session.imported {
+        suffix.push(if session.history_alive {
+            "历史"
+        } else {
+            "历史·源失效"
+        });
+    }
+    if suffix.is_empty() {
         crate::text::truncate_chars(title, 40)
     } else {
         format!(
             "{} · {}",
-            crate::text::truncate_chars(title, 36),
-            session.status.label()
+            crate::text::truncate_chars(title, 32),
+            suffix.join(" · ")
         )
     }
 }

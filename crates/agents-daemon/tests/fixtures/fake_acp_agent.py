@@ -6,8 +6,12 @@
 回合结束 → 取消 → 进程回收」整条链路。它不是一个 mock 库，而是一个真实的
 stdio 进程：daemon 用生产 ACP 客户端连它，路径与连 claude-code 完全一致。
 
-两个测试钩子（都只由 fixture 自己读取，不影响生产代码）：
+测试钩子（都只由 fixture 自己读取，不影响生产代码）：
 - `FAKE_ACP_PID_FILE`：启动时把 pid 追加进去，用来断言停机后不再存活；
+- `FAKE_ACP_LOG`：把每个请求（method + params）追加成一行 JSON，供续接测试
+  断言 `session/load` 与 prompt 正文；
+- `FAKE_ACP_LOAD_SESSION=1`：声明并实现 `session/load`（默认不支持）；
+- `FAKE_ACP_REFUSE_LOAD=1`：声明支持但实际回 -32601，用来验证降级路径；
 - prompt 里含 `[slow]`：故意拉长回合，给 cancel 留出时间窗口。
 
 退出条件：stdin 关闭（daemon 停机时关管道）或 SIGPIPE。
@@ -18,6 +22,10 @@ import os
 import sys
 import threading
 import time
+
+log_file = os.environ.get("FAKE_ACP_LOG")
+load_session = os.environ.get("FAKE_ACP_LOAD_SESSION") == "1"
+refuse_load = os.environ.get("FAKE_ACP_REFUSE_LOAD") == "1"
 
 pid_file = os.environ.get("FAKE_ACP_PID_FILE")
 if pid_file:
@@ -34,6 +42,21 @@ def send(payload):
     with _write_lock:
         sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
         sys.stdout.flush()
+
+
+def log_request(method, params):
+    if not log_file:
+        return
+    try:
+        with open(log_file, "a", encoding="utf-8") as handle:
+            handle.write(
+                json.dumps(
+                    {"method": method, "params": params}, ensure_ascii=False
+                )
+                + "\n"
+            )
+    except OSError:
+        pass
 
 
 class Turn:
@@ -128,6 +151,8 @@ def main():
         method = message.get("method")
         request_id = message.get("id")
         params = message.get("params") or {}
+        if method:
+            log_request(method, params)
 
         if method == "initialize":
             send(
@@ -136,7 +161,9 @@ def main():
                     "id": request_id,
                     "result": {
                         "protocolVersion": 1,
-                        "agentCapabilities": {"loadSession": False},
+                        "agentCapabilities": {
+                            "loadSession": bool(load_session or refuse_load)
+                        },
                         "agentInfo": {"name": "fake-acp", "version": "0.1.0"},
                     },
                 }
@@ -150,6 +177,23 @@ def main():
                     "result": {"sessionId": "fake-%d" % session_seq},
                 }
             )
+        elif method == "session/load":
+            if refuse_load:
+                send(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": request_id,
+                        "error": {"code": -32601, "message": "method not found"},
+                    }
+                )
+            else:
+                send(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": request_id,
+                        "result": {"sessionId": params.get("sessionId") or "fake-load"},
+                    }
+                )
         elif method == "session/prompt":
             handle_prompt(request_id, params)
         elif method == "session/cancel":

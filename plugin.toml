@@ -28,7 +28,6 @@ order = 10
 [permissions]
 fs_read = true
 fs_write = true
-kv = true
 notifications = true
 process_exec = true
 pty = true

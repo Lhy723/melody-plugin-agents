@@ -15,10 +15,11 @@ use crate::model::ViewSelectOption;
 
 use crate::model::{
     AutomationRunVm, AutomationVm, BoardCardVm, BranchVm, BrowserAuditVm, BrowserTabVm, CheckVm,
-    ConsoleEntryVm, CustomAgentVm, DelegationVm, DiffVm, DomNodeVm, FileNodeVm, FileTabVm, IssueVm,
-    McpBackupVm, McpInstallPreviewVm, McpRegistryItemVm, McpServerVm, MessageVm, NoticeVm,
-    OpenFileVm, PermissionVm, PullVm, RepoConnectionVm, ScreenshotVm, SearchHitVm, SessionVm,
-    SkillVm, TerminalPaneVm, TodoVm, TokenSummaryVm, ToolCallVm, UsageToday, WorkspaceVm,
+    CommitVm, ConsoleEntryVm, CustomAgentVm, DelegationVm, DiffVm, DomNodeVm, FileNodeVm,
+    FileTabVm, IssueVm, McpBackupVm, McpInstallPreviewVm, McpRegistryItemVm, McpServerVm,
+    MessageVm, NoticeVm, OpenFileVm, PermissionVm, PullVm, RepoConnectionVm, ScreenshotVm,
+    SearchHitVm, SessionVm, SkillVm, TerminalPaneVm, TodoVm, TokenSummaryVm, ToolCallVm,
+    UsageToday, WorkspaceVm,
 };
 
 /// 一次数据注入。
@@ -170,6 +171,20 @@ pub enum ViewUpdate {
         /// 根节点。
         nodes: Vec<FileNodeVm>,
     },
+    /// 某个目录的懒加载结果（按路径合并进当前树）。
+    TreeChildren {
+        /// 被展开的目录绝对路径。
+        path: String,
+        /// 这一层的子节点。
+        nodes: Vec<FileNodeVm>,
+    },
+    /// 文件名搜索结果（只含命中链路的树）。
+    FileSearchResults {
+        /// 触发这次搜索的查询串（UI 用它丢弃过期结果）。
+        query: String,
+        /// 匹配的树。
+        nodes: Vec<FileNodeVm>,
+    },
     /// 文件内容到达。
     FileContent {
         /// 文件。
@@ -193,6 +208,11 @@ pub enum ViewUpdate {
         items: Vec<BranchVm>,
         /// 当前分支名。
         current: String,
+    },
+    /// 最近提交历史（Git 面板展示最近 20 条）。
+    Commits {
+        /// 提交列表（daemon 决定顺序）。
+        items: Vec<CommitVm>,
     },
     /// 差异更新。
     DiffUpdated {

@@ -154,6 +154,28 @@ impl MessageRepo {
         })
     }
 
+    /// 最近 `limit` 条消息（按时间升序返回）。
+    ///
+    /// 续接种子用：只需要「最近 N 条」，不需要先 count 再算 offset。
+    pub fn list_recent(&self, session_id: &str, limit: i64) -> DbResult<Vec<Message>> {
+        let (_, limit) = checked_paging(0, limit)?;
+        let mut messages = self.db.with_conn(|conn| {
+            query_all(
+                conn,
+                &format!(
+                    "SELECT {COLUMNS} FROM messages
+                     WHERE session_id = ?1
+                     ORDER BY created_at DESC, rowid DESC
+                     LIMIT ?2"
+                ),
+                params![session_id, limit],
+                map_row,
+            )
+        })?;
+        messages.reverse();
+        Ok(messages)
+    }
+
     /// 读取截至某条消息（含）的最近 `limit` 条，按时间升序返回。
     ///
     /// 用于「加载更早消息 / 定位到某条消息」：锚点由 `(created_at, rowid)`

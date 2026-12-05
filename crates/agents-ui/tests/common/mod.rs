@@ -121,6 +121,9 @@ pub fn sessions() -> Vec<SessionVm> {
             time_label: "11:20".to_string(),
             parent_id: None,
             has_worktree: false,
+            imported: false,
+            history_alive: false,
+            resumable: false,
         },
         SessionVm {
             id: "s2".to_string(),
@@ -136,6 +139,9 @@ pub fn sessions() -> Vec<SessionVm> {
             time_label: "10:02".to_string(),
             parent_id: None,
             has_worktree: false,
+            imported: false,
+            history_alive: false,
+            resumable: false,
         },
     ]
 }

@@ -439,9 +439,14 @@ fn repo_panel_actions_use_the_connected_repo() {
     let effects = view.handle(click("repo-refresh"));
     assert_eq!(
         effects,
-        vec![Effect::RefreshRepo {
-            connection_id: "conn-1".to_string()
-        }]
+        vec![
+            Effect::RefreshRepo {
+                connection_id: "conn-1".to_string()
+            },
+            Effect::Refresh {
+                what: "git".to_string()
+            }
+        ]
     );
 
     // 合并要先弹确认：点按钮本身没有副作用，确认后才带合并方式提交。
@@ -592,7 +597,15 @@ fn workspace_diff_and_worktree_cleanup_are_reachable() {
         }]
     );
 
+    // 删除 Worktree 必须先弹二次确认，不能点一下就直接删。
     let effects = view.handle(click("board-todo-clean-0"));
+    assert!(effects.is_empty(), "确认前不能发删除意图：{effects:?}");
+    let tree = view.render();
+    assert!(
+        find(&tree, "modal-confirm-delete").is_some(),
+        "必须弹出删除确认模态"
+    );
+    let effects = view.handle(click("confirm-delete-ok"));
     assert_eq!(
         effects,
         vec![Effect::RemoveWorktree {

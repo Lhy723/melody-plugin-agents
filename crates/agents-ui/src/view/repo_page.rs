@@ -9,6 +9,9 @@ use agents_protocol::{ButtonStyle, ColorToken, ControlSize, Spacing, ViewNode};
 
 use super::*;
 
+/// Git 面板展示的提交条数。
+const MAX_COMMIT_ROWS: usize = 20;
+
 impl AgentsView {
     /// 仓库页根节点。
     pub(crate) fn build_repo_page(&self) -> ViewNode {
@@ -35,8 +38,56 @@ impl AgentsView {
         boxed(
             REPO_PAGE_BODY,
             Spacing::None,
-            vstack(vec![self.build_branch_section(), divider(), body]),
+            vstack(vec![
+                self.build_branch_section(),
+                divider(),
+                self.build_commits_section(),
+                divider(),
+                body,
+            ]),
         )
+    }
+
+    /// 最近提交（Git 面板）：只读展示，不提供改写历史的入口。
+    fn build_commits_section(&self) -> ViewNode {
+        let mut children = vec![hstack_wrap(vec![
+            text("最近提交"),
+            ViewNode::Spacer,
+            muted_text(format!("{} 条", self.commits.len())),
+        ])];
+        if self.commits.is_empty() {
+            children.push(muted_text("没有提交记录（或当前目录不是 Git 仓库）"));
+            return vstack_gap(Spacing::Xs, children);
+        }
+        let rows: Vec<Vec<String>> = self
+            .commits
+            .iter()
+            .take(MAX_COMMIT_ROWS)
+            .map(|commit| {
+                vec![
+                    crate::text::truncate_chars(&commit.short_sha, 12),
+                    crate::text::truncate_chars(&commit.summary, 60),
+                    crate::text::truncate_chars(&commit.author, 24),
+                    crate::text::truncate_chars(&commit.time, 24),
+                ]
+            })
+            .collect();
+        children.push(ViewNode::Table {
+            headers: vec![
+                "提交".to_string(),
+                "说明".to_string(),
+                "作者".to_string(),
+                "时间".to_string(),
+            ],
+            rows,
+        });
+        if self.commits.len() > MAX_COMMIT_ROWS {
+            children.push(muted_text(format!(
+                "只展示最近 {MAX_COMMIT_ROWS} 条（共 {} 条）",
+                self.commits.len()
+            )));
+        }
+        vstack_gap(Spacing::Xs, children)
     }
 
     /// 分支管理：当前分支 + 分支下拉 + 新建 / 切换 / 删除。

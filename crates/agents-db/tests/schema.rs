@@ -52,6 +52,25 @@ fn migrate_is_idempotent_and_bumps_user_version() -> Result<(), Box<dyn std::err
 }
 
 #[test]
+fn sessions_have_acp_session_id_column_after_migration() -> Result<(), Box<dyn std::error::Error>> {
+    let db = common::memory_db()?;
+    let columns: Vec<String> = db.with_conn(|conn| {
+        let mut statement = conn.prepare("PRAGMA table_info(sessions)")?;
+        let mut rows = statement.query([])?;
+        let mut names = Vec::new();
+        while let Some(row) = rows.next()? {
+            names.push(row.get::<_, String>(1)?);
+        }
+        Ok(names)
+    })?;
+    assert!(
+        columns.iter().any(|name| name == "acp_session_id"),
+        "sessions 必须补上 acp_session_id：{columns:?}"
+    );
+    Ok(())
+}
+
+#[test]
 fn migrate_keeps_existing_rows() -> Result<(), Box<dyn std::error::Error>> {
     let fixture = common::Fixture::file()?;
     let workspaces = WorkspaceRepo::new(fixture.db.clone());
@@ -279,6 +298,8 @@ fn schema_columns_match_the_contract() -> Result<(), Box<dyn std::error::Error>>
                 ("status", "TEXT"),
                 ("created_at", "INTEGER"),
                 ("updated_at", "INTEGER"),
+                // 迁移 4 追加（ALTER TABLE 只能把新列加在末尾）。
+                ("acp_session_id", "TEXT"),
             ],
         ),
         (

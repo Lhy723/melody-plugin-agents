@@ -805,7 +805,20 @@ impl App {
                     .map(|tags| tags.into_iter().map(|tag| tag.name).collect())
                     .unwrap_or_default();
                 let has_worktree = worktrees.contains_key(&session.id);
-                vms.push(convert::session_vm(session, &label, tags, has_worktree));
+                // 导入的历史源可能已被 Agent 清理：UI 要能一眼看出「还能不能
+                // 回放源文件」，而不是等用户点开才发现是空壳。
+                let history_alive = session
+                    .external_path
+                    .as_deref()
+                    .map(|path| agents_acp::transcript_alive(std::path::Path::new(path)))
+                    .unwrap_or(false);
+                vms.push(convert::session_vm(
+                    session,
+                    &label,
+                    tags,
+                    has_worktree,
+                    history_alive,
+                ));
             }
             Ok((sessions, vms))
         })

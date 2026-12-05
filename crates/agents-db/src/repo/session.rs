@@ -9,8 +9,8 @@ use crate::util::{checked_paging, now_ms};
 use crate::Db;
 
 pub(crate) const COLUMNS: &str =
-    "id, workspace_id, agent_id, external_path, title, model, reasoning_effort, \
-                       mode, parent_session_id, status, created_at, updated_at";
+    "id, workspace_id, agent_id, external_path, acp_session_id, title, model, \
+                       reasoning_effort, mode, parent_session_id, status, created_at, updated_at";
 
 pub(crate) fn map_row(row: &Row<'_>) -> DbResult<Session> {
     Ok(Session {
@@ -18,19 +18,20 @@ pub(crate) fn map_row(row: &Row<'_>) -> DbResult<Session> {
         workspace_id: row.get(1)?,
         agent_id: row.get(2)?,
         external_path: row.get(3)?,
-        title: row.get(4)?,
-        model: row.get(5)?,
-        reasoning_effort: row.get(6)?,
-        mode: row.get(7)?,
-        parent_session_id: row.get(8)?,
+        acp_session_id: row.get(4)?,
+        title: row.get(5)?,
+        model: row.get(6)?,
+        reasoning_effort: row.get(7)?,
+        mode: row.get(8)?,
+        parent_session_id: row.get(9)?,
         status: parse_enum(
-            row.get(9)?,
+            row.get(10)?,
             "sessions.status",
             SessionStatus::NAMES,
             SessionStatus::parse,
         )?,
-        created_at: row.get(10)?,
-        updated_at: row.get(11)?,
+        created_at: row.get(11)?,
+        updated_at: row.get(12)?,
     })
 }
 
@@ -51,14 +52,15 @@ impl SessionRepo {
             execute(
                 conn,
                 "INSERT INTO sessions
-                     (id, workspace_id, agent_id, external_path, title, model, reasoning_effort,
-                      mode, parent_session_id, status, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                     (id, workspace_id, agent_id, external_path, acp_session_id, title, model,
+                      reasoning_effort, mode, parent_session_id, status, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                 params![
                     session.id,
                     session.workspace_id,
                     session.agent_id,
                     session.external_path,
+                    session.acp_session_id,
                     session.title,
                     session.model,
                     session.reasoning_effort,
@@ -216,15 +218,17 @@ impl SessionRepo {
             let changed = execute(
                 conn,
                 "UPDATE sessions SET
-                     workspace_id = ?2, agent_id = ?3, external_path = ?4, title = ?5,
-                     model = ?6, reasoning_effort = ?7, mode = ?8, parent_session_id = ?9,
-                     status = ?10, created_at = ?11, updated_at = ?12
+                     workspace_id = ?2, agent_id = ?3, external_path = ?4,
+                     acp_session_id = ?5, title = ?6, model = ?7, reasoning_effort = ?8,
+                     mode = ?9, parent_session_id = ?10, status = ?11, created_at = ?12,
+                     updated_at = ?13
                  WHERE id = ?1",
                 params![
                     session.id,
                     session.workspace_id,
                     session.agent_id,
                     session.external_path,
+                    session.acp_session_id,
                     session.title,
                     session.model,
                     session.reasoning_effort,
@@ -234,6 +238,21 @@ impl SessionRepo {
                     session.created_at,
                     session.updated_at,
                 ],
+            )?;
+            Ok(changed > 0)
+        })
+    }
+
+    /// 写入 Agent 侧的会话 id（首次 `session/new` 或 `session/load` 之后）。
+    ///
+    /// 单独一条 UPDATE：发消息路径不应该顺带改写标题/模型，否则一次普通发送
+    /// 就会把并发中的重命名覆盖掉。
+    pub fn set_acp_session_id(&self, id: &str, acp_session_id: Option<&str>) -> DbResult<bool> {
+        self.db.with_conn(|conn| {
+            let changed = execute(
+                conn,
+                "UPDATE sessions SET acp_session_id = ?2, updated_at = ?3 WHERE id = ?1",
+                params![id, acp_session_id, now_ms()],
             )?;
             Ok(changed > 0)
         })

@@ -75,6 +75,10 @@ pub struct MockBehavior {
     pub supports_fork: bool,
     /// 是否声明支持并发 prompt（steer）。
     pub supports_steer: bool,
+    /// 是否声明支持 `session/load`（默认 true）。
+    pub supports_load_session: bool,
+    /// 对任何 `session/load` 都回 -32601（模拟「声明了但恢复失败」）。
+    pub reject_load: bool,
     /// 收到 `session/cancel` 时是否老实回 `cancelled`。
     pub honor_cancel: bool,
     /// 收到 prompt 直接退出（模拟崩溃）。
@@ -103,6 +107,8 @@ impl Default for MockBehavior {
             ask_permission: false,
             supports_fork: false,
             supports_steer: false,
+            supports_load_session: true,
+            reject_load: false,
             honor_cancel: true,
             crash_on_prompt: false,
             hang_after_prompt: false,
@@ -381,7 +387,7 @@ async fn handle_request_inner(
     match method {
         "initialize" => {
             let capabilities = json!({
-                "loadSession": true,
+                "loadSession": state.behavior.supports_load_session,
                 "promptCapabilities": { "image": true, "audio": false, "embeddedContext": true },
                 "mcpCapabilities": { "http": true, "sse": false },
                 "fork": state.behavior.supports_fork,
@@ -426,6 +432,16 @@ async fn handle_request_inner(
             .await
         }
         "session/load" => {
+            if state.behavior.reject_load {
+                return write_frame(
+                    writer,
+                    &RpcMessage::failure(
+                        id,
+                        RpcErrorObject::new(METHOD_NOT_FOUND, "不支持 session/load"),
+                    ),
+                )
+                .await;
+            }
             if state.behavior.reject_external_load
                 && params
                     .get("_meta")

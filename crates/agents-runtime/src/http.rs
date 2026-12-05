@@ -1,4 +1,4 @@
-//! 共享 HTTP 抽象（`channels` 与 `webdav` 共用）。
+//! 共享 HTTP 抽象（`mcp_registry` / `webdav` 共用）。
 //!
 //! 运行时层不直接持有 `reqwest::Client`：所有对外请求都经过 [`HttpTransport`]，
 //! 这样测试可以注入「只记录请求、不回网」的替身，断言方法、URL、报文形状与鉴权头。

@@ -24,13 +24,36 @@ impl AgentsView {
     }
 
     /// 文件面板主体（带 id 的容器）。
+    ///
+    /// 过滤输入非空时优先展示服务端搜索结果（覆盖未展开的深层目录）；结果
+    /// 还没回来就先对已加载的树做本地收窄，保证输入即时生效。
     pub(crate) fn build_files_body(&self) -> ViewNode {
-        let body = if self.file_tree.is_empty() {
-            empty("没有文件", "工作区还没扫描，或过滤条件太严")
+        let query = self.file_filter.trim();
+        let nodes = if !query.is_empty() {
+            match &self.file_search_results {
+                Some(nodes) => nodes.clone(),
+                None => filter_file_nodes(&self.file_tree_source, query),
+            }
         } else {
+            self.file_tree_source.clone()
+        };
+        let body = if nodes.is_empty() {
+            if query.is_empty() {
+                empty("没有文件", "工作区还没扫描，或过滤条件太严")
+            } else {
+                empty(
+                    "没有匹配的文件",
+                    "换一个文件名片段试试；搜索会跳过 .git / node_modules / target",
+                )
+            }
+        } else {
+            let mut used = std::collections::BTreeSet::new();
+            let mut paths = std::collections::BTreeMap::new();
+            let expanded = self.file_expanded.clone();
+            let tree = build_file_nodes(&nodes, &mut used, &mut paths, &expanded);
             ViewNode::Tree {
                 id: RIGHT_FILE_TREE.to_string(),
-                nodes: self.file_tree.clone(),
+                nodes: tree,
                 selected: self.file_selected.clone(),
             }
         };

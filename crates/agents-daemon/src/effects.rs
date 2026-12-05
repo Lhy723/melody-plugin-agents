@@ -57,6 +57,8 @@ use crate::pty::resolve_shell;
 
 /// 后台操作的系统 UI（Quick Look / 浏览器）在测试环境默认关闭。
 pub const ENV_TEST_MODE: &str = "MELODY_AGENTS_TEST_MODE";
+/// Git 面板展示的最近提交条数。
+const COMMIT_HISTORY_LIMIT: usize = 20;
 /// 备份口令环境变量。
 pub const ENV_BACKUP_PASSPHRASE: &str = "MELODY_AGENTS_BACKUP_PASSPHRASE";
 /// 自动化运行历史一次最多推多少条（与 UI 的 `MAX_AUTOMATION_RUNS` 对齐）。
@@ -150,6 +152,11 @@ pub async fn execute(services: &Services, context: &EffectContext, effect: Effec
             crate::file_tabs::activate(services, context, &path).await
         }
         Effect::CloseFileTab { path } => crate::file_tabs::close(services, context, &path).await,
+        Effect::LoadTreeChildren { path } => {
+            load_tree_children(services, context, &path).await;
+        }
+        Effect::SearchFiles { query } => search_files(services, context, &query).await,
+        Effect::ResetLayout => reset_layout(services, context).await,
         Effect::SaveFile { path, content } => save_file(services, context, &path, &content).await,
         Effect::OpenQuickLook { path } => open_quicklook(services, context, &path).await,
         Effect::OpenInBrowser { url } => open_in_browser(services, &url).await,
@@ -426,7 +433,7 @@ pub async fn execute(services: &Services, context: &EffectContext, effect: Effec
         // daemon 侧没有额外副作用；保留显式分支而不是 `_`，让新增 Effect 时
         // 编译器仍然会提醒。
         Effect::OpenSettings | Effect::CloseSettings => {}
-        Effect::Refresh { what } => refresh(services, &what).await,
+        Effect::Refresh { what } => refresh(services, context, &what).await,
         Effect::SaveLayout {
             split_ratio,
             bottom_ratio,
@@ -457,6 +464,97 @@ async fn save_layout(
     match result {
         Ok(_) => services.reload(ReloadWhat::Workspaces).await,
         Err(error) => services.error(format!("保存布局失败：{error}")).await,
+    }
+}
+
+/// 懒加载：只读被展开的那一层。
+async fn load_tree_children(services: &Services, context: &EffectContext, path: &str) {
+    let guard = Guard::new(&context.authorized_dirs);
+    let dir = match guard.resolve_dir(path) {
+        Ok(dir) => dir,
+        Err(error) => {
+            services.error(format!("无法展开目录：{error}")).await;
+            return;
+        }
+    };
+    let nodes = crate::blocking(move || Ok(files::scan_children(&dir)))
+        .await
+        .unwrap_or_default();
+    services
+        .update(ViewUpdate::TreeChildren {
+            path: path.to_string(),
+            nodes,
+        })
+        .await;
+}
+
+/// 文件名搜索：递归遍历工作区，返回只含命中链路的树。
+async fn search_files(services: &Services, context: &EffectContext, query: &str) {
+    let Some(root) = context.workspace_root.clone() else {
+        services.error("当前没有选中工作区").await;
+        return;
+    };
+    if !root.is_dir() {
+        services
+            .error(format!("工作区目录已不存在：{}", root.display()))
+            .await;
+        return;
+    }
+    let needle = query.trim().to_string();
+    if needle.is_empty() {
+        return;
+    }
+    let needle_for_walk = needle.clone();
+    let nodes = crate::blocking(move || Ok(files::search_files(&root, &needle_for_walk)))
+        .await
+        .unwrap_or_default();
+    services
+        .update(ViewUpdate::FileSearchResults {
+            query: needle,
+            nodes,
+        })
+        .await;
+}
+
+/// 重置布局：清掉持久化的分栏比例与打开标签，并让 UI 收到空标签条。
+async fn reset_layout(services: &Services, context: &EffectContext) {
+    let Some(workspace_id) = context.workspace_id.clone() else {
+        services.error("还没有选中工作区").await;
+        return;
+    };
+    let previous = services
+        .file_tabs
+        .snapshot(&workspace_id)
+        .unwrap_or_default();
+    for path in &previous.tabs {
+        services.open_files.forget(path);
+    }
+    services
+        .file_tabs
+        .set(&workspace_id, crate::file_tabs::TabState::default());
+    let repos = services.repos.clone();
+    let id = workspace_id.clone();
+    let result = crate::blocking(move || {
+        repos
+            .workspaces
+            .update_layout(&id, None, None, Some("[]"))
+            .map_err(|error| error.to_string())
+    })
+    .await;
+    match result {
+        Ok(_) => {
+            services
+                .update(ViewUpdate::FileTabs {
+                    tabs: Vec::new(),
+                    active: None,
+                })
+                .await;
+            services.reload(ReloadWhat::Workspaces).await;
+            services
+                .notice("info", "布局已重置", "分栏比例与打开的文件标签已恢复默认")
+                .await;
+        }
+        Err(error) => services.error(format!("重置布局失败：{error}")).await,
     }
 }
 
@@ -559,6 +657,12 @@ async fn remove_workspace(services: &Services, context: &EffectContext, id: &str
         }
         Err(error) => services.error(format!("删除工作区失败：{error}")).await,
     }
+}
+
+/// `%aI`（2026-12-06T10:00:00+08:00）→ `2026-12-06 10:00`，窄表格里够用。
+fn format_commit_time(raw: &str) -> String {
+    let head: String = raw.chars().take(16).collect();
+    head.replace('T', " ")
 }
 
 async fn select_workspace(services: &Services, id: &str) {
@@ -692,6 +796,8 @@ async fn fork_session(services: &Services, id: &str) {
         id: agents_db::new_id(),
         parent_session_id: Some(session.id.clone()),
         title: format!("Fork · {}", session.title),
+        // 子会话是新的 Agent 会话；父会话的 ACP id 只属于父进程。
+        acp_session_id: None,
         status: agents_db::SessionStatus::Idle,
         created_at: agents_db::now_ms(),
         updated_at: agents_db::now_ms(),
@@ -744,12 +850,28 @@ async fn fork_session(services: &Services, id: &str) {
                             .with_config_dir(services.env.config_dir())
                             .with_load_session(acp_session)
                             .with_session_isolation(false);
-                        if let Err(error) = services
+                        match services
                             .acp
                             .ensure(&child.id, config, services.tx.clone())
                             .await
                         {
-                            eprintln!("melody.agents：分叉会话的 ACP 客户端未能恢复：{error}");
+                            Ok(client) => {
+                                let acp_id = client.session_id();
+                                if !acp_id.is_empty() {
+                                    let repos = services.repos.clone();
+                                    let child_id = child.id.clone();
+                                    let _ = crate::blocking(move || {
+                                        repos
+                                            .sessions
+                                            .set_acp_session_id(&child_id, Some(&acp_id))
+                                            .map_err(|error| error.to_string())
+                                    })
+                                    .await;
+                                }
+                            }
+                            Err(error) => {
+                                eprintln!("melody.agents：分叉会话的 ACP 客户端未能恢复：{error}");
+                            }
                         }
                     }
                     (Err(error), _) => {
@@ -807,6 +929,7 @@ async fn fork_session_at(services: &Services, session_id: &str, message_id: &str
             // 分支是数据库里的新会话，不继承源会话的外部历史文件（否则 Agent
             // 一开会话就会把「分叉点之后」的内容也读进来，等于没分叉）。
             external_path: None,
+            acp_session_id: None,
             title: format!("分支：{}", parent.title),
             status: SessionStatus::Idle,
             created_at: now,
@@ -947,6 +1070,7 @@ async fn handoff_session(services: &Services, session_id: &str, target_agent: &s
             agent_id: target_for_bundle.clone(),
             // 交接会话只带 prompt 里的上下文，不挂源会话的外部历史文件。
             external_path: None,
+            acp_session_id: None,
             title: format!("交接：{}", source.title),
             status: SessionStatus::Idle,
             created_at: now,
@@ -1187,6 +1311,23 @@ async fn send_prompt(
             return false;
         }
     };
+    // 没有 ACP 会话 id 时，先看这个会话是否已有历史：有就说明这是「重启后
+    // 第一次发送」或「导入的历史」，需要把最近 N 条压成前置上下文。
+    let had_history = if session.acp_session_id.is_none() {
+        let repos = services.repos.clone();
+        let sid = session.id.clone();
+        crate::blocking(move || {
+            repos
+                .messages
+                .count(&sid)
+                .map_err(|error| error.to_string())
+        })
+        .await
+        .map(|count| count > 0)
+        .unwrap_or(false)
+    } else {
+        false
+    };
     let mut prompt_text = with_attachments(text, attachments);
     let model_owned = model.to_string();
     let reasoning_owned = reasoning.to_string();
@@ -1260,7 +1401,19 @@ async fn send_prompt(
         }
     };
     let mcp = load_mcp_for_agent(services, &session.agent_id).await;
-    let config = build_session_config(services, context, &preset, cwd, mcp, model, mode);
+    // 现有客户端还活着时，握手（含 `session/load` 与 resumed 标记）根本没发生：
+    // 不能把「没恢复」误判成「恢复失败」，否则每轮都会重复拼历史种子。
+    let client_was_live = services.acp.get(session_id).await.is_some();
+    let config = build_session_config(
+        services,
+        context,
+        &preset,
+        cwd,
+        mcp,
+        model,
+        mode,
+        session.acp_session_id.as_deref(),
+    );
     let client = match services
         .acp
         .ensure(session_id, config, services.tx.clone())
@@ -1278,10 +1431,82 @@ async fn send_prompt(
             return false;
         }
     };
+    // 首次 `session/new`（或续接后 Agent 换了 id）立刻落库：宿主重启后
+    // `build_session_config` 才能带上 `session/load`。
+    let acp_session_id = client.session_id();
+    if !acp_session_id.is_empty()
+        && session.acp_session_id.as_deref() != Some(acp_session_id.as_str())
+    {
+        let repos = services.repos.clone();
+        let sid = session_id.to_string();
+        let acp = acp_session_id.clone();
+        let saved = crate::blocking(move || {
+            repos
+                .sessions
+                .set_acp_session_id(&sid, Some(&acp))
+                .map_err(|error| error.to_string())
+        })
+        .await;
+        if saved.is_ok() {
+            // 让会话徽章从「发送将开启新会话」变成「可续接」。
+            services.reload(ReloadWhat::Sessions).await;
+        }
+    }
+
+    let mut preamble: Vec<String> = Vec::new();
+    // 每个新拉起的 Agent 进程注入一次技能清单：UI 上的启停开关由此真正生效。
+    if services.acp.take_bootstrap(session_id) {
+        if let Some(skills) = skills_preamble(services, &session.agent_id).await {
+            let count = skills.lines().filter(|line| line.starts_with("- ")).count();
+            preamble.push(skills);
+            if count > 0 {
+                services
+                    .notice(
+                        "info",
+                        "已注入技能",
+                        format!("{count} 个已启用的技能已写入本会话的首次上下文"),
+                    )
+                    .await;
+            }
+        }
+    }
     // 分叉会话的第一次发送：把「截至分叉点」的历史作为前置上下文拼进去。
     // 到这里客户端已经起来了，取走种子的失败面最小；取走即消费，第二次不再带。
     if let Some(seed) = services.take_pending_seed(session_id) {
-        prompt_text = format!("{seed}\n\n---\n\n{prompt_text}");
+        preamble.push(seed);
+    } else {
+        let resume_failed =
+            !client_was_live && session.acp_session_id.is_some() && !client.resumed();
+        let needs_seed =
+            resume_failed || (!client_was_live && session.acp_session_id.is_none() && had_history);
+        if needs_seed {
+            let excluded = [user.id.as_str(), assistant.id.as_str()];
+            if let Some((seed, count)) = history_seed(services, session_id, &excluded).await {
+                preamble.push(seed);
+                let title = if resume_failed {
+                    if client.agent_capabilities().load_session {
+                        "恢复旧会话失败"
+                    } else {
+                        "该 Agent 不支持恢复旧会话"
+                    }
+                } else {
+                    "已开启新 ACP 会话"
+                };
+                services
+                    .notice(
+                        "warning",
+                        title,
+                        format!("已把最近 {count} 条数据库历史作为前置上下文续接，不会丢上下文"),
+                    )
+                    .await;
+            }
+        }
+    }
+    if !preamble.is_empty() {
+        let mut combined = preamble.join("\n\n---\n\n");
+        combined.push_str("\n\n---\n\n");
+        combined.push_str(&prompt_text);
+        prompt_text = combined;
     }
     let svc = services.clone();
     let sid = session_id.to_string();
@@ -1324,6 +1549,7 @@ fn normalize_choice(value: &str) -> Option<String> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_session_config(
     services: &Services,
     context: &EffectContext,
@@ -1332,6 +1558,7 @@ fn build_session_config(
     mcp: Vec<McpServerConfig>,
     model: &str,
     mode: &str,
+    acp_session_id: Option<&str>,
 ) -> SessionConfig {
     let mut config = SessionConfig::new(preset.clone(), cwd)
         .with_authorized_dirs(AuthorizedDirs::new(context.authorized_dirs.iter().cloned()))
@@ -1344,7 +1571,84 @@ fn build_session_config(
     if let Some(mode) = normalize_choice(mode) {
         config = config.with_mode(mode);
     }
+    // 有落库的 ACP 会话 id 就请求续接；Agent 不支持时客户端会退回新会话，
+    // daemon 再用数据库历史补种子（见 `history_seed`）。
+    if let Some(session_id) = acp_session_id.filter(|value| !value.trim().is_empty()) {
+        config = config.with_load_session(session_id);
+    }
     config
+}
+
+/// 把最近 N 条数据库历史压成续接种子（排除本轮刚插入的用户消息与助手占位）。
+async fn history_seed(
+    services: &Services,
+    session_id: &str,
+    excluded: &[&str],
+) -> Option<(String, usize)> {
+    let repos = services.repos.clone();
+    let sid = session_id.to_string();
+    let excluded: Vec<String> = excluded.iter().map(|id| (*id).to_string()).collect();
+    let rows = crate::blocking(move || {
+        repos
+            .messages
+            .list_recent(&sid, (FORK_SEED_MESSAGES as i64) + 2)
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .ok()?;
+    let kept: Vec<Message> = rows
+        .into_iter()
+        .filter(|row| !excluded.iter().any(|id| id == &row.id))
+        .collect();
+    if kept.is_empty() {
+        return None;
+    }
+    let count = kept.len();
+    Some((fork_seed(&kept), count))
+}
+
+/// 已启用技能的首次上下文（名称 + 路径 + 版本，供 Agent 自己决定何时读取）。
+async fn skills_preamble(services: &Services, agent_id: &str) -> Option<String> {
+    let repos = services.repos.clone();
+    let agent = agent_id.to_string();
+    let rows = crate::blocking(move || {
+        repos
+            .skills
+            .list_by_agent(&agent, 0, 200)
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .ok()?;
+    let enabled: Vec<Skill> = rows.into_iter().filter(|skill| skill.enabled).collect();
+    if enabled.is_empty() {
+        return None;
+    }
+    let mut out = String::from(
+        "以下是本会话已启用的技能。需要时请按名称/路径读取并遵循其中的说明；未启用的技能不要使用：\n",
+    );
+    for skill in enabled {
+        out.push_str("- ");
+        out.push_str(&skill.name);
+        if let Some(path) = skill
+            .path
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+        {
+            out.push_str("（路径：");
+            out.push_str(path);
+            out.push('）');
+        }
+        if let Some(version) = skill
+            .version
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+        {
+            out.push_str(" · 版本 ");
+            out.push_str(version);
+        }
+        out.push('\n');
+    }
+    Some(out)
 }
 
 async fn load_mcp_for_agent(services: &Services, agent_id: &str) -> Vec<McpServerConfig> {
@@ -1876,6 +2180,8 @@ async fn git_commit(services: &Services, context: &EffectContext, message: &str)
                     format!("{} {}", commit.short_sha(), commit.summary),
                 )
                 .await;
+            // 提交历史变了：分支条与「最近提交」一起刷新。
+            push_branch_list(services, context).await;
         }
         Err(error) => services.error(format!("提交失败：{error}")).await,
     }
@@ -1987,6 +2293,9 @@ pub async fn push_branch_list(services: &Services, context: &EffectContext) {
                     current: String::new(),
                 })
                 .await;
+            services
+                .update(ViewUpdate::Commits { items: Vec::new() })
+                .await;
             return;
         }
     };
@@ -1996,11 +2305,13 @@ pub async fn push_branch_list(services: &Services, context: &EffectContext) {
             .current_branch()
             .map_err(|error| error.to_string())?
             .unwrap_or_default();
-        Ok((branches, current))
+        // 提交历史读失败不该拖垮分支条：空列表 + 下一轮刷新即可。
+        let commits = repo.log(COMMIT_HISTORY_LIMIT).unwrap_or_default();
+        Ok((branches, current, commits))
     })
     .await;
     match listed {
-        Ok((branches, current)) => {
+        Ok((branches, current, commits)) => {
             let items = branches
                 .iter()
                 .map(|branch| agents_ui::BranchVm {
@@ -2010,6 +2321,19 @@ pub async fn push_branch_list(services: &Services, context: &EffectContext) {
                 .collect();
             services
                 .update(ViewUpdate::BranchList { items, current })
+                .await;
+            let commits = commits
+                .iter()
+                .map(|commit| agents_ui::CommitVm {
+                    sha: commit.sha.clone(),
+                    short_sha: commit.short_sha().to_string(),
+                    summary: commit.summary.clone(),
+                    author: commit.author.clone(),
+                    time: format_commit_time(&commit.time),
+                })
+                .collect();
+            services
+                .update(ViewUpdate::Commits { items: commits })
                 .await;
         }
         Err(error) => services.error(format!("读取分支列表失败：{error}")).await,
@@ -5339,15 +5663,59 @@ async fn add_mcp_server(services: &Services, spec: &str) {
             return;
         }
     };
-    if parsed.name.trim().is_empty() || parsed.command.trim().is_empty() {
-        services.error("MCP 规格缺少 name 或 command").await;
+    let transport = parsed
+        .transport
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| {
+            // 只给 url 不给 transport 时按远程处理，避免把远程地址当命令校验。
+            if parsed.command.trim().is_empty() && parsed.url.is_some() {
+                "http"
+            } else {
+                "stdio"
+            }
+        })
+        .to_ascii_lowercase();
+    let remote = match transport.as_str() {
+        "stdio" => None,
+        "http" => Some(agents_runtime::mcp::McpTransport::Http),
+        "sse" => Some(agents_runtime::mcp::McpTransport::Sse),
+        other => {
+            services
+                .error(format!(
+                    "未知 MCP 传输方式 `{other}`（只能是 stdio / http / sse）"
+                ))
+                .await;
+            return;
+        }
+    };
+    if parsed.name.trim().is_empty() {
+        services.error("MCP 规格缺少 name").await;
         return;
     }
-    let mut config = agents_runtime::mcp::McpServerConfig::stdio(parsed.command.trim())
-        .with_args(parsed.args.clone());
-    for (key, value) in &parsed.env {
-        config = config.with_env(key.clone(), value.clone());
-    }
+    let config = match remote {
+        Some(kind) => {
+            let url = parsed.url.as_deref().unwrap_or("").trim();
+            if url.is_empty() {
+                services.error("远程 MCP 规格缺少 url").await;
+                return;
+            }
+            agents_runtime::mcp::McpServerConfig::remote(url, kind)
+        }
+        None => {
+            if parsed.command.trim().is_empty() {
+                services.error("stdio MCP 规格缺少 command").await;
+                return;
+            }
+            let mut config = agents_runtime::mcp::McpServerConfig::stdio(parsed.command.trim())
+                .with_args(parsed.args.clone());
+            for (key, value) in &parsed.env {
+                config = config.with_env(key.clone(), value.clone());
+            }
+            config
+        }
+    };
     if let Err(error) = config.validate() {
         services.error(format!("MCP 配置无效：{error}")).await;
         return;
@@ -5358,11 +5726,17 @@ async fn add_mcp_server(services: &Services, spec: &str) {
         id: agents_db::new_id(),
         agent_id: "builtin".to_string(),
         name: parsed.name.trim().to_string(),
-        transport: "stdio".to_string(),
-        command: Some(parsed.command.trim().to_string()),
+        transport: transport.clone(),
+        command: (remote.is_none() && !parsed.command.trim().is_empty())
+            .then(|| parsed.command.trim().to_string()),
         args_json: Some(serde_json::to_string(&parsed.args).unwrap_or_else(|_| "[]".to_string())),
         env_json: Some(serde_json::to_string(&parsed.env).unwrap_or_else(|_| "{}".to_string())),
-        url: None,
+        url: parsed
+            .url
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string),
         enabled: true,
         source: Some("manual".to_string()),
     };
@@ -5374,25 +5748,37 @@ async fn add_mcp_server(services: &Services, spec: &str) {
             .map_err(|error| error.to_string())?;
         let mut registry = McpRegistry::new(&config_dir.join("mcp.json"));
         let _ = registry.load();
-        // 写回完整的 stdio 配置（命令 + 参数 + 环境变量），否则 mcp.json 里的
-        // 服务器会因为缺参数而起不来。
-        let mut config = agents_runtime::mcp::McpServerConfig::stdio(
-            row_for_db.command.clone().unwrap_or_default(),
-        );
-        let args: Vec<String> = row_for_db
-            .args_json
-            .as_deref()
-            .and_then(|text| serde_json::from_str(text).ok())
-            .unwrap_or_default();
-        let env: std::collections::BTreeMap<String, String> = row_for_db
-            .env_json
-            .as_deref()
-            .and_then(|text| serde_json::from_str(text).ok())
-            .unwrap_or_default();
-        config = config.with_args(args);
-        for (key, value) in env {
-            config = config.with_env(key, value);
-        }
+        // 写回完整配置（stdio：命令 + 参数 + 环境变量；远程：url + 传输）。
+        let config = if row_for_db.transport == "stdio" {
+            let mut config = agents_runtime::mcp::McpServerConfig::stdio(
+                row_for_db.command.clone().unwrap_or_default(),
+            );
+            let args: Vec<String> = row_for_db
+                .args_json
+                .as_deref()
+                .and_then(|text| serde_json::from_str(text).ok())
+                .unwrap_or_default();
+            let env: std::collections::BTreeMap<String, String> = row_for_db
+                .env_json
+                .as_deref()
+                .and_then(|text| serde_json::from_str(text).ok())
+                .unwrap_or_default();
+            config = config.with_args(args);
+            for (key, value) in env {
+                config = config.with_env(key, value);
+            }
+            config
+        } else {
+            let kind = if row_for_db.transport == "sse" {
+                agents_runtime::mcp::McpTransport::Sse
+            } else {
+                agents_runtime::mcp::McpTransport::Http
+            };
+            agents_runtime::mcp::McpServerConfig::remote(
+                row_for_db.url.clone().unwrap_or_default(),
+                kind,
+            )
+        };
         let _ = registry.upsert(&row_for_db.name, config);
         let _ = registry.save();
         Ok(())
@@ -5401,9 +5787,22 @@ async fn add_mcp_server(services: &Services, spec: &str) {
     match result {
         Ok(()) => {
             services.reload(ReloadWhat::Mcp).await;
-            services
-                .notice("success", "MCP Server 已添加", row.name)
-                .await;
+            if row.transport == "stdio" {
+                services
+                    .notice("success", "MCP Server 已添加", row.name)
+                    .await;
+            } else {
+                services
+                    .notice(
+                        "warning",
+                        "远程 MCP Server 已保存",
+                        format!(
+                            "{}：当前 ACP 仅支持 stdio，暂不注入 Agent 会话（配置已写入 mcp.json）",
+                            row.name
+                        ),
+                    )
+                    .await;
+            }
         }
         Err(error) => {
             services
@@ -5773,6 +6172,12 @@ struct McpSpecInput {
     args: Vec<String>,
     #[serde(default)]
     env: std::collections::BTreeMap<String, String>,
+    /// `stdio`（默认）/ `http` / `sse`。
+    #[serde(default)]
+    transport: Option<String>,
+    /// 远程服务器的地址。
+    #[serde(default)]
+    url: Option<String>,
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -6447,8 +6852,9 @@ fn tail_text(bytes: &[u8], limit: usize) -> String {
     out
 }
 
-async fn refresh(services: &Services, what: &str) {
+async fn refresh(services: &Services, context: &EffectContext, what: &str) {
     match what {
+        "git" => push_branch_list(services, context).await,
         "board" => {
             services.reload(ReloadWhat::Board).await;
         }
@@ -7063,6 +7469,13 @@ pub fn effect_inventory() -> Vec<Effect> {
         Effect::Refresh {
             what: "board".to_string(),
         },
+        Effect::LoadTreeChildren {
+            path: "/tmp".to_string(),
+        },
+        Effect::SearchFiles {
+            query: "main".to_string(),
+        },
+        Effect::ResetLayout,
         Effect::SaveLayout {
             split_ratio: 0.72,
             bottom_ratio: 0.28,
@@ -7266,7 +7679,7 @@ mod tests {
         // R5 再加 16 个（浏览器 CDP / 截图 / CUA 11 个 + MCP 注册表 5 个）。
         // R6 再加 2 个（PR 文件列表 / 仓库分页）。
         // 以源码为真源钉住数量：新增变体时 `execute` 的穷尽 match 会先编译失败。
-        assert_eq!(effect_inventory().len(), 114);
+        assert_eq!(effect_inventory().len(), 117);
     }
 
     #[test]
@@ -10249,6 +10662,178 @@ mod p1_tests {
         assert!(note.contains("未定价"), "{note}");
         assert!(note.contains("mystery-model"), "要点名：{note}");
     }
+
+    // ── P0：懒加载文件树 / 布局重置 / 提交历史 / 远程 MCP ──────────────
+
+    #[tokio::test]
+    async fn lazy_tree_loads_one_level_and_search_walks_deep() -> TestResult {
+        let mut rig = TestRig::new()?;
+        let workspace = rig.add_workspace_blocking("w", rig.authorized.path())?;
+        let ctx = context_for(&rig, &workspace);
+        let nested = rig.authorized.path().join("src/deep");
+        std::fs::create_dir_all(&nested)?;
+        std::fs::write(nested.join("main.rs"), "fn main() {}")?;
+        std::fs::write(rig.authorized.path().join("README.md"), "# hi")?;
+
+        execute(
+            &rig.services,
+            &ctx,
+            Effect::LoadTreeChildren {
+                path: rig
+                    .authorized
+                    .path()
+                    .join("src")
+                    .to_string_lossy()
+                    .to_string(),
+            },
+        )
+        .await;
+        let updates = rig.updates();
+        let (path, nodes) = updates
+            .iter()
+            .find_map(|update| match update {
+                ViewUpdate::TreeChildren { path, nodes } => Some((path.clone(), nodes.clone())),
+                _ => None,
+            })
+            .ok_or("没有 TreeChildren")?;
+        assert!(path.ends_with("src"), "{path}");
+        assert_eq!(nodes.len(), 1, "只读一层：{nodes:?}");
+        assert_eq!(nodes[0].label, "deep");
+        assert!(nodes[0].children.is_empty(), "子目录内容不能预读");
+
+        execute(
+            &rig.services,
+            &ctx,
+            Effect::SearchFiles {
+                query: "main".to_string(),
+            },
+        )
+        .await;
+        let updates = rig.updates();
+        let (query, nodes) = updates
+            .iter()
+            .find_map(|update| match update {
+                ViewUpdate::FileSearchResults { query, nodes } => {
+                    Some((query.clone(), nodes.clone()))
+                }
+                _ => None,
+            })
+            .ok_or("没有 FileSearchResults")?;
+        assert_eq!(query, "main");
+        assert_eq!(nodes.len(), 1, "只保留命中链路：{nodes:?}");
+        assert_eq!(nodes[0].label, "src");
+        assert_eq!(nodes[0].children[0].label, "deep");
+        assert_eq!(nodes[0].children[0].children[0].label, "main.rs");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reset_layout_clears_persisted_ratios_and_tabs() -> TestResult {
+        let mut rig = TestRig::new()?;
+        let workspace = rig.add_workspace_blocking("w", rig.authorized.path())?;
+        let ctx = context_for(&rig, &workspace);
+        assert!(rig.services.repos.workspaces.update_layout(
+            &workspace.id,
+            Some(0.6),
+            Some(0.3),
+            Some(r#"["/tmp/a"]"#)
+        )?);
+
+        execute(&rig.services, &ctx, Effect::ResetLayout).await;
+        let updates = rig.updates();
+        assert!(errors(&updates).is_empty(), "{}", errors(&updates));
+        let stored = rig
+            .services
+            .repos
+            .workspaces
+            .get(&workspace.id)?
+            .ok_or("工作区不见了")?;
+        assert_eq!(stored.split_ratio, None);
+        assert_eq!(stored.bottom_ratio, None);
+        assert!(stored.open_tabs().is_empty(), "{:?}", stored.open_tabs_json);
+        assert!(
+            updates.iter().any(|update| matches!(
+                update,
+                ViewUpdate::FileTabs { tabs, active } if tabs.is_empty() && active.is_none()
+            )),
+            "UI 必须收到空标签条：{updates:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn branch_refresh_also_pushes_recent_commits() -> TestResult {
+        let mut rig = TestRig::new()?;
+        let workspace = rig.add_workspace_blocking("w", rig.authorized.path())?;
+        init_repo(rig.authorized.path())?;
+        let ctx = context_for(&rig, &workspace);
+
+        push_branch_list(&rig.services, &ctx).await;
+        let updates = rig.updates();
+        let commits = updates
+            .iter()
+            .find_map(|update| match update {
+                ViewUpdate::Commits { items } => Some(items.clone()),
+                _ => None,
+            })
+            .ok_or("没有 Commits")?;
+        assert_eq!(commits.len(), 1, "初始仓库只有一条提交");
+        assert_eq!(commits[0].summary, "初始提交");
+        assert_eq!(commits[0].short_sha.len(), 7);
+        assert!(
+            !commits[0].time.contains('T'),
+            "时间要格式化成空格：{}",
+            commits[0].time
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn remote_mcp_is_saved_with_an_explicit_not_injected_note() -> TestResult {
+        let mut rig = TestRig::new()?;
+        let ctx = context(&rig);
+        execute(
+            &rig.services,
+            &ctx,
+            Effect::AddMcpServer {
+                spec: r#"{"name":"remote","transport":"http","url":"https://example.com/mcp"}"#
+                    .to_string(),
+            },
+        )
+        .await;
+        let mut messages = rig.messages();
+        let updates: Vec<ViewUpdate> = messages
+            .drain(..)
+            .filter_map(|message| match message {
+                Msg::Update(update) => Some(update),
+                _ => None,
+            })
+            .collect();
+        assert!(errors(&updates).is_empty(), "{}", errors(&updates));
+
+        let row = rig
+            .services
+            .repos
+            .mcp
+            .list_by_agent("builtin", 0, 10)?
+            .into_iter()
+            .find(|row| row.name == "remote")
+            .ok_or("远程 MCP 没有落库")?;
+        assert_eq!(row.transport, "http");
+        assert_eq!(row.url.as_deref(), Some("https://example.com/mcp"));
+        assert!(row.command.is_none());
+        assert_eq!(
+            convert::mcp_vm(&row).note,
+            "当前 ACP 仅支持 stdio，暂不注入"
+        );
+        assert!(
+            load_mcp_for_agent(&rig.services, "builtin")
+                .await
+                .is_empty(),
+            "远程 MCP 不能静默进入 ACP 配置"
+        );
+        Ok(())
+    }
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -10378,6 +10963,10 @@ mod r4_tests {
             .ok_or("交接会话没有落库")?;
         assert_eq!(child.parent_session_id.as_deref(), Some(source.id.as_str()));
         assert_eq!(child.agent_id, "codex");
+        assert!(
+            child.acp_session_id.is_none(),
+            "交接会话是目标 Agent 的新会话"
+        );
         assert!(child.title.starts_with("交接："), "{}", child.title);
         assert_eq!(child.workspace_id, source.workspace_id);
 
@@ -10449,6 +11038,10 @@ mod r4_tests {
         let child = &children[0];
         assert!(child.title.starts_with("分支："), "{}", child.title);
         assert_eq!(child.agent_id, source.agent_id);
+        assert!(
+            child.acp_session_id.is_none(),
+            "分叉会话不能继承父会话的 ACP id"
+        );
 
         let copies = rig.services.repos.messages.list_page(&child.id, 0, 10)?;
         assert_eq!(copies.len(), 2, "只复制截至分叉点的两条");
@@ -12079,6 +12672,266 @@ mod r5_tests {
             .any(|update| matches!(update, ViewUpdate::McpRolledBack { .. })));
         let doc: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&config_path)?)?;
         assert!(doc["mcpServers"]["filesystem"].is_null());
+        Ok(())
+    }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// P0：ACP 会话续接（真实子进程 fixture，模拟 daemon 重启）
+// ═══════════════════════════════════════════════════════════════════════════
+
+#[cfg(all(test, unix))]
+mod p0_resume_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::time::Duration;
+
+    use agents_db::{CustomAgent, Workspace};
+
+    use crate::test_support::TestRig;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    /// 用 fixtures 里的假 ACP Agent，附加续接测试需要的环境变量。
+    fn fake_agent(env: &[(&str, &str)], log: &Path) -> CustomAgent {
+        let command = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join("fake-acp-agent.sh");
+        let mut agent = CustomAgent::new("Fake ACP", command.to_string_lossy().to_string());
+        agent.id = "fake".to_string();
+        let mut map: BTreeMap<String, String> = BTreeMap::new();
+        map.insert(
+            "FAKE_ACP_LOG".to_string(),
+            log.to_string_lossy().to_string(),
+        );
+        for (key, value) in env {
+            map.insert((*key).to_string(), (*value).to_string());
+        }
+        agent.env_json = Some(serde_json::to_string(&map).unwrap_or_else(|_| "{}".to_string()));
+        agent
+    }
+
+    fn context(rig: &TestRig, workspace: &Workspace) -> EffectContext {
+        EffectContext {
+            settings: rig.services.settings_hint(),
+            authorized_dirs: vec![rig.authorized.path().to_path_buf()],
+            workspace_id: Some(workspace.id.clone()),
+            workspace_root: Some(PathBuf::from(&workspace.root_path)),
+            active_session: None,
+        }
+    }
+
+    /// 等到本回合结束，返回期间收到的其它消息（通知 / 刷新）。
+    async fn wait_turn(rig: &mut TestRig) -> Result<Vec<Msg>, String> {
+        let mut seen = Vec::new();
+        loop {
+            match tokio::time::timeout(Duration::from_secs(20), rig.rx.recv()).await {
+                Ok(Some(Msg::PromptDone { result, .. })) => {
+                    result.map_err(|error| format!("回合失败：{error}"))?;
+                    return Ok(seen);
+                }
+                Ok(Some(message)) => seen.push(message),
+                Ok(None) => return Err("总线已关闭".to_string()),
+                Err(_) => return Err("等待回合结束超时".to_string()),
+            }
+        }
+    }
+
+    /// 读出 fixture 记录的请求日志。
+    fn request_log(path: &Path) -> Result<Vec<serde_json::Value>, Box<dyn std::error::Error>> {
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        Ok(text
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect())
+    }
+
+    fn prompt_texts(log: &[serde_json::Value]) -> Vec<String> {
+        log.iter()
+            .filter(|entry| entry["method"] == "session/prompt")
+            .filter_map(|entry| {
+                entry["params"]["prompt"]
+                    .as_array()
+                    .and_then(|parts| parts.first())
+                    .and_then(|part| part["text"].as_str())
+                    .map(str::to_string)
+            })
+            .collect()
+    }
+
+    fn notices(messages: &[Msg]) -> Vec<(String, String)> {
+        messages
+            .iter()
+            .filter_map(|message| match message {
+                Msg::Notice { title, body, .. } => Some((title.clone(), body.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn restart_resumes_the_same_acp_session_without_reseeding() -> TestResult {
+        let log = std::env::temp_dir().join(format!(
+            "melody-resume-{}-{}.jsonl",
+            std::process::id(),
+            agents_db::now_ms()
+        ));
+        let _ = std::fs::remove_file(&log);
+        let mut rig =
+            TestRig::with_custom_agent(fake_agent(&[("FAKE_ACP_LOAD_SESSION", "1")], &log))?;
+        let workspace = rig.add_workspace_blocking("w", rig.authorized.path())?;
+        let session = Session::new(&workspace.id, "fake", "续接测试");
+        rig.services.repos.sessions.insert(&session)?;
+        let ctx = context(&rig, &workspace);
+
+        assert!(send_prompt(&rig.services, &ctx, &session.id, "第一条", &[], "", "", "").await);
+        wait_turn(&mut rig).await?;
+        let stored = rig
+            .services
+            .repos
+            .sessions
+            .get(&session.id)?
+            .ok_or("会话不见了")?;
+        assert_eq!(
+            stored.acp_session_id.as_deref(),
+            Some("fake-1"),
+            "首次 session/new 的 id 必须立刻落库"
+        );
+
+        // 模拟 daemon 重启：关掉客户端（进程退出），但数据库保留。
+        rig.services.acp.close(&session.id).await;
+        assert!(send_prompt(&rig.services, &ctx, &session.id, "第二条", &[], "", "", "").await);
+        wait_turn(&mut rig).await?;
+
+        let log = request_log(&log)?;
+        let loads: Vec<&serde_json::Value> = log
+            .iter()
+            .filter(|entry| entry["method"] == "session/load")
+            .collect();
+        assert_eq!(loads.len(), 1, "重启后必须走 session/load");
+        assert_eq!(loads[0]["params"]["sessionId"], "fake-1");
+        assert_eq!(
+            log.iter()
+                .filter(|entry| entry["method"] == "session/new")
+                .count(),
+            1,
+            "续接成功时第二次进程不能再调 session/new"
+        );
+        let prompts = prompt_texts(&log);
+        assert_eq!(
+            prompts.last().map(String::as_str),
+            Some("第二条"),
+            "续接成功时不该再拼历史种子：{prompts:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn restart_falls_back_to_history_seed_when_agent_refuses_load() -> TestResult {
+        let log = std::env::temp_dir().join(format!(
+            "melody-resume-fallback-{}-{}.jsonl",
+            std::process::id(),
+            agents_db::now_ms()
+        ));
+        let _ = std::fs::remove_file(&log);
+        let mut rig =
+            TestRig::with_custom_agent(fake_agent(&[("FAKE_ACP_REFUSE_LOAD", "1")], &log))?;
+        let workspace = rig.add_workspace_blocking("w", rig.authorized.path())?;
+        let session = Session::new(&workspace.id, "fake", "降级测试");
+        rig.services.repos.sessions.insert(&session)?;
+        let ctx = context(&rig, &workspace);
+
+        assert!(send_prompt(&rig.services, &ctx, &session.id, "第一条", &[], "", "", "").await);
+        wait_turn(&mut rig).await?;
+        rig.services.acp.close(&session.id).await;
+
+        assert!(send_prompt(&rig.services, &ctx, &session.id, "第二条", &[], "", "", "").await);
+        let messages = wait_turn(&mut rig).await?;
+        let prompts = prompt_texts(&request_log(&log)?);
+        let last = prompts.last().ok_or("没有收到 prompt")?;
+        assert!(
+            last.contains("第一条") && last.contains("第二条"),
+            "降级后必须把历史作为前置上下文：{last}"
+        );
+        let titles: Vec<String> = notices(&messages).into_iter().map(|pair| pair.0).collect();
+        assert!(
+            titles.iter().any(|title| title.contains("恢复旧会话失败")),
+            "UI 必须明确提示续接失败：{titles:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn enabled_skills_are_injected_once_per_acp_session() -> TestResult {
+        let log = std::env::temp_dir().join(format!(
+            "melody-skills-{}-{}.jsonl",
+            std::process::id(),
+            agents_db::now_ms()
+        ));
+        let _ = std::fs::remove_file(&log);
+        let mut rig =
+            TestRig::with_custom_agent(fake_agent(&[("FAKE_ACP_LOAD_SESSION", "1")], &log))?;
+        let workspace = rig.add_workspace_blocking("w", rig.authorized.path())?;
+        let session = Session::new(&workspace.id, "fake", "技能注入");
+        rig.services.repos.sessions.insert(&session)?;
+        let mut skill = Skill::new("fake", "code-review");
+        skill.path = Some("/skills/code-review/SKILL.md".to_string());
+        skill.version = Some("1.2.0".to_string());
+        rig.services.repos.skills.insert(&skill)?;
+        let ctx = context(&rig, &workspace);
+
+        assert!(send_prompt(&rig.services, &ctx, &session.id, "第一条", &[], "", "", "").await);
+        wait_turn(&mut rig).await?;
+        let prompts = prompt_texts(&request_log(&log)?);
+        let first = prompts.first().ok_or("没有收到第一条 prompt")?;
+        assert!(first.contains("code-review"), "{first}");
+        assert!(first.contains("/skills/code-review/SKILL.md"), "{first}");
+        assert!(first.contains("1.2.0"), "{first}");
+
+        assert!(send_prompt(&rig.services, &ctx, &session.id, "第二条", &[], "", "", "").await);
+        wait_turn(&mut rig).await?;
+        let prompts = prompt_texts(&request_log(&log)?);
+        assert_eq!(
+            prompts.last().map(String::as_str),
+            Some("第二条"),
+            "同一 ACP 会话只注入一次技能清单：{prompts:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn legacy_session_without_acp_id_seeds_its_db_history() -> TestResult {
+        let log = std::env::temp_dir().join(format!(
+            "melody-resume-legacy-{}-{}.jsonl",
+            std::process::id(),
+            agents_db::now_ms()
+        ));
+        let _ = std::fs::remove_file(&log);
+        let mut rig = TestRig::with_custom_agent(fake_agent(&[], &log))?;
+        let workspace = rig.add_workspace_blocking("w", rig.authorized.path())?;
+        let session = Session::new(&workspace.id, "fake", "老会话");
+        rig.services.repos.sessions.insert(&session)?;
+        let mut old = Message::new(&session.id, MessageRole::User, "重启前的上下文");
+        old.created_at = agents_db::now_ms() - 60_000;
+        rig.services.repos.messages.insert(&old)?;
+        let ctx = context(&rig, &workspace);
+
+        assert!(send_prompt(&rig.services, &ctx, &session.id, "继续", &[], "", "", "").await);
+        let messages = wait_turn(&mut rig).await?;
+        let prompts = prompt_texts(&request_log(&log)?);
+        let last = prompts.last().ok_or("没有收到 prompt")?;
+        assert!(
+            last.contains("重启前的上下文") && last.contains("继续"),
+            "没有 acp_session_id 的老会话必须补历史种子：{last}"
+        );
+        let titles: Vec<String> = notices(&messages).into_iter().map(|pair| pair.0).collect();
+        assert!(
+            titles
+                .iter()
+                .any(|title| title.contains("已开启新 ACP 会话")),
+            "UI 必须提示这是新 ACP 会话：{titles:?}"
+        );
         Ok(())
     }
 }

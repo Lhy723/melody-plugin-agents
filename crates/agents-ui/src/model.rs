@@ -146,6 +146,15 @@ pub struct SessionVm {
     /// 是否存在 worktree。
     #[serde(default)]
     pub has_worktree: bool,
+    /// 是否是从外部历史文件导入的会话（只读回放，除非用户继续发送）。
+    #[serde(default)]
+    pub imported: bool,
+    /// 导入源文件当前是否还在（`false` 表示源已失效，只能看库内副本）。
+    #[serde(default)]
+    pub history_alive: bool,
+    /// 是否已经有可续接的 ACP 会话 id。
+    #[serde(default)]
+    pub resumable: bool,
 }
 
 /// 消息角色。
@@ -717,6 +726,9 @@ pub struct McpServerVm {
     /// 是否启用。
     #[serde(default)]
     pub enabled: bool,
+    /// 注入说明（非 stdio 时明确标注「当前 ACP 仅支持 stdio，暂不注入」）。
+    #[serde(default)]
+    pub note: String,
 }
 
 /// 一条自动化（Cron）。
@@ -785,6 +797,25 @@ pub fn file_name(path: &str) -> String {
         Some(name) if !name.is_empty() => name.to_string(),
         _ => trimmed.to_string(),
     }
+}
+
+/// 一条 Git 提交（Git 面板的「最近提交」）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitVm {
+    /// 完整 sha。
+    pub sha: String,
+    /// 短 sha（7 位）。
+    #[serde(default)]
+    pub short_sha: String,
+    /// 提交标题（单行）。
+    #[serde(default)]
+    pub summary: String,
+    /// 作者名。
+    #[serde(default)]
+    pub author: String,
+    /// 作者时间（daemon 已格式化）。
+    #[serde(default)]
+    pub time: String,
 }
 
 /// 一个本地分支。

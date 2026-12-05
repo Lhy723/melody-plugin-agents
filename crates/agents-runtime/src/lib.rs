@@ -19,7 +19,6 @@
 //! | [`cdp`] | Chrome DevTools Protocol：DOM / Console / 截图 | [`cdp::CdpTransport`] |
 //! | [`mcp_registry`] | MCP Registry 搜索 + 安装预览 | [`http::HttpTransport`] |
 //! | [`server`] | 可选 Axum 本地 HTTP + WS | [`server::ServerState`] |
-//! | [`channels`] | Telegram / 飞书 / 企业微信 | [`http::HttpTransport`] |
 //! | [`backup`] | 加密备份 `.mab`（XChaCha20-Poly1305 + Argon2id） | 文件系统 |
 //! | [`webdav`] | WebDAV 配置同步 | [`http::HttpTransport`] |
 //!
@@ -38,7 +37,6 @@ pub mod board;
 pub mod boot;
 pub mod browser;
 pub mod cdp;
-pub mod channels;
 pub mod cron;
 pub mod error;
 pub mod http;

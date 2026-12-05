@@ -149,6 +149,9 @@ pub struct Session {
     pub agent_id: String,
     /// 外部 Agent 的历史文件路径（导入的历史会话才有）。
     pub external_path: Option<String>,
+    /// Agent 侧的会话 id（`session/new` / `session/load` 返回；重启后续接用）。
+    #[serde(default)]
+    pub acp_session_id: Option<String>,
     /// 标题（列表与搜索都靠它）。
     pub title: String,
     /// 模型名。
@@ -180,6 +183,7 @@ impl Session {
             workspace_id: workspace_id.into(),
             agent_id: agent_id.into(),
             external_path: None,
+            acp_session_id: None,
             title: title.into(),
             model: None,
             reasoning_effort: None,

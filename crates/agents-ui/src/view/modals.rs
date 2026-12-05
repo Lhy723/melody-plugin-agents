@@ -64,7 +64,59 @@ impl AgentsView {
         if self.pr_files.is_some() {
             modals.push(self.build_pr_files_modal());
         }
+        if self.confirm_delete.is_some() {
+            modals.push(self.build_confirm_delete_modal());
+        }
         modals
+    }
+
+    /// 删除分支 / Worktree 的二次确认。
+    ///
+    /// 两种动作都不可逆（分支删除会让未合并提交变成悬空对象，Worktree 删除会
+    /// 丢掉未提交改动），所以按钮点下去只打开这个模态，确认后才发 Effect。
+    fn build_confirm_delete_modal(&self) -> ViewNode {
+        let Some(confirm) = &self.confirm_delete else {
+            return ViewNode::Spacer;
+        };
+        let (title, warning) = match &confirm.target {
+            DeleteTarget::Branch(_) => (
+                "删除分支",
+                "未合并的分支会被 Git 拒绝；已合并分支删除后无法从界面恢复。",
+            ),
+            DeleteTarget::Worktree(_) => (
+                "删除 Worktree",
+                "目录会被递归删除，里面未提交的改动无法找回。",
+            ),
+        };
+        let children = vec![
+            alert(
+                "这个操作不可撤销",
+                Some(warning.to_string()),
+                ColorToken::Danger,
+            ),
+            muted_text("目标"),
+            text(crate::text::truncate_chars(&confirm.label, 200)),
+            hstack(vec![
+                ViewNode::Spacer,
+                small_button(CONFIRM_DELETE_CANCEL, "取消", None),
+                ViewNode::Button {
+                    id: CONFIRM_DELETE_OK.to_string(),
+                    label: "确认删除".to_string(),
+                    style: ButtonStyle::Danger,
+                    disabled: false,
+                    icon: Some("trash-2".to_string()),
+                    tooltip: Some("确认后立即执行".to_string()),
+                    loading: false,
+                    size: ControlSize::Sm,
+                },
+            ]),
+        ];
+        ViewNode::Modal {
+            id: MODAL_CONFIRM_DELETE.to_string(),
+            open: true,
+            title: title.to_string(),
+            child: Box::new(vstack_gap(Spacing::Sm, children)),
+        }
     }
 
     /// 拉取请求文件变更：路径 / 状态 / 增删行数，空态与失败态各有说明。

@@ -734,3 +734,79 @@ async fn shutdown_is_idempotent_and_marks_session_closed() -> TestResult {
     assert!(matches!(outcome, Err(AcpError::SessionClosed)));
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn resume_loads_the_previous_session_when_supported() -> TestResult {
+    let dir = TempDir::new("resume-ok")?;
+    let mut mock = MockSession::start(MockBehavior::default());
+    let (reader, writer) = mock.take_stdio().ok_or("Mock 的读写端已被取走")?;
+    let (client, handle) = AcpClient::spawn_with_stdio(
+        config(dir.path()).with_load_session("previous-session"),
+        reader,
+        writer,
+    )
+    .await?;
+
+    assert_eq!(handle.session_id, "previous-session");
+    assert!(client.resumed(), "session/load 成功时必须标记为已续接");
+    assert!(client.load_requested());
+    assert_eq!(mock.requests_of("session/load").len(), 1);
+    assert!(
+        mock.requests_of("session/new").is_empty(),
+        "续接成功时不能再开新会话"
+    );
+    let load = &mock.requests_of("session/load")[0].params;
+    assert_eq!(load["sessionId"], "previous-session");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn resume_falls_back_to_new_session_when_load_is_rejected() -> TestResult {
+    let dir = TempDir::new("resume-reject")?;
+    let behavior = MockBehavior {
+        reject_load: true,
+        ..MockBehavior::default()
+    };
+    let mut mock = MockSession::start(behavior);
+    let (reader, writer) = mock.take_stdio().ok_or("Mock 的读写端已被取走")?;
+    let (client, handle) = AcpClient::spawn_with_stdio(
+        config(dir.path()).with_load_session("stale-session"),
+        reader,
+        writer,
+    )
+    .await?;
+
+    assert_eq!(handle.session_id, "mock-session-1", "应退回 session/new");
+    assert!(!client.resumed());
+    assert!(client.load_requested(), "要能区分「没续」与「想续没续上」");
+    assert_eq!(mock.requests_of("session/load").len(), 1);
+    assert_eq!(mock.requests_of("session/new").len(), 1);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn resume_is_skipped_when_agent_does_not_declare_load_session() -> TestResult {
+    let dir = TempDir::new("resume-unsupported")?;
+    let behavior = MockBehavior {
+        supports_load_session: false,
+        ..MockBehavior::default()
+    };
+    let mut mock = MockSession::start(behavior);
+    let (reader, writer) = mock.take_stdio().ok_or("Mock 的读写端已被取走")?;
+    let (client, handle) = AcpClient::spawn_with_stdio(
+        config(dir.path()).with_load_session("previous-session"),
+        reader,
+        writer,
+    )
+    .await?;
+
+    assert_eq!(handle.session_id, "mock-session-1");
+    assert!(!client.resumed());
+    assert!(client.load_requested());
+    assert!(
+        mock.requests_of("session/load").is_empty(),
+        "未声明 loadSession 时不该发 session/load"
+    );
+    assert_eq!(mock.requests_of("session/new").len(), 1);
+    Ok(())
+}

@@ -11,9 +11,10 @@
 //! 拒绝；16 KiB 以上的文件只读展示；非 UTF-8 只读展示。**只读文件不允许
 //! 保存** —— 否则把截断后的前 16 KiB 写回去，等于亲手删掉文件尾部。
 //!
-//! 限制：宿主目前没有把文件树展开事件回传给插件（`TreeNodeToggled` 只在 UI
-//! 内部折叠），因此这里预扫两层：根 + 每个子目录的一层。既保持「打开工作区
-//! 立即可用」，又不会把整棵树读进内存。
+//! 懒加载：根目录只扫一层，用户展开某个目录时 UI 发 `LoadTreeChildren`，
+//! daemon 只读那一层（[`scan_children`]）。任意深度的项目都能按需展开，内存
+//! 里始终只有「用户真正看过的目录」。文件名搜索走 [`search_files`]，按需遍历
+//! 并返回匹配路径组成的树，不依赖前端已经展开到哪一层。
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -28,8 +29,10 @@ pub const MAX_ENTRIES_PER_DIR: usize = 500;
 pub const MAX_FILE_BYTES: usize = 16 * 1024;
 /// 拒绝打开的大小上限：超过它的文件不读、不进编辑区。
 pub const MAX_OPEN_BYTES: u64 = 5 * 1024 * 1024;
-/// 预扫深度：根 + 一层子目录。
-pub const TREE_DEPTH: usize = 2;
+/// 文件名搜索的最大命中数（超出截断并提示）。
+pub const MAX_SEARCH_RESULTS: usize = 200;
+/// 文件名搜索的最大目录深度（防止软链接/超深仓库把搜索拖死）。
+pub const MAX_SEARCH_DEPTH: usize = 12;
 
 /// 超过 5 MiB 时的固定中文原因（调用方原样展示）。
 pub const TOO_LARGE_NOTICE: &str = "文件超过 5 MiB，已拒绝打开";
@@ -78,12 +81,23 @@ pub struct OpenedFile {
 /// 不进入文件树的目录名。
 pub const SKIP_DIRS: &[&str] = &[".git", "node_modules", "target", ".svn", ".hg"];
 
-/// 扫描一个工作区根目录。
+/// 扫描一个工作区根目录（只扫一层；子目录在展开时再读）。
 pub fn scan_tree(root: &Path) -> Vec<FileNodeVm> {
-    scan_dir(root, 0)
+    scan_dir(root)
 }
 
-fn scan_dir(dir: &Path, depth: usize) -> Vec<FileNodeVm> {
+/// 读取一个目录的直接子节点（懒加载用）。
+///
+/// 路径必须是一个已存在的目录；文件返回空列表而不是错误（展开事件可能来自
+/// 一棵已经过期的树，报错只会制造噪音）。
+pub fn scan_children(dir: &Path) -> Vec<FileNodeVm> {
+    if !dir.is_dir() {
+        return Vec::new();
+    }
+    scan_dir(dir)
+}
+
+fn scan_dir(dir: &Path) -> Vec<FileNodeVm> {
     let Ok(read_dir) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -120,19 +134,12 @@ fn scan_dir(dir: &Path, depth: usize) -> Vec<FileNodeVm> {
 
     let mut nodes: Vec<FileNodeVm> = entries
         .into_iter()
-        .map(|(name, path, is_dir)| {
-            let children = if is_dir && depth + 1 < TREE_DEPTH {
-                scan_dir(&path, depth + 1)
-            } else {
-                Vec::new()
-            };
-            FileNodeVm {
-                path: path.to_string_lossy().to_string(),
-                label: name,
-                is_dir,
-                expanded: false,
-                children,
-            }
+        .map(|(name, path, is_dir)| FileNodeVm {
+            path: path.to_string_lossy().to_string(),
+            label: name,
+            is_dir,
+            expanded: false,
+            children: Vec::new(),
         })
         .collect();
 
@@ -140,6 +147,121 @@ fn scan_dir(dir: &Path, depth: usize) -> Vec<FileNodeVm> {
         nodes.push(FileNodeVm {
             path: dir.join("__truncated__").to_string_lossy().to_string(),
             label: format!("（仅显示前 {MAX_ENTRIES_PER_DIR} 项）"),
+            is_dir: false,
+            expanded: false,
+            children: Vec::new(),
+        });
+    }
+    nodes
+}
+
+/// 按文件名递归搜索（大小写不敏感），返回只包含命中链路的树。
+///
+/// 只收普通文件：目录名命中不代表用户想打开它，反而会把整棵子树拖进来。
+/// 命中上限 [`MAX_SEARCH_RESULTS`]、深度上限 [`MAX_SEARCH_DEPTH`]，两者都是
+/// 「截断而不是报错」——搜索是辅助功能，不该因为仓库大就失败。
+pub fn search_files(root: &Path, query: &str) -> Vec<FileNodeVm> {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() || !root.is_dir() {
+        return Vec::new();
+    }
+    let mut matches: Vec<PathBuf> = Vec::new();
+    walk_matches(root, &needle, 0, &mut matches);
+    if matches.is_empty() {
+        return Vec::new();
+    }
+    build_search_tree(root, &matches)
+}
+
+fn walk_matches(dir: &Path, needle: &str, depth: usize, matches: &mut Vec<PathBuf>) {
+    if depth >= MAX_SEARCH_DEPTH || matches.len() >= MAX_SEARCH_RESULTS {
+        return;
+    }
+    let Ok(read_dir) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<(String, PathBuf, bool)> = Vec::new();
+    for entry in read_dir.flatten().take(MAX_ENTRIES_PER_DIR + 1) {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') && name != ".github" {
+            continue;
+        }
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() {
+            continue;
+        }
+        let is_dir = file_type.is_dir();
+        if is_dir && SKIP_DIRS.contains(&name.as_str()) {
+            continue;
+        }
+        entries.push((name, path, is_dir));
+    }
+    entries.sort_by(|left, right| {
+        right
+            .2
+            .cmp(&left.2)
+            .then_with(|| left.0.to_lowercase().cmp(&right.0.to_lowercase()))
+    });
+    for (name, path, is_dir) in entries {
+        if matches.len() >= MAX_SEARCH_RESULTS {
+            return;
+        }
+        if is_dir {
+            walk_matches(&path, needle, depth + 1, matches);
+        } else if name.to_lowercase().contains(needle) {
+            matches.push(path);
+        }
+    }
+}
+
+/// 把命中路径合并成一棵「只含祖先目录 + 命中文件」的树。
+#[derive(Default)]
+struct SearchTrie {
+    dirs: std::collections::BTreeMap<String, SearchTrie>,
+    files: std::collections::BTreeMap<String, PathBuf>,
+}
+
+fn build_search_tree(root: &Path, matches: &[PathBuf]) -> Vec<FileNodeVm> {
+    let mut trie = SearchTrie::default();
+    for path in matches {
+        let Ok(relative) = path.strip_prefix(root) else {
+            continue;
+        };
+        let components: Vec<String> = relative
+            .components()
+            .map(|part| part.as_os_str().to_string_lossy().to_string())
+            .collect();
+        let Some((file, dirs)) = components.split_last() else {
+            continue;
+        };
+        let mut node = &mut trie;
+        for dir in dirs {
+            node = node.dirs.entry(dir.clone()).or_default();
+        }
+        node.files.insert(file.clone(), path.clone());
+    }
+    trie_to_nodes(root, &trie)
+}
+
+fn trie_to_nodes(root: &Path, trie: &SearchTrie) -> Vec<FileNodeVm> {
+    let mut nodes = Vec::new();
+    for (name, child) in &trie.dirs {
+        let path = root.join(name);
+        nodes.push(FileNodeVm {
+            path: path.to_string_lossy().to_string(),
+            label: name.clone(),
+            is_dir: true,
+            expanded: true,
+            children: trie_to_nodes(&path, child),
+        });
+    }
+    for (name, path) in &trie.files {
+        nodes.push(FileNodeVm {
+            path: path.to_string_lossy().to_string(),
+            label: name.clone(),
             is_dir: false,
             expanded: false,
             children: Vec::new(),
@@ -377,8 +499,42 @@ mod tests {
         assert!(!nodes.iter().any(|node| node.label == "node_modules"));
         assert!(!nodes.iter().any(|node| node.label == ".git"));
         assert!(!nodes.iter().any(|node| node.label == ".DS_Store"));
-        let src = nodes.iter().find(|node| node.label == "src");
-        assert!(src.map(|node| node.children.len() == 1).unwrap_or(false));
+        // 根只扫一层：子目录内容等用户展开时再读（懒加载）。
+        let src = nodes
+            .iter()
+            .find(|node| node.label == "src")
+            .ok_or("缺少 src")?;
+        assert!(src.children.is_empty(), "根扫描不该预读子目录");
+        let children = scan_children(&dir.path().join("src"));
+        assert_eq!(children.len(), 1);
+        assert_eq!(children[0].label, "main.rs");
+        Ok(())
+    }
+
+    #[test]
+    fn search_returns_only_matching_files_and_their_ancestors(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        std::fs::create_dir_all(dir.path().join("src/deep"))?;
+        std::fs::create_dir_all(dir.path().join("node_modules/pkg"))?;
+        std::fs::write(dir.path().join("src/deep/main.rs"), b"fn main() {}")?;
+        std::fs::write(dir.path().join("src/lib.rs"), b"")?;
+        std::fs::write(dir.path().join("README.md"), b"# hi")?;
+        std::fs::write(dir.path().join("node_modules/pkg/main.js"), b"")?;
+
+        let nodes = search_files(dir.path(), "MAIN");
+        assert_eq!(nodes.len(), 1, "根下只保留命中链路：{nodes:?}");
+        assert_eq!(nodes[0].label, "src");
+        assert!(nodes[0].expanded);
+        assert_eq!(nodes[0].children[0].label, "deep");
+        assert_eq!(nodes[0].children[0].children[0].label, "main.rs");
+        assert!(
+            search_files(dir.path(), "main")
+                .iter()
+                .all(|node| node.label != "node_modules"),
+            "重目录必须跳过"
+        );
+        assert!(search_files(dir.path(), "   ").is_empty());
         Ok(())
     }
 

@@ -117,7 +117,7 @@
 
 | 数据 | 位置 | 说明 |
 | :--- | :--- | :--- |
-| SQLite | `$MELODY_CONFIG_DIR/agents.db` | WAL + `foreign_keys=ON` + `busy_timeout=5000ms`；FTS5 `messages_fts`；迁移 v3，15 张业务表（含 `automation_runs`） |
+| SQLite | `$MELODY_CONFIG_DIR/agents.db` | WAL + `foreign_keys=ON` + `busy_timeout=5000ms`；FTS5 `messages_fts`；迁移 v4（新增 `sessions.acp_session_id`），15 张业务表（含 `automation_runs`） |
 | 插件设置 | `$MELODY_CONFIG_DIR/settings.json` | 原子写；secret-like 键名跳过；启动合并：Schema 默认 → 持久值 → 宿主显式值 |
 | 本地桥接 | `$MELODY_CONFIG_DIR/bridge.json` | `{port, protocol: 1, pid}`；仅绑定 `127.0.0.1`，unix 权限 0600；daemon 退出时清理 |
 | Worktree | `$MELODY_CONFIG_DIR/worktrees/` | 会话 / 待办的隔离工作树 |
@@ -138,25 +138,40 @@
 | 5 | 代码编辑器/文件标签 | 部分 | 无行分页（>16 KiB 只读后不能局部编辑）；关闭标签后中心面板仍显示内容但保存被拒（保守取向） |
 | 6 | Git/Worktree/冲突 | **可用** | 缺最近 20 条提交历史；Worktree 删除无二次确认 |
 | 7 | 集成终端 | **可用** | 清屏入口为按钮（协议无插件自定义快捷键，Cmd+K 由宿主决定） |
-| 8 | 多栏分屏/布局 | **可用** | 缺「重置当前布局」、窄窗自适应、抽屉/终端折叠按钮 |
+| 8 | 多栏分屏/布局 | **可用** | 已有「重置布局」；仍缺窄窗自适应、抽屉/终端折叠按钮 |
 | 9 | 项目脚手架 | 部分 | 缺空白/Next.js 模板；dry-run 预览未接 UI；无流式日志/取消 |
 | 10 | To-do 队列与 Worktree 执行 | **可用** | —（本轮补上暂停/继续与重启恢复：启动时把 running 退回 queued 并提示） |
 | 11 | Automations | **可用** | 离线期间错过的批次不补跑、不落「已跳过」（设计取向）；手动/到点重叠守卫已补 |
 | 12 | 仓库面板 | **可用** | PR 文件只读且最多 300 条（patch 每条 ≤4 KiB）；Issue/PR 分页每页 50 条 |
 | 13 | 多 Agent 平铺看板 | **可用** | progress 仍是 0/0.5/1 粗粒度；无静音/置顶/虚拟化 |
-| 14 | Skills 与 MCP 管理 | **可用** | Registry 的环境变量清单含可选项（未按 `isRequired` 过滤）；安装预览不展示远端包内容与许可证 |
+| 14 | Skills 与 MCP 管理 | **可用** | 启用的 Skills 已注入 ACP 首次上下文；远程 MCP 可保存但标注「当前 ACP 仅支持 stdio，暂不注入」；Registry 环境变量仍含可选项 |
 | 15 | Token 用量与成本 | **可用** | 无工作区/Agent/模型筛选；明细表无分页 |
 | 16 | Office/PDF 预览 | **可用** | PDF 分页图像无法内嵌（宿主无 image 槽；文本层分页可用，刷新为重新触发预览） |
 | 17 | Browser/CUA | **可用** | 截图只落盘后用系统预览打开（协议无 image 节点，不能内嵌）；DOM 选择器不转义 class 里的特殊字符；CDP 只支持环回地址 |
-| 18 | 多端延伸与外围工具 | 部分 | 无提示音/Dock 独立开关；IM 渠道明确不做（2026-12-05 决定，库保留未接） |
+| 18 | 多端延伸与外围工具 | 部分 | 无提示音/Dock 独立开关；IM 渠道明确不做（`channels.rs` 已删除） |
 
 **合计**：可用 13 / 部分 5 / 未实现 0（严格口径 0 PASS / 18 PARTIAL / 0 FAIL）。
+
+## 五点五、P0 闭环修复（`feat/p0-closures-and-cleanup`）
+
+本轮不依赖宿主新协议，先把 6 条用户可见的断链补齐：
+
+1. **ACP 会话真实续接**：迁移 4 给 `sessions` 加 `acp_session_id`；首次 `session/new` 后立刻落库，重启/关闭后再发消息时自动 `session/load`。Agent 未声明 `loadSession` 或恢复失败时，客户端退回 `session/new`，daemon 用 `fork_seed` 把最近 20 条 DB 历史压成前置上下文，并推中文警告 —— 不再静默丢上下文。导入历史会话在对话页显示「历史回放 · 源可用/源已失效」与「可续接/发送将开启新会话」徽章。
+2. **文件树懒加载**：删除 `TREE_DEPTH = 2` 预扫；根只读一层，`TreeNodeToggled` 触发 `LoadTreeChildren` 按路径读该层，`ViewUpdate::TreeChildren` 增量合并。文件名过滤走 `SearchFiles`，服务端递归搜索（跳过 `.git`/`node_modules`/`target`，上限 200 命中 / 12 层），返回只含命中链路的树。
+3. **IM 渠道死代码清理**：删除 `agents-runtime/src/channels.rs`（626 行）及模块声明/文档入口；全仓无 Telegram/飞书/企微与无限画布残留，Office 预览、Browser、看板等模块保持不动。
+4. **Git 最近提交 + 删除二次确认**：仓库页展示最近 20 条提交（短 sha / 说明 / 作者 / 时间），提交后与刷新时重拉；删除 Worktree 与删除分支都先弹 `Modal` 二次确认，确认后才发删除 Effect。
+5. **Skills 真正生效 + MCP 诚实处理**：每个新拉起的 ACP 会话注入一次「已启用技能（名称 + 路径 + 版本）」；同会话不重复注入，重连/新会话重新注入。MCP 规格支持 `transport`/`url` 并落库，非 stdio 条目在 UI 标注「暂不注入」，添加时也给出明确警告。
+6. **动态可关闭 Tab + 重置布局**：中间区在 10 个固定页之外增加会话/文件动态 Tab（`closable = true`），关闭后焦点落到同类标签，没有同类则回对话页；侧栏「重置布局」清空分栏比例与持久化打开标签。`plugin.toml` 移除未使用的 `kv` 权限。
+
+**验证（本地，`TMPDIR` 指向规范化的 `/private/var/...` 临时目录）**：`cargo fmt --all --check` 通过；`cargo clippy --workspace --all-targets -- -D warnings` 0 warning；`cargo test --workspace` **1080 passed / 0 failed / 4 ignored**。默认 `TMPDIR`（`/var` 符号链接）下 6 个既有文件路径断言会因 `canonicalize()` 返回 `/private/var/...` 而失败 —— 该问题在 `main` 上同样存在，与本次改动无关。
+
+**留给 Stage 2 与 melody-alpha 新协议对接**：目录选择器、热授权、可编辑代码槽、Image 节点、剪贴板、快捷键、右键菜单、通知点击；接入后 ACP 远程 MCP 若协议支持 http/sse，再去掉「暂不注入」标注并补注入单测。
 
 ## 六、已知阻断 / 边界
 
 1. **未做真实宿主 GUI 安装验收**：只做了临时目录解包 + 手工置 0755 的进程级冒烟（start/render/stop），没有经真实 melody-alpha 安装、逐页点验；Modal/Table/Terminal/Presence 等版式只做过协议与结构校验。下一步：装进真实宿主，按 §七 走一遍并肉眼验收。
 2. **Browser 截图不内嵌**：CDP 已实现（只接受 `ws://` + 环回地址、DOM 快照深度 4 / 1500 节点、console 环形 200 条、截图 15 MiB 上限并保留 20 张），CUA 执行后端已在启动时注入；但插件协议没有 image 视图节点，截图只能在面板里列清单并「用系统预览打开」，不能内嵌预览。DOM 选择器不转义 class 里的特殊字符；`CdpClient` 空闲时每 10ms 轮询一次；console 事件只在 client 存在时缓冲。
-3. **IM 渠道本版明确不做（2026-12-05 决定）**：`channels.rs`（Telegram/飞书/企微）库保留但未接入 daemon/ui；`plugin.toml` 的 `http_domains` 已移除 `api.telegram.org`、`open.feishu.cn`、`qyapi.weixin.qq.com`，清单不再声明未使用的域名权限。后续若要接线，需同时恢复白名单并补「测试发送」路径。
+3. **IM 渠道本版明确不做（2026-12-05 决定）**：`channels.rs`（Telegram/飞书/企微）已删除；`plugin.toml` 的 `http_domains` 不含三家域名，也不再声明未使用的 `kv` 权限。后续若要接线，需新增模块并同时恢复白名单与「测试发送」路径。
 4. **MCP 安装预览不含远端包内容**：已实现 Registry 搜索（分页）、本地 6 个常见配置位置扫描（`.claude/mcp.json`、`.claude.json`、Claude Desktop macOS/Windows、`.codex/mcp.json`、`.cursor/mcp.json`）、安装前权限清单（命令/URL、env 键名、本地进程或网络风险、目标路径与覆盖提示）、原子写回（同目录临时文件 + `sync_all` + rename）与每次写前备份（保留 10 份、回滚需二次确认）；但 Registry 的 env 清单把可选变量也列出来（未按 `isRequired` 过滤），也不展示远端包内容与许可证。写失败时磁盘与内存都不变；安装走 `upsert`（内部已写盘），不会再多调 `save` 造成双写。
 5. **Windows 包未构建**：`dist/` 只有 macOS arm64 zip；`plugin.toml` 已声明 `windows-x86_64` 入口，但 Windows 宿主当前拿不到可执行文件。需 push 后由 `release.yml` 在 `windows-latest` 构建，不能把 macOS 包当双平台发。
 6. **大文件编辑：数据损坏路径已封死（`bec6a3d` 修复）**：打开文件统一走 `files::open_text`——**>5 MiB 直接拒绝**（且不进入标签）、非 UTF-8 只读、**>16 KiB 只读**并按字符边界截断；只读内容不渲染保存按钮（disabled + 原因 tooltip）。保存前依次校验：文件仍存在 → mtime/size 与打开时一致（外部修改给「文件已被外部修改，请重新打开后再保存」）→ 当前仍 ≤16 KiB → 仍为 UTF-8，全部通过才写；写入用「同目录 `create_new` 临时文件 + 保留权限 + `sync_all` + `rename`」原子替换，失败清理临时文件。剩余风险：temp+rename 不保留 xattrs/ACL、会打断硬链接；Windows 目标被其它进程占用时 rename 失败（给中文错误）；粗粒度 mtime 文件系统靠 size 兜底；16 KiB 字符的多字节内容首次保存后文件可能 >16 KiB 字节，之后再次保存会被双保险拒绝。行分页仍未实现（大文件只能只读）。
@@ -194,7 +209,7 @@
 ## 九、发版注意
 
 - **版本仍是 `0.1.0`**：`plugin.toml` 与 workspace `Cargo.toml` 一致；发版前确认两处同步升级。
-- **本版不含 IM 渠道**：Telegram / 飞书 / 企微未接入 daemon/UI，`plugin.toml` 也不再声明三家域名；`agents-runtime/src/channels.rs` 仅作为库与测试保留。
+- **本版不含 IM 渠道**：Telegram / 飞书 / 企微的 `channels.rs` 已删除，`plugin.toml` 不声明三家域名。
 - **未 push、未打 tag**：仓库当前未配置 remote；CI（`ci.yml`）与 Release（`release.yml`）要等 push 后才会实际运行。
 - **Windows 必须走 CI**：`release.yml` 在 `macos-26` + `windows-latest` 双平台打包；在拿到 Windows zip 之前，不要把当前单平台产物当作双平台发布。
 - **发版前必须完成**：真实宿主 GUI 安装验收（§七）；docs/07 的状态列尚未打 ✅，以本文判定为准。

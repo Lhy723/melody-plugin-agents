@@ -351,6 +351,81 @@ impl CenterTab {
     }
 }
 
+/// 动态标签 id：宿主只接受 `[A-Za-z0-9._:-]`，路径里的 `/` 必须转义。
+///
+/// 截断到 96 个字符再拼一个 FNV-1a 短哈希：既满足长度上限，也避免
+/// `a/b` 与 `a-b` 这类「替换后同名」的碰撞。
+fn dynamic_tab_id(prefix: &str, raw: &str) -> String {
+    let mut cleaned = String::with_capacity(raw.len().min(96));
+    for character in raw.chars().take(96) {
+        if character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.' | ':') {
+            cleaned.push(character);
+        } else {
+            cleaned.push('-');
+        }
+    }
+    let mut hash: u32 = 2_166_136_261;
+    for byte in raw.as_bytes() {
+        hash ^= u32::from(*byte);
+        hash = hash.wrapping_mul(16_777_619);
+    }
+    format!("{prefix}{cleaned}-{hash:08x}")
+}
+
+/// 中间区里「跟着数据走」的动态标签（可关闭）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CenterDynamicKind {
+    /// 一个会话。
+    Session(String),
+    /// 一个打开中的文件。
+    File(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CenterDynamicTab {
+    kind: CenterDynamicKind,
+    label: String,
+}
+
+impl CenterDynamicTab {
+    fn id(&self) -> String {
+        match &self.kind {
+            CenterDynamicKind::Session(id) => dynamic_tab_id(CENTER_DYNAMIC_SESSION_PREFIX, id),
+            CenterDynamicKind::File(path) => dynamic_tab_id(CENTER_DYNAMIC_FILE_PREFIX, path),
+        }
+    }
+
+    fn session_id(&self) -> Option<&str> {
+        match &self.kind {
+            CenterDynamicKind::Session(id) => Some(id),
+            CenterDynamicKind::File(_) => None,
+        }
+    }
+
+    fn file_path(&self) -> Option<&str> {
+        match &self.kind {
+            CenterDynamicKind::File(path) => Some(path),
+            CenterDynamicKind::Session(_) => None,
+        }
+    }
+}
+
+/// 需要二次确认的删除动作。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DeleteTarget {
+    /// 本地分支名。
+    Branch(String),
+    /// Worktree 绝对路径。
+    Worktree(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DeleteConfirm {
+    target: DeleteTarget,
+    /// 展示给用户的目标（分支名 / 路径）。
+    label: String,
+}
+
 /// 浏览器页里的四个子标签。
 ///
 /// 选中值保存在枚举里而不是字符串里：`Tabs` 的 `selected` 永远命中一个合法标签，
@@ -693,6 +768,10 @@ pub struct AgentsView {
 
     // —— 布局 ——
     center_tab: CenterTab,
+    /// 会话 / 文件动态标签（可关闭）。
+    center_dynamic: Vec<CenterDynamicTab>,
+    /// 当前激活的动态标签 id（`None` = 激活的是固定页）。
+    center_active_dynamic: Option<String>,
     right_tab: RightTab,
     bottom_ratio: f32,
     right_ratio: f32,
@@ -705,6 +784,10 @@ pub struct AgentsView {
 
     // —— 文件与差异 ——
     file_tree: Vec<agents_protocol::TreeNode>,
+    /// 未展开的原始树（懒加载与过滤都基于它）。
+    file_tree_source: Vec<FileNodeVm>,
+    /// 文件名搜索结果（`Some` 时优先于本地树展示）。
+    file_search_results: Option<Vec<FileNodeVm>>,
     file_paths: BTreeMap<String, String>,
     file_expanded: BTreeSet<String>,
     file_selected: Option<String>,
@@ -736,6 +819,8 @@ pub struct AgentsView {
     /// 拉取请求文件面板（`Some` 时弹模态）。
     pr_files: Option<PrFilesState>,
     branches: Vec<BranchVm>,
+    /// 最近 20 条提交（Git 面板）。
+    commits: Vec<CommitVm>,
     branch_current: String,
     branch_selected: String,
     branch_name: String,
@@ -832,6 +917,8 @@ pub struct AgentsView {
     mcp_backups_message: String,
     /// 是否正在二次确认回滚。
     mcp_rollback_confirm: bool,
+    /// 删除分支 / Worktree 的二次确认（`None` = 没有待确认动作）。
+    confirm_delete: Option<DeleteConfirm>,
     /// 最近一次回滚结果（路径，说明）。
     mcp_rollback_result: Option<(String, String)>,
     delegations: Vec<DelegationVm>,
@@ -915,6 +1002,8 @@ impl AgentsView {
             tree_expanded: BTreeMap::new(),
 
             center_tab: CenterTab::Conversation,
+            center_dynamic: Vec::new(),
+            center_active_dynamic: None,
             right_tab: RightTab::Files,
             bottom_ratio: DEFAULT_BOTTOM_RATIO,
             right_ratio: DEFAULT_RIGHT_RATIO,
@@ -925,6 +1014,8 @@ impl AgentsView {
             terminal_state: BTreeMap::new(),
 
             file_tree: Vec::new(),
+            file_tree_source: Vec::new(),
+            file_search_results: None,
             file_paths: BTreeMap::new(),
             file_expanded: BTreeSet::new(),
             file_selected: None,
@@ -950,6 +1041,7 @@ impl AgentsView {
             repo_page_loading: BTreeSet::new(),
             pr_files: None,
             branches: Vec::new(),
+            commits: Vec::new(),
             branch_current: String::new(),
             branch_selected: String::new(),
             branch_name: String::new(),
@@ -1025,6 +1117,7 @@ impl AgentsView {
             mcp_backups: Vec::new(),
             mcp_backups_message: String::new(),
             mcp_rollback_confirm: false,
+            confirm_delete: None,
             mcp_rollback_result: None,
             delegations: Vec::new(),
             delegation_modal: DelegationDraft::default(),
@@ -1178,8 +1271,12 @@ impl AgentsView {
     fn build_center(&self) -> ViewNode {
         let mut children = vec![
             self.build_notices(),
-            tabs(CENTER_TABS, self.build_center_tabs(), self.center_tab.id()),
-            self.build_center_content(self.center_tab),
+            tabs(
+                CENTER_TABS,
+                self.build_center_tabs(),
+                &self.active_center_id(),
+            ),
+            self.build_active_center_content(),
         ];
         // 模态挂在中间区末尾：宿主用窗口坐标系绘制它们，位置不受这层影响，
         // 但结构上离使用它的页面最近，也不会把 `content` 从 `Split` 变成 `VStack`
@@ -1188,8 +1285,133 @@ impl AgentsView {
         vstack(children)
     }
 
+    /// 当前激活的中心标签 id（动态标签优先）。
+    fn active_center_id(&self) -> String {
+        self.center_active_dynamic
+            .clone()
+            .unwrap_or_else(|| self.center_tab.id().to_string())
+    }
+
+    /// 打开（或聚焦）一个会话标签。
+    fn open_center_session(&mut self, session_id: &str) {
+        let label = self
+            .sessions
+            .iter()
+            .find(|session| session.id == session_id)
+            .map(|session| {
+                if session.title.trim().is_empty() {
+                    "新会话".to_string()
+                } else {
+                    session.title.clone()
+                }
+            })
+            .unwrap_or_else(|| "会话".to_string());
+        let tab = CenterDynamicTab {
+            kind: CenterDynamicKind::Session(session_id.to_string()),
+            label,
+        };
+        let id = tab.id();
+        if let Some(existing) = self.center_dynamic.iter_mut().find(|item| item.id() == id) {
+            // 会话改名后标签文案要跟着变（标签 id 不变）。
+            existing.label = tab.label;
+        } else {
+            self.center_dynamic.push(tab);
+        }
+        self.center_active_dynamic = Some(id);
+    }
+
+    /// 打开（或聚焦）一个文件标签；返回是否新建了标签。
+    fn open_center_file(&mut self, path: &str) -> bool {
+        let tab = CenterDynamicTab {
+            kind: CenterDynamicKind::File(path.to_string()),
+            label: file_name(path),
+        };
+        let id = tab.id();
+        let added = !self.center_dynamic.iter().any(|item| item.id() == id);
+        if added {
+            self.center_dynamic.push(tab);
+        }
+        // 文件在右侧抽屉打开时不该把中间区从对话/看板抢走；只有用户本来
+        // 就在代码页（或已经聚焦另一个文件）时才跟随切换。
+        let focus_file = self.center_tab == CenterTab::Code
+            || self
+                .center_active_dynamic
+                .as_deref()
+                .and_then(|active| {
+                    self.center_dynamic
+                        .iter()
+                        .find(|dynamic| dynamic.id() == active)
+                })
+                .and_then(CenterDynamicTab::file_path)
+                .is_some();
+        if focus_file {
+            self.center_active_dynamic = Some(id);
+        }
+        added
+    }
+
+    /// 关闭一个动态标签：焦点落到相邻标签，关完则回到「对话」。
+    fn close_center_dynamic(&mut self, tab_id: &str) {
+        let Some(index) = self
+            .center_dynamic
+            .iter()
+            .position(|dynamic| dynamic.id() == tab_id)
+        else {
+            return;
+        };
+        let removed = self.center_dynamic.remove(index);
+        if self.center_active_dynamic.as_deref() != Some(tab_id) {
+            return;
+        }
+        // 焦点只落到「同类」标签：关掉会话不该跳到文件，关掉文件也不该
+        // 跳到一个无关的会话。没有同类了才回到对话页。
+        let next = match &removed.kind {
+            CenterDynamicKind::Session(_) => self
+                .center_dynamic
+                .iter()
+                .filter(|dynamic| dynamic.session_id().is_some())
+                .min_by_key(|dynamic| {
+                    let position = self
+                        .center_dynamic
+                        .iter()
+                        .position(|item| item.id() == dynamic.id())
+                        .unwrap_or(usize::MAX);
+                    position.abs_diff(index)
+                })
+                .map(CenterDynamicTab::id),
+            CenterDynamicKind::File(_) => self
+                .center_dynamic
+                .iter()
+                .filter(|dynamic| dynamic.file_path().is_some())
+                .min_by_key(|dynamic| {
+                    let position = self
+                        .center_dynamic
+                        .iter()
+                        .position(|item| item.id() == dynamic.id())
+                        .unwrap_or(usize::MAX);
+                    position.abs_diff(index)
+                })
+                .map(CenterDynamicTab::id),
+        };
+        self.center_active_dynamic = next;
+        if self.center_active_dynamic.is_none() {
+            self.center_tab = CenterTab::Conversation;
+        }
+    }
+
+    /// 重置布局：比例、固定页、动态标签一起回到默认。
+    fn reset_layout(&mut self) {
+        self.bottom_ratio = DEFAULT_BOTTOM_RATIO;
+        self.right_ratio = DEFAULT_RIGHT_RATIO;
+        self.center_tab = CenterTab::Conversation;
+        self.center_dynamic.clear();
+        self.center_active_dynamic = None;
+        self.right_tab = RightTab::Files;
+        self.full_render_required.set(true);
+    }
+
     fn build_center_tabs(&self) -> Vec<agents_protocol::TabSpec> {
-        CenterTab::ALL
+        let mut specs: Vec<agents_protocol::TabSpec> = CenterTab::ALL
             .into_iter()
             .map(|section| {
                 let mut spec = tab(section.id(), section.label());
@@ -1231,7 +1453,40 @@ impl AgentsView {
                 }
                 spec
             })
-            .collect()
+            .collect();
+        // 会话 / 文件标签是「跟着数据走」的：关闭后从列表消失，打开时追加。
+        for dynamic in &self.center_dynamic {
+            let mut spec = agents_protocol::TabSpec {
+                id: dynamic.id(),
+                label: crate::text::truncate_chars(&dynamic.label, 24),
+                badge: None,
+                closable: true,
+                dirty: false,
+            };
+            if let Some(session_id) = dynamic.session_id() {
+                if self.busy.contains(session_id) {
+                    spec.badge = Some("流式".to_string());
+                }
+            }
+            specs.push(spec);
+        }
+        specs
+    }
+
+    /// 激活动态标签时的正文。
+    fn build_active_center_content(&self) -> ViewNode {
+        let Some(active) = self.center_active_dynamic.as_deref() else {
+            return self.build_center_content(self.center_tab);
+        };
+        match self
+            .center_dynamic
+            .iter()
+            .find(|dynamic| dynamic.id() == active)
+        {
+            Some(dynamic) if dynamic.session_id().is_some() => self.build_conversation(),
+            Some(dynamic) if dynamic.file_path().is_some() => self.build_code_pane("center"),
+            _ => self.build_center_content(self.center_tab),
+        }
     }
 
     fn build_center_content(&self, tab: CenterTab) -> ViewNode {
@@ -1324,9 +1579,9 @@ impl AgentsView {
         match event {
             UiEvent::ButtonClick { id } => self.on_button(&id, &mut effects),
             UiEvent::BoxClick { id } => self.on_box(&id),
-            UiEvent::TabSelected { id, tab_id } => self.on_tab(&id, &tab_id),
+            UiEvent::TabSelected { id, tab_id } => self.on_tab(&id, &tab_id, &mut effects),
             UiEvent::TabClosed { id, tab_id } => self.on_tab_closed(&id, &tab_id, &mut effects),
-            UiEvent::InputChanged { id, value } => self.on_input(&id, value),
+            UiEvent::InputChanged { id, value } => self.on_input(&id, value, &mut effects),
             UiEvent::TextareaChanged { id, value } => self.on_textarea(&id, value),
             UiEvent::SwitchToggled { id, value } => self.on_switch(&id, value, &mut effects),
             UiEvent::SelectChanged { id, value } => self.on_select(&id, &value, &mut effects),
@@ -1338,7 +1593,7 @@ impl AgentsView {
                 id,
                 node_id,
                 expanded,
-            } => self.on_tree_toggle(&id, &node_id, expanded),
+            } => self.on_tree_toggle(&id, &node_id, expanded, &mut effects),
             UiEvent::AccordionToggled {
                 id,
                 item_id,
@@ -1445,6 +1700,11 @@ impl AgentsView {
             }
             SIDEBAR_BOARD => {
                 self.center_tab = CenterTab::Board;
+                self.center_active_dynamic = None;
+            }
+            SIDEBAR_RESET_LAYOUT => {
+                self.reset_layout();
+                effects.push(Effect::ResetLayout);
             }
             SIDEBAR_WORKSPACE_REMOVE => {
                 if let Some(id) = self.active_workspace.clone() {
@@ -1587,6 +1847,10 @@ impl AgentsView {
                 if let Some(connection_id) = self.repo_connection.clone() {
                     effects.push(Effect::RefreshRepo { connection_id });
                 }
+                // 分支与最近提交也一起刷：用户点「刷新」期待的是整块 Git 信息。
+                effects.push(Effect::Refresh {
+                    what: "git".to_string(),
+                });
             }
             REPO_NEW_ISSUE => {
                 if self.repo_connection.is_some() {
@@ -1638,11 +1902,24 @@ impl AgentsView {
             }
             REPO_BRANCH_DELETE => {
                 if !self.branch_selected.is_empty() && self.branch_selected != self.branch_current {
-                    effects.push(Effect::DeleteBranch {
-                        name: self.branch_selected.clone(),
+                    // 删除分支不可逆：先弹二次确认，确认后才发 DeleteBranch。
+                    self.confirm_delete = Some(DeleteConfirm {
+                        label: self.branch_selected.clone(),
+                        target: DeleteTarget::Branch(self.branch_selected.clone()),
                     });
                 }
             }
+            CONFIRM_DELETE_OK => {
+                if let Some(confirm) = self.confirm_delete.take() {
+                    match confirm.target {
+                        DeleteTarget::Branch(name) => effects.push(Effect::DeleteBranch { name }),
+                        DeleteTarget::Worktree(path) => {
+                            effects.push(Effect::RemoveWorktree { path })
+                        }
+                    }
+                }
+            }
+            CONFIRM_DELETE_CANCEL => self.confirm_delete = None,
             AUTOMATION_HISTORY_CLOSE => self.automation_history_open = None,
             SYNC_RESTORE_OPEN => {
                 if !self.restore_path.trim().is_empty() {
@@ -2368,7 +2645,11 @@ impl AgentsView {
                 .map(|todo| todo.worktree_path.clone())
                 .filter(|path| !path.is_empty())
             {
-                effects.push(Effect::RemoveWorktree { path });
+                // Worktree 里可能有未提交改动：点一下就直接删是数据丢失路径。
+                self.confirm_delete = Some(DeleteConfirm {
+                    label: path.clone(),
+                    target: DeleteTarget::Worktree(path),
+                });
             }
             return;
         }
@@ -2482,11 +2763,35 @@ impl AgentsView {
         }
     }
 
-    fn on_tab(&mut self, id: &str, tab_id: &str) {
+    fn on_tab(&mut self, id: &str, tab_id: &str, effects: &mut Vec<Effect>) {
         match id {
             CENTER_TABS => {
                 if let Some(tab) = CenterTab::from_id(tab_id) {
                     self.center_tab = tab;
+                    self.center_active_dynamic = None;
+                    return;
+                }
+                if let Some(dynamic) = self
+                    .center_dynamic
+                    .iter()
+                    .find(|dynamic| dynamic.id() == tab_id)
+                    .cloned()
+                {
+                    self.center_active_dynamic = Some(tab_id.to_string());
+                    match &dynamic.kind {
+                        CenterDynamicKind::Session(session_id) => {
+                            self.active_session = Some(session_id.clone());
+                            self.messages_loading = true;
+                            effects.push(Effect::SelectSession {
+                                id: session_id.clone(),
+                            });
+                        }
+                        CenterDynamicKind::File(path) => {
+                            self.active_file_tab = Some(path.clone());
+                            self.file_loading = true;
+                            effects.push(Effect::ActivateFileTab { path: path.clone() });
+                        }
+                    }
                 }
             }
             RIGHT_TABS => {
@@ -2519,10 +2824,20 @@ impl AgentsView {
             effects.push(Effect::CloseTerminal {
                 pane_id: tab_id.to_string(),
             });
+            return;
+        }
+        if id == CENTER_TABS
+            && (tab_id.starts_with(CENTER_DYNAMIC_SESSION_PREFIX)
+                || tab_id.starts_with(CENTER_DYNAMIC_FILE_PREFIX))
+        {
+            // 关闭的是「视图」，不是会话/文件本身：会话照常保留在侧栏，
+            // 文件照常保留在右侧标签里。
+            self.close_center_dynamic(tab_id);
+            self.full_render_required.set(true);
         }
     }
 
-    fn on_input(&mut self, id: &str, value: String) {
+    fn on_input(&mut self, id: &str, value: String, effects: &mut Vec<Effect>) {
         match id {
             SIDEBAR_SEARCH_INPUT => self.search = value,
             WORKSPACE_NAME => self.new_workspace.name = value,
@@ -2550,7 +2865,16 @@ impl AgentsView {
                 }
             }
             ISSUE_TITLE => self.issue.title = value,
-            RIGHT_FILE_FILTER => self.file_filter = value,
+            RIGHT_FILE_FILTER => {
+                self.file_filter = value;
+                if self.file_filter.trim().is_empty() {
+                    self.file_search_results = None;
+                } else {
+                    effects.push(Effect::SearchFiles {
+                        query: self.file_filter.trim().to_string(),
+                    });
+                }
+            }
             COMPOSER => self.composer.draft = value,
             AUTOMATIONS_NAME => self.automation_modal.name = value,
             AUTOMATIONS_CRON => self.automation_modal.cron = value,
@@ -2772,6 +3096,7 @@ impl AgentsView {
                             self.composer.agent = session.agent_id.clone();
                         }
                     }
+                    self.open_center_session(&session_id);
                     effects.push(Effect::SelectSession { id: session_id });
                 }
             }
@@ -2799,7 +3124,13 @@ impl AgentsView {
         }
     }
 
-    fn on_tree_toggle(&mut self, id: &str, node_id: &str, expanded: bool) {
+    fn on_tree_toggle(
+        &mut self,
+        id: &str,
+        node_id: &str,
+        expanded: bool,
+        effects: &mut Vec<Effect>,
+    ) {
         match id {
             SIDEBAR_SESSION_TREE => {
                 self.tree_expanded.insert(node_id.to_string(), expanded);
@@ -2811,6 +3142,18 @@ impl AgentsView {
                     self.file_expanded.remove(node_id);
                 }
                 set_tree_expanded(&mut self.file_tree, node_id, expanded);
+                // 懒加载：第一次展开且这一层还没读过时，向 daemon 要这一层。
+                if expanded {
+                    if let Some(path) = self.file_paths.get(node_id).cloned() {
+                        if self
+                            .find_source_node(&path)
+                            .map(|node| node.is_dir && node.children.is_empty())
+                            .unwrap_or(false)
+                        {
+                            effects.push(Effect::LoadTreeChildren { path });
+                        }
+                    }
+                }
             }
             BROWSER_DOM_TREE => {
                 // 记住用户的显式折叠 / 展开；没记录的节点按深度给默认值，
@@ -2874,6 +3217,7 @@ impl AgentsView {
             MODAL_MCP_INSTALL_PREVIEW => self.mcp_install_preview = None,
             MODAL_MCP_ROLLBACK => self.mcp_rollback_confirm = false,
             MODAL_PR_FILES => self.pr_files = None,
+            MODAL_CONFIRM_DELETE => self.confirm_delete = None,
             _ => {}
         }
     }
@@ -3050,6 +3394,7 @@ impl AgentsView {
                 self.sessions = dedupe_sessions(sessions);
                 self.register_sessions();
                 self.reconcile_session();
+                self.prune_center_dynamic();
                 self.full_render_required.set(true);
             }
             ViewUpdate::SessionRemoved { id } => {
@@ -3060,6 +3405,7 @@ impl AgentsView {
                 self.busy.remove(&id);
                 self.register_sessions();
                 self.reconcile_session();
+                self.prune_center_dynamic();
                 self.full_render_required.set(true);
             }
             ViewUpdate::Messages {
@@ -3300,6 +3646,7 @@ impl AgentsView {
                 }
             }
             ViewUpdate::FileTree { nodes } => {
+                self.file_search_results = None;
                 self.rebuild_file_tree(nodes);
                 if self.was_rendered(RIGHT_FILES_BODY) {
                     let body = self.build_files_body();
@@ -3309,13 +3656,52 @@ impl AgentsView {
                     });
                 }
             }
+            ViewUpdate::TreeChildren { path, nodes } => {
+                if let Some(node) = find_file_node(&mut self.file_tree_source, &path) {
+                    node.children = nodes;
+                    node.expanded = true;
+                }
+                let source = std::mem::take(&mut self.file_tree_source);
+                self.rebuild_file_tree(source);
+                if self.was_rendered(RIGHT_FILES_BODY) {
+                    let body = self.build_files_body();
+                    ops.push(ViewPatchOp::ReplaceNode {
+                        id: RIGHT_FILES_BODY.to_string(),
+                        node: body,
+                    });
+                }
+            }
+            ViewUpdate::FileSearchResults { query, nodes } => {
+                // 慢一拍的旧结果直接丢掉：用户已经改了查询串。
+                if query == self.file_filter.trim() {
+                    self.file_search_results = Some(nodes);
+                    if self.was_rendered(RIGHT_FILES_BODY) {
+                        let body = self.build_files_body();
+                        ops.push(ViewPatchOp::ReplaceNode {
+                            id: RIGHT_FILES_BODY.to_string(),
+                            node: body,
+                        });
+                    }
+                }
+            }
             ViewUpdate::FileContent { file } => {
                 // 内容到达 = 这个文件现在「正被看着」：没有标签就补一个，有就切过去。
                 self.ensure_file_tab(&file.path, file.dirty);
                 self.active_file_tab = Some(file.path.clone());
-                self.open_file = Some(file);
+                self.open_file = Some(file.clone());
                 self.file_loading = false;
+                let added = self.open_center_file(&file.path);
                 self.replace_code_panes(&mut ops);
+                if added && self.was_rendered(CENTER_TABS) {
+                    ops.push(ViewPatchOp::ReplaceNode {
+                        id: CENTER_TABS.to_string(),
+                        node: tabs(
+                            CENTER_TABS,
+                            self.build_center_tabs(),
+                            &self.active_center_id(),
+                        ),
+                    });
+                }
             }
             ViewUpdate::FileSaved { path } => {
                 if let Some(file) = self.open_file.as_mut() {
@@ -3353,6 +3739,16 @@ impl AgentsView {
                             .unwrap_or_default()
                     };
                 }
+                if self.was_rendered(REPO_PAGE_BODY) {
+                    let body = self.build_repo_page_body();
+                    ops.push(ViewPatchOp::ReplaceNode {
+                        id: REPO_PAGE_BODY.to_string(),
+                        node: body,
+                    });
+                }
+            }
+            ViewUpdate::Commits { items } => {
+                self.commits = items;
                 if self.was_rendered(REPO_PAGE_BODY) {
                     let body = self.build_repo_page_body();
                     ops.push(ViewPatchOp::ReplaceNode {
@@ -4757,6 +5153,50 @@ impl AgentsView {
         }
     }
 
+    /// 在原始树里按路径找节点（只读；懒加载判定用）。
+    fn find_source_node(&self, path: &str) -> Option<&FileNodeVm> {
+        fn walk<'a>(nodes: &'a [FileNodeVm], path: &str) -> Option<&'a FileNodeVm> {
+            for node in nodes {
+                if node.path == path {
+                    return Some(node);
+                }
+                if let Some(found) = walk(&node.children, path) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        walk(&self.file_tree_source, path)
+    }
+
+    /// 删掉那些会话已经消失的动态标签。
+    fn prune_center_dynamic(&mut self) {
+        for dynamic in &mut self.center_dynamic {
+            if let Some(session_id) = dynamic.session_id() {
+                if let Some(session) = self.sessions.iter().find(|item| item.id == session_id) {
+                    if !session.title.trim().is_empty() {
+                        dynamic.label = session.title.clone();
+                    }
+                }
+            }
+        }
+        self.center_dynamic
+            .retain(|dynamic| match dynamic.session_id() {
+                Some(id) => self.sessions.iter().any(|session| session.id == id),
+                None => true,
+            });
+        if let Some(active) = self.center_active_dynamic.as_deref() {
+            if !self
+                .center_dynamic
+                .iter()
+                .any(|dynamic| dynamic.id() == active)
+            {
+                self.center_active_dynamic = None;
+                self.center_tab = CenterTab::Conversation;
+            }
+        }
+    }
+
     fn rebuild_file_tree(&mut self, nodes: Vec<FileNodeVm>) {
         // 节点 id 是按遍历顺序生成的，树一变 id 就会重排；选中状态必须按**路径**
         // 而不是按 id 延续，否则「刷新一次文件树，选中项跳到别的文件」。
@@ -4768,6 +5208,7 @@ impl AgentsView {
         let mut paths = BTreeMap::new();
         let expanded = self.file_expanded.clone();
         let tree = build_file_nodes(&nodes, &mut used, &mut paths, &expanded);
+        self.file_tree_source = nodes;
         self.file_tree = tree;
         self.file_paths = paths;
         self.file_selected = selected_path.and_then(|path| {
@@ -4913,6 +5354,43 @@ fn set_tree_expanded(nodes: &mut [agents_protocol::TreeNode], id: &str, expanded
         }
         set_tree_expanded(&mut node.children, id, expanded);
     }
+}
+
+/// 在原始树里按路径找到节点（懒加载结果回填用）。
+fn find_file_node<'a>(nodes: &'a mut [FileNodeVm], path: &str) -> Option<&'a mut FileNodeVm> {
+    for node in nodes.iter_mut() {
+        if node.path == path {
+            return Some(node);
+        }
+        if let Some(found) = find_file_node(&mut node.children, path) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// 客户端文件名过滤：保留命中文件与它们的祖先目录。
+///
+/// 服务端搜索（[`Effect::SearchFiles`]）负责「没展开的深层目录」；这里只是
+/// 让已经加载到内存的树在输入时立刻收窄，避免每敲一个字都等一次往返。
+fn filter_file_nodes(nodes: &[FileNodeVm], query: &str) -> Vec<FileNodeVm> {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return nodes.to_vec();
+    }
+    let mut kept = Vec::new();
+    for node in nodes {
+        let children = filter_file_nodes(&node.children, &needle);
+        let matches = node.label.to_lowercase().contains(&needle)
+            || node.path.to_lowercase().contains(&needle);
+        if matches || !children.is_empty() {
+            let mut copy = node.clone();
+            copy.children = children;
+            copy.expanded = true;
+            kept.push(copy);
+        }
+    }
+    kept
 }
 
 fn build_file_nodes(

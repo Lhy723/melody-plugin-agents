@@ -27,6 +27,11 @@ struct Slot {
     client: AsyncMutex<Option<AcpClient>>,
     /// 当前是否有回合在执行（防止并发 prompt 打爆同一会话）。
     running: AtomicBool,
+    /// 是否还需要给这一轮新 ACP 会话注入「首次上下文」（技能清单等）。
+    ///
+    /// 每个新拉起的 Agent 进程都要重新注入一次：`session/load` 恢复的是
+    /// Agent 侧历史，不包含插件在本次运行里改过的技能启停状态。
+    bootstrap: AtomicBool,
 }
 
 /// ACP 会话管理器（可克隆，克隆体共享同一张表）。
@@ -59,16 +64,17 @@ impl AcpManager {
                 Arc::new(Slot {
                     client: AsyncMutex::new(None),
                     running: AtomicBool::new(false),
+                    bootstrap: AtomicBool::new(true),
                 })
             }),
         ))
     }
 
-    /// 取一个已经建立的客户端。
+    /// 取一个已经建立且仍然存活的客户端。
     pub async fn get(&self, session_id: &str) -> Option<AcpClient> {
         let slot = self.slot(session_id).ok()?;
         let guard = slot.client.lock().await;
-        guard.clone()
+        guard.clone().filter(|client| !client.is_closed())
     }
 
     /// 确保会话已拉起；已存在时直接返回克隆。
@@ -83,7 +89,12 @@ impl AcpManager {
         let slot = self.slot(session_id)?;
         let mut guard = slot.client.lock().await;
         if let Some(client) = guard.as_ref() {
-            return Ok(client.clone());
+            if !client.is_closed() {
+                return Ok(client.clone());
+            }
+            // Agent 崩溃后槽位里留着一个已关闭的句柄：必须丢掉再重建，
+            // 否则下一次发送会对着一个死进程发 prompt。
+            *guard = None;
         }
         let (client, mut handle) = AcpClient::spawn(config)
             .await
@@ -109,6 +120,8 @@ impl AcpManager {
                 })
                 .await;
         });
+        // 新进程 = 新的首次上下文（技能清单要重新注入）。
+        slot.bootstrap.store(true, Ordering::SeqCst);
         *guard = Some(client.clone());
         Ok(client)
     }
@@ -139,6 +152,17 @@ impl AcpManager {
     pub fn set_running(&self, session_id: &str, running: bool) {
         if let Ok(slot) = self.slot(session_id) {
             slot.running.store(running, Ordering::SeqCst);
+        }
+    }
+
+    /// 取走「首次上下文待注入」名额。
+    ///
+    /// 每个新拉起的 ACP 会话只返回一次 `true`：第二次发送时 Agent 已经见过
+    /// 技能清单，重复注入只会白烧 token。
+    pub fn take_bootstrap(&self, session_id: &str) -> bool {
+        match self.slot(session_id) {
+            Ok(slot) => slot.bootstrap.swap(false, Ordering::SeqCst),
+            Err(_) => false,
         }
     }
 

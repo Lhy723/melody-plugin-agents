@@ -40,6 +40,7 @@ pub fn session_vm(
     agent_label: &str,
     tags: Vec<String>,
     has_worktree: bool,
+    history_alive: bool,
 ) -> SessionVm {
     SessionVm {
         id: row.id.clone(),
@@ -55,6 +56,9 @@ pub fn session_vm(
         time_label: format_time(row.updated_at),
         parent_id: row.parent_session_id.clone(),
         has_worktree,
+        imported: row.external_path.is_some(),
+        history_alive,
+        resumable: row.acp_session_id.is_some(),
     }
 }
 
@@ -245,6 +249,13 @@ pub fn mcp_vm(row: &McpServer) -> McpServerVm {
         name: row.name.clone(),
         transport: row.transport.clone(),
         enabled: row.enabled,
+        // ACP 的 `McpServerConfig` 只有 stdio（command/args/env），远程
+        // http/sse 目前注入不进去；这里明说，别让用户以为开关没生效。
+        note: if row.transport.trim() == "stdio" {
+            String::new()
+        } else {
+            "当前 ACP 仅支持 stdio，暂不注入".to_string()
+        },
     }
 }
 

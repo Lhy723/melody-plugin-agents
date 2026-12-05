@@ -615,7 +615,11 @@ fn branch_buttons_emit_create_checkout_and_delete() {
             name: "dev".to_string()
         }]
     );
+    // 删除分支也要二次确认：点按钮只开模态。
     let effects = view.handle(click("repo-branch-delete"));
+    assert!(effects.is_empty(), "确认前不能发删除意图：{effects:?}");
+    assert!(find(&view.render(), "modal-confirm-delete").is_some());
+    let effects = view.handle(click("confirm-delete-ok"));
     assert_eq!(
         effects,
         vec![Effect::DeleteBranch {

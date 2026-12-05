@@ -166,6 +166,36 @@ impl AgentsView {
             text(title),
             ViewNode::Spacer,
         ];
+        if let Some(session) = self.active_session_vm() {
+            if session.imported {
+                // 导入的历史是「只读回放」；源文件失效时要明说，别让用户以为
+                // 还能从磁盘补全。继续发送会基于库内副本开启新 ACP 会话。
+                header.push(badge(
+                    if session.history_alive {
+                        "历史回放 · 源可用"
+                    } else {
+                        "历史回放 · 源已失效"
+                    },
+                    if session.history_alive {
+                        ColorToken::Muted
+                    } else {
+                        ColorToken::Warning
+                    },
+                ));
+                header.push(badge(
+                    if session.resumable {
+                        "可续接"
+                    } else {
+                        "发送将开启新会话"
+                    },
+                    if session.resumable {
+                        ColorToken::Success
+                    } else {
+                        ColorToken::Primary
+                    },
+                ));
+            }
+        }
         if session.is_some() {
             header.push(small_button(CONV_FORK, "分叉", Some("git-branch")));
             header.push(small_button(CONV_WORKTREE, "工作树", Some("folder-plus")));

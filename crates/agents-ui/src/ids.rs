@@ -38,6 +38,8 @@ pub(crate) const SIDEBAR_SESSION_TREE: &str = "sidebar-session-tree";
 pub(crate) const SIDEBAR_USAGE: &str = "sidebar-usage";
 /// 侧栏：看板与待办入口。
 pub(crate) const SIDEBAR_BOARD: &str = "sidebar-board";
+/// 侧栏：重置布局（分栏比例 / 动态标签 / 持久化标签一起回到默认）。
+pub(crate) const SIDEBAR_RESET_LAYOUT: &str = "sidebar-reset-layout";
 /// 侧栏：工作区分组节点前缀。
 pub(crate) const SIDEBAR_GROUP_PREFIX: &str = "sidebar-group-";
 /// 侧栏：会话节点前缀。
@@ -187,6 +189,16 @@ pub(crate) const REPO_PULL_FILES_PREFIX: &str = "repo-pr-files-";
 pub(crate) const RIGHT_PULL_FILES_PREFIX: &str = "right-pr-files-";
 /// 模态：拉取请求文件变更。
 pub(crate) const MODAL_PR_FILES: &str = "modal-pr-files";
+/// 中间区动态标签：会话前缀。
+pub(crate) const CENTER_DYNAMIC_SESSION_PREFIX: &str = "center-dyn-session-";
+/// 中间区动态标签：文件前缀。
+pub(crate) const CENTER_DYNAMIC_FILE_PREFIX: &str = "center-dyn-file-";
+/// 模态：删除分支 / Worktree 的二次确认。
+pub(crate) const MODAL_CONFIRM_DELETE: &str = "modal-confirm-delete";
+/// 模态：确认删除。
+pub(crate) const CONFIRM_DELETE_OK: &str = "confirm-delete-ok";
+/// 模态：取消删除。
+pub(crate) const CONFIRM_DELETE_CANCEL: &str = "confirm-delete-cancel";
 /// 仓库页：议题分页。
 pub(crate) const REPO_ISSUES_PAGE: &str = "repo-issues-page";
 /// 仓库页：拉取请求分页。

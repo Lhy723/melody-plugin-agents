@@ -435,6 +435,10 @@ struct Inner {
     permissions: StdMutex<HashMap<RpcId, oneshot::Sender<PermissionOutcome>>>,
     next_id: AtomicI64,
     session_id: StdRwLock<String>,
+    /// 本次握手是否真的走成了 `session/load`（false = 新建会话）。
+    resumed: AtomicBool,
+    /// 配置里带了 `load_session_id`（用于区分「本来就没有」与「想续但没续上」）。
+    load_requested: AtomicBool,
     capabilities: StdRwLock<AgentCapabilities>,
     initialize: StdRwLock<Option<InitializeResult>>,
     events: mpsc::Sender<SessionEvent>,
@@ -561,6 +565,8 @@ impl AcpClient {
             permissions: StdMutex::new(HashMap::new()),
             next_id: AtomicI64::new(1),
             session_id: StdRwLock::new(String::new()),
+            resumed: AtomicBool::new(false),
+            load_requested: AtomicBool::new(false),
             capabilities: StdRwLock::new(AgentCapabilities::default()),
             initialize: StdRwLock::new(None),
             events: events_tx,
@@ -637,40 +643,81 @@ impl AcpClient {
 
         let mcp_servers = self.inner.config.mcp_servers.clone();
         let cwd = self.inner.cwd.to_string_lossy().into_owned();
-        let session = match &self.inner.config.load_session_id {
-            Some(session_id) => {
-                let params = LoadSessionParams {
-                    session_id: session_id.clone(),
-                    cwd,
-                    mcp_servers,
-                    meta: None,
-                };
-                let value = self
-                    .inner
-                    .request_value(
-                        "session/load",
-                        serde_json::to_value(&params)?,
-                        Some(self.inner.config.handshake_timeout),
-                    )
-                    .await?;
-                SessionInfo::from_value(&value)?
+        let requested = self.inner.config.load_session_id.clone();
+        self.inner
+            .load_requested
+            .store(requested.is_some(), Ordering::SeqCst);
+        let can_load = read(&self.inner.capabilities).load_session;
+        let (session, resumed) = match requested {
+            // Agent 没有声明 `loadSession` 时连请求都不发：多数实现会直接回
+            // -32601，白白多等一个握手超时。
+            Some(session_id) if can_load => {
+                match self
+                    .load_session(&session_id, &cwd, mcp_servers.clone())
+                    .await
+                {
+                    Ok(session) => (session, true),
+                    Err(error) => {
+                        // 会话过期 / Agent 重启 / 能力声明不准：退回新会话，
+                        // 由 daemon 用 DB 历史做前置上下文（绝不静默丢上下文）。
+                        eprintln!("melody.agents：session/load 失败，退回新会话：{error}");
+                        (self.new_session(&cwd, mcp_servers.clone()).await?, false)
+                    }
+                }
             }
-            None => {
-                let params = NewSessionParams { cwd, mcp_servers };
-                let value = self
-                    .inner
-                    .request_value(
-                        "session/new",
-                        serde_json::to_value(&params)?,
-                        Some(self.inner.config.handshake_timeout),
-                    )
-                    .await?;
-                SessionInfo::from_value(&value)?
+            Some(_) => {
+                eprintln!("melody.agents：Agent 未声明 loadSession，改用 session/new + 历史种子");
+                (self.new_session(&cwd, mcp_servers.clone()).await?, false)
             }
+            None => (self.new_session(&cwd, mcp_servers.clone()).await?, false),
         };
 
+        self.inner.resumed.store(resumed, Ordering::SeqCst);
         self.apply_session(&session).await;
         Ok(())
+    }
+
+    async fn new_session(
+        &self,
+        cwd: &str,
+        mcp_servers: Vec<McpServerConfig>,
+    ) -> AcpResult<SessionInfo> {
+        let params = NewSessionParams {
+            cwd: cwd.to_string(),
+            mcp_servers,
+        };
+        let value = self
+            .inner
+            .request_value(
+                "session/new",
+                serde_json::to_value(&params)?,
+                Some(self.inner.config.handshake_timeout),
+            )
+            .await?;
+        SessionInfo::from_value(&value)
+    }
+
+    async fn load_session(
+        &self,
+        session_id: &str,
+        cwd: &str,
+        mcp_servers: Vec<McpServerConfig>,
+    ) -> AcpResult<SessionInfo> {
+        let params = LoadSessionParams {
+            session_id: session_id.to_string(),
+            cwd: cwd.to_string(),
+            mcp_servers,
+            meta: None,
+        };
+        let value = self
+            .inner
+            .request_value(
+                "session/load",
+                serde_json::to_value(&params)?,
+                Some(self.inner.config.handshake_timeout),
+            )
+            .await?;
+        SessionInfo::from_value(&value)
     }
 
     async fn apply_session(&self, session: &SessionInfo) {
@@ -696,6 +743,16 @@ impl AcpClient {
     /// 当前会话 id。
     pub fn session_id(&self) -> String {
         read(&self.inner.session_id).clone()
+    }
+
+    /// 本次握手是否真的恢复了旧会话（`session/load` 成功）。
+    pub fn resumed(&self) -> bool {
+        self.inner.resumed.load(Ordering::SeqCst)
+    }
+
+    /// 配置里是否请求过恢复旧会话（用于区分「新会话」与「续接失败」）。
+    pub fn load_requested(&self) -> bool {
+        self.inner.load_requested.load(Ordering::SeqCst)
     }
 
     /// Agent 能力（握手后可用）。

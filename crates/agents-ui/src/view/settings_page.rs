@@ -169,6 +169,9 @@ impl AgentsView {
             select(SKILLS_AGENT, None, self.agents.clone(), &self.skill_agent),
             small_button(SKILLS_INSTALL, "安装", Some("download")),
         ]));
+        rows.push(muted_text(
+            "启用的技能会在这个 Agent 下一次新会话/重连时写入首次上下文（名称 + 路径 + 版本）",
+        ));
         if self.skills.is_empty() {
             rows.push(empty("还没有安装技能", "输入技能名并选择目标 Agent"));
         } else {
@@ -244,7 +247,7 @@ impl AgentsView {
             value: self.mcp_spec.clone(),
             label: None,
             placeholder: Some(
-                "MCP Server 规格（JSON）：{\"name\":\"...\",\"transport\":\"stdio\"}".to_string(),
+                "MCP Server 规格（JSON）：{\"name\":\"...\",\"transport\":\"stdio\"|\"http\"|\"sse\",\"command\"/\"url\":\"...\"}；远程配置会保存，但当前 ACP 仅支持 stdio，暂不注入".to_string(),
             ),
             rows: 4,
         });
@@ -256,16 +259,26 @@ impl AgentsView {
             rows.push(empty("还没有 MCP Server", "粘贴规格 JSON 后点「新增」"));
         } else {
             for (index, server) in self.mcp.iter().take(48).enumerate() {
-                rows.push(hstack(vec![
-                    ViewNode::Switch {
-                        id: indexed(MCP_TOGGLE_PREFIX, index),
-                        label: crate::text::truncate_chars(&server.name, 40),
-                        value: server.enabled,
-                        description: Some(server.transport.clone()),
-                    },
-                    ViewNode::Spacer,
-                    small_button(&indexed(MCP_REMOVE_PREFIX, index), "移除", Some("trash-2")),
-                ]));
+                let mut row = vec![ViewNode::Switch {
+                    id: indexed(MCP_TOGGLE_PREFIX, index),
+                    label: crate::text::truncate_chars(&server.name, 40),
+                    value: server.enabled,
+                    description: Some(if server.note.is_empty() {
+                        server.transport.clone()
+                    } else {
+                        format!("{} · {}", server.transport, server.note)
+                    }),
+                }];
+                if !server.note.is_empty() {
+                    row.push(badge("暂不注入", ColorToken::Warning));
+                }
+                row.push(ViewNode::Spacer);
+                row.push(small_button(
+                    &indexed(MCP_REMOVE_PREFIX, index),
+                    "移除",
+                    Some("trash-2"),
+                ));
+                rows.push(hstack(row));
             }
         }
 

@@ -227,3 +227,32 @@ fn session_paging_rejects_invalid_limits() -> Result<(), Box<dyn std::error::Err
     assert!(repo.list(0, agents_db::MAX_PAGE_LIMIT).is_ok());
     Ok(())
 }
+
+#[test]
+fn session_acp_id_is_persisted_and_cleared() -> Result<(), Box<dyn std::error::Error>> {
+    let db = common::memory_db()?;
+    let (workspace, _) = common::seed(&db, "续接")?;
+    let repo = SessionRepo::new(db.clone());
+
+    let session = Session::new(workspace.id.clone(), "claude-code", "续接");
+    repo.insert(&session)?;
+    let loaded = repo.get(&session.id)?.ok_or("会话应当存在")?;
+    assert_eq!(loaded.acp_session_id, None, "新会话没有 ACP id");
+
+    assert!(repo.set_acp_session_id(&session.id, Some("acp-session-1"))?);
+    let loaded = repo.get(&session.id)?.ok_or("会话应当存在")?;
+    assert_eq!(loaded.acp_session_id.as_deref(), Some("acp-session-1"));
+
+    // 全量 update 也必须带上这一列，否则 daemon 的整行写回会把它抹掉。
+    let mut updated = loaded;
+    updated.title = "改名".to_string();
+    assert!(repo.update(&updated)?);
+    let loaded = repo.get(&session.id)?.ok_or("会话应当存在")?;
+    assert_eq!(loaded.acp_session_id.as_deref(), Some("acp-session-1"));
+    assert_eq!(loaded.title, "改名");
+
+    assert!(repo.set_acp_session_id(&session.id, None)?);
+    let loaded = repo.get(&session.id)?.ok_or("会话应当存在")?;
+    assert_eq!(loaded.acp_session_id, None);
+    Ok(())
+}

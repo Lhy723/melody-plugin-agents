@@ -335,6 +335,15 @@ CREATE INDEX IF NOT EXISTS idx_automation_runs_automation_started
     ON automation_runs (automation_id, started_at DESC);
 "#;
 
+/// 迁移 4：`sessions.acp_session_id`（Agent 侧的会话 id）。
+///
+/// 这是「重启后还能续上同一个 ACP 会话」的唯一凭据：首次 `session/new`
+/// 成功时写入，后续发送走 `session/load`。老库补列后为 NULL，daemon 会退回
+/// 「历史摘要种子 + 新会话」，不会静默丢上下文。
+const MIGRATION_V4: &str = r#"
+ALTER TABLE sessions ADD COLUMN acp_session_id TEXT;
+"#;
+
 /// 全部迁移，按版本号升序。
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -349,10 +358,14 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 3,
         sql: MIGRATION_V3,
     },
+    Migration {
+        version: 4,
+        sql: MIGRATION_V4,
+    },
 ];
 
 /// 当前代码期望的 Schema 版本。
-pub const LATEST_VERSION: i64 = 3;
+pub const LATEST_VERSION: i64 = 4;
 
 /// 应用所有未执行的迁移（幂等、原子）。
 pub(crate) fn migrate(db: &Db) -> Result<(), DbError> {

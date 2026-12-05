@@ -680,11 +680,23 @@ pub enum Effect {
     OpenSettings,
     /// 关闭设置。
     CloseSettings,
-    /// 请求刷新某个数据域（`workspaces` / `sessions` / `diff` / `board` …）。
+    /// 请求刷新某个数据域（`workspaces` / `sessions` / `diff` / `board` / `git` …）。
     Refresh {
         /// 数据域名。
         what: String,
     },
+    /// 展开文件树里的一个目录（懒加载：只读这一层）。
+    LoadTreeChildren {
+        /// 目录绝对路径。
+        path: String,
+    },
+    /// 按文件名递归搜索工作区（返回只含命中链路的树）。
+    SearchFiles {
+        /// 查询串（空串由 UI 挡掉，不会发出来）。
+        query: String,
+    },
+    /// 重置布局：分栏比例、动态标签与持久化的打开标签一起回到默认值。
+    ResetLayout,
     /// 拖拽分栏结束：把新比例落库。
     ///
     /// UI 只负责把「用户拖到哪」算成两个比例；真正写 `workspaces.split_ratio`
