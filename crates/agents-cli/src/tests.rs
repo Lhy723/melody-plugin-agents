@@ -108,6 +108,24 @@ impl FakeDaemon {
     }
 }
 
+/// 保持连接直到客户端主动关闭（读到 0 字节）。
+///
+/// 用它替代 `thread::sleep(固定时长)`：客户端有 `--timeout 1`，服务端睡 1.5s
+/// 关连接 —— 在慢一档的机器上（尤其是 Windows），服务端会先关，客户端于是读到
+/// 「连接被关闭」而不是「读超时」，测试失败且与产品行为无关。读直到 EOF 让
+/// 「谁先结束」变成确定的一件事：客户端一定先结束。
+fn hold_until_client_closes(stream: &mut TcpStream) -> io::Result<()> {
+    let mut scratch = [0u8; 256];
+    loop {
+        match stream.read(&mut scratch) {
+            Ok(0) => return Ok(()),
+            Ok(_) => continue,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 /// 往连接里写一帧。
 fn send_frame(stream: &mut TcpStream, frame: Value) -> io::Result<()> {
     let mut bytes = serde_json::to_vec(&frame)
@@ -406,10 +424,7 @@ fn empty_prompt_is_a_usage_error() {
 #[test]
 fn run_times_out_when_daemon_is_silent() -> Result<(), Box<dyn std::error::Error>> {
     // 假 daemon 收下请求后什么都不回，客户端只能靠 --timeout 收场。
-    let daemon = FakeDaemon::start(|_stream, _request| {
-        thread::sleep(Duration::from_secs(5));
-        Ok(())
-    })?;
+    let daemon = FakeDaemon::start(|stream, _request| hold_until_client_closes(stream))?;
 
     let (mut io, stdout, stderr) = cli_io("");
     let code = run_with(
@@ -746,8 +761,7 @@ fn steer_reads_text_from_stdin() -> Result<(), Box<dyn std::error::Error>> {
             json!({"type":"progress","task_id":task_id,"percent":10,"message":"收到"}),
         )?;
         // 保持连接直到客户端超时，模拟「任务仍在运行」。
-        thread::sleep(Duration::from_millis(1500));
-        Ok(())
+        hold_until_client_closes(stream)
     })?;
 
     let (mut io, _stdout, stderr) = cli_io("从标准输入来的指令\n第二行");
@@ -765,10 +779,7 @@ fn steer_reads_text_from_stdin() -> Result<(), Box<dyn std::error::Error>> {
 #[test]
 fn steer_timeout_is_a_success_with_running_hint() -> Result<(), Box<dyn std::error::Error>> {
     // daemon 收到请求后保持连接、只在超时之后才关闭。
-    let daemon = FakeDaemon::start(|_stream, _request| {
-        thread::sleep(Duration::from_millis(1500));
-        Ok(())
-    })?;
+    let daemon = FakeDaemon::start(|stream, _request| hold_until_client_closes(stream))?;
 
     let (mut io, stdout, stderr) = cli_io("");
     let code = run_with(
@@ -828,8 +839,7 @@ fn steer_json_without_terminal_frame_emits_accepted() -> Result<(), Box<dyn std:
             stream,
             json!({"type":"progress","task_id":task_id,"percent":20,"message":"继续跑"}),
         )?;
-        thread::sleep(Duration::from_millis(1500));
-        Ok(())
+        hold_until_client_closes(stream)
     })?;
 
     let (mut io, stdout, _stderr) = cli_io("");
