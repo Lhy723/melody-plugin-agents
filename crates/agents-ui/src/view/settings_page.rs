@@ -50,37 +50,42 @@ impl AgentsView {
     }
 
     fn build_general_section(&self) -> ViewNode {
+        let mut rows = Vec::new();
+        rows.push(text("宿主托管设置"));
+        rows.push(muted_text(
+            "由宿主应用设置托管，请在左下角「设置 → 多智能体工作台」修改。这里只展示当前生效值。",
+        ));
         if self.schema.is_empty() {
-            return empty("没有可配置项", "plugin.toml 里还没有声明 [[settings]]");
+            rows.push(empty(
+                "没有可配置项",
+                "plugin.toml 里还没有声明 [[settings]]",
+            ));
+        } else {
+            for spec in &self.schema {
+                let value = self
+                    .settings
+                    .get(&spec.key)
+                    .cloned()
+                    .unwrap_or_else(|| spec.default_value());
+                rows.push(hstack(vec![
+                    text(spec.label.clone()),
+                    ViewNode::Spacer,
+                    badge(setting_value_label(&value), ColorToken::Muted),
+                ]));
+            }
         }
-        let mut fields = Vec::new();
-        for (index, spec) in self.schema.iter().enumerate() {
+        rows.push(divider());
+        rows.push(text("插件设置"));
+        rows.push(muted_text("修改后立即保存到插件配置文件，无需再点保存。"));
+        for (index, spec) in self.private_schema.iter().enumerate() {
             let node_id = self
                 .field_ids
                 .get(index)
                 .map(|(id, _)| id.clone())
                 .unwrap_or_else(|| format!("{SETTINGS_FIELD_PREFIX}{index}"));
-            fields.push(self.build_setting_field(&node_id, spec));
+            rows.push(self.build_setting_field(&node_id, spec));
         }
-        fields.push(hstack(vec![
-            ViewNode::Spacer,
-            small_button(SETTINGS_RESET, "还原", Some("rotate-ccw")),
-            ViewNode::Button {
-                id: SETTINGS_SAVE.to_string(),
-                label: "保存".to_string(),
-                style: agents_protocol::ButtonStyle::Primary,
-                disabled: !self.settings_dirty,
-                icon: Some("save".to_string()),
-                tooltip: Some(if self.settings_dirty {
-                    "只提交改动过的键".to_string()
-                } else {
-                    "没有改动".to_string()
-                }),
-                loading: false,
-                size: agents_protocol::ControlSize::Sm,
-            },
-        ]));
-        vstack(fields)
+        vstack_gap(Spacing::Sm, rows)
     }
 
     fn build_setting_field(&self, node_id: &str, spec: &SettingSpec) -> ViewNode {
@@ -355,7 +360,7 @@ impl AgentsView {
 
     fn build_automations_section(&self) -> ViewNode {
         if self.automations.is_empty() {
-            return empty("没有自动化任务", "在 daemon 里创建 Cron 任务后会显示在这里");
+            return empty("没有自动化任务", "创建定时任务后会显示在这里");
         }
         let mut rows = Vec::new();
         for (index, automation) in self.automations.iter().take(48).enumerate() {
@@ -694,7 +699,7 @@ impl AgentsView {
                 disabled: !can_create,
                 icon: Some("plus".to_string()),
                 tooltip: Some(if can_create {
-                    "daemon 会先跑一次启动检查".to_string()
+                    "安装前会先跑一次启动检查".to_string()
                 } else {
                     "名称与命令都不能为空".to_string()
                 }),
@@ -856,5 +861,29 @@ fn capabilities_label(capabilities: &[String]) -> String {
         format!("{joined} 等 {} 项", capabilities.len())
     } else {
         joined
+    }
+}
+
+/// 只读设置值的展示文案（空文本给「未设置」，数字去掉无意义的小数位）。
+fn setting_value_label(value: &agents_protocol::SettingValue) -> String {
+    use agents_protocol::SettingValue;
+    match value {
+        SettingValue::Bool(true) => "开启".to_string(),
+        SettingValue::Bool(false) => "关闭".to_string(),
+        SettingValue::Number(number) => {
+            if number.fract() == 0.0 {
+                format!("{number:.0}")
+            } else {
+                format!("{number}")
+            }
+        }
+        SettingValue::Text(text) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                "未设置".to_string()
+            } else {
+                crate::text::truncate_chars(trimmed, 60)
+            }
+        }
     }
 }

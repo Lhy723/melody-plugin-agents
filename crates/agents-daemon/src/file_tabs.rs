@@ -227,6 +227,60 @@ pub async fn open(services: &Services, context: &EffectContext, path: &str) {
     crate::open_files::publish(services, &resolved, opened).await;
 }
 
+/// 重命名 / 移动后把标签路径改到新位置（内容快照一起搬过去）。
+pub async fn retarget(services: &Services, context: &EffectContext, from: &str, to: &str) {
+    let Ok(workspace_id) = require_workspace(context) else {
+        return;
+    };
+    let mut state = match load_state(services, &workspace_id).await {
+        Ok(state) => state,
+        Err(_) => return,
+    };
+    let Some(index) = state.tabs.iter().position(|tab| tab == from) else {
+        return;
+    };
+    state.tabs[index] = to.to_string();
+    if state.active.as_deref() == Some(from) {
+        state.active = Some(to.to_string());
+    }
+    if let Some(entry) = services.open_files.get(from) {
+        services.open_files.forget(from);
+        services
+            .open_files
+            .remember(to, entry.meta, entry.editable, entry.notice);
+    }
+    services.file_tabs.set(&workspace_id, state.clone());
+    persist(services, &workspace_id, &state.tabs).await;
+    push_tabs(services, &state).await;
+}
+
+/// 文件被删除后把它的标签摘掉（幂等）。
+pub async fn forget_path(services: &Services, context: &EffectContext, path: &str) {
+    let Ok(workspace_id) = require_workspace(context) else {
+        return;
+    };
+    let mut state = match load_state(services, &workspace_id).await {
+        Ok(state) => state,
+        Err(_) => return,
+    };
+    let Some(index) = state.tabs.iter().position(|tab| tab == path) else {
+        services.open_files.forget(path);
+        return;
+    };
+    state.tabs.remove(index);
+    services.open_files.forget(path);
+    if state.active.as_deref() == Some(path) || state.active.is_none() {
+        state.active = state
+            .tabs
+            .get(index.saturating_sub(1))
+            .or_else(|| state.tabs.first())
+            .cloned();
+    }
+    services.file_tabs.set(&workspace_id, state.clone());
+    persist(services, &workspace_id, &state.tabs).await;
+    push_tabs(services, &state).await;
+}
+
 /// 切换到一个已经打开的标签并重读内容。
 pub async fn activate(services: &Services, context: &EffectContext, path: &str) {
     let workspace_id = match require_workspace(context) {

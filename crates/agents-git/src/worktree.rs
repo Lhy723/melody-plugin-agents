@@ -213,6 +213,12 @@ impl GitRepo {
             .map(|entry| entry.path))
     }
 
+    /// 某个 Worktree 是否有未提交改动（读不出来时按「干净」处理，交给
+    /// `git worktree remove` 最终裁决，避免误报把删除入口全锁死）。
+    pub fn worktree_dirty(&self, path: &Path) -> GitResult<bool> {
+        self.worktree_is_dirty(path)
+    }
+
     fn worktree_is_dirty(&self, path: &Path) -> GitResult<bool> {
         let output = self.run_raw(GitArgs::new_in(path, "status").arg("--porcelain"))?;
         if !output.success() {

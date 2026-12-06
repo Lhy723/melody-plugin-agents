@@ -449,6 +449,8 @@ pub struct Todo {
     pub agent_id: Option<String>,
     /// 指定模型。
     pub model: Option<String>,
+    /// 优先级（0 低 / 1 普通 / 2 高）。
+    pub priority: i64,
     /// 来源引用（Issue / PR URL）。
     pub source_ref: Option<String>,
     /// 为该任务创建的 worktree 路径。
@@ -480,6 +482,7 @@ impl Todo {
             prompt: None,
             agent_id: None,
             model: None,
+            priority: 1,
             source_ref: None,
             worktree_path: None,
             branch_name: None,

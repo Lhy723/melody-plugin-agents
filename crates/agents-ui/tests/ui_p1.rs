@@ -1039,6 +1039,8 @@ fn a_todo_that_is_not_in_review_cannot_be_merged() {
     let mut view = fixture();
     view.apply(ViewUpdate::Todos {
         todos: vec![TodoVm {
+            priority: 1,
+
             id: "todo-9".to_string(),
             title: "还没审查的改动".to_string(),
             status: TodoStatus::Running,
@@ -1326,6 +1328,8 @@ fn new_effects_round_trip_through_json() -> Result<(), serde_json::Error> {
 /// 本会话派出去的一条委托（`parent_session_id` 指向当前活动会话）。
 fn session_delegation(parent: Option<&str>, task_id: &str, status: &str) -> DelegationVm {
     DelegationVm {
+        session_id: None,
+
         task_id: task_id.to_string(),
         agent: "Codex CLI".to_string(),
         prompt: "补齐会话解析器的单元测试".to_string(),

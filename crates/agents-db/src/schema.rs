@@ -386,6 +386,13 @@ CREATE INDEX IF NOT EXISTS idx_delegations_status
 ALTER TABLE automations ADD COLUMN catch_up_missed INTEGER NOT NULL DEFAULT 0;
 "#;
 
+/// 迁移 6：待办优先级（0 低 / 1 普通 / 2 高）。
+///
+/// 看板的「新建待办」弹窗让用户选优先级；默认 1，老数据无需回填。
+const MIGRATION_V6: &str = r#"
+ALTER TABLE todos ADD COLUMN priority INTEGER NOT NULL DEFAULT 1;
+"#;
+
 /// 全部迁移，按版本号升序。
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -408,10 +415,14 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 5,
         sql: MIGRATION_V5,
     },
+    Migration {
+        version: 6,
+        sql: MIGRATION_V6,
+    },
 ];
 
 /// 当前代码期望的 Schema 版本。
-pub const LATEST_VERSION: i64 = 5;
+pub const LATEST_VERSION: i64 = 6;
 
 /// 应用所有未执行的迁移（幂等、原子）。
 pub(crate) fn migrate(db: &Db) -> Result<(), DbError> {

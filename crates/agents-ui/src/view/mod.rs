@@ -450,6 +450,37 @@ impl CenterDynamicTab {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FileOpKind {
+    /// 新建文件。
+    NewFile,
+    /// 新建目录。
+    NewDir,
+    /// 重命名。
+    Rename,
+    /// 移动到目录。
+    Move,
+}
+
+impl FileOpKind {
+    fn title(self) -> &'static str {
+        match self {
+            FileOpKind::NewFile => "新建文件",
+            FileOpKind::NewDir => "新建目录",
+            FileOpKind::Rename => "重命名",
+            FileOpKind::Move => "移动到目录",
+        }
+    }
+}
+
+/// 文件操作弹窗的草稿：路径 + 可选的第二个路径（重命名目标 / 目标目录）。
+#[derive(Debug)]
+struct FileOpDraft {
+    kind: FileOpKind,
+    path: String,
+    target: String,
+}
+
 /// 需要二次确认的删除动作。
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum DeleteTarget {
@@ -457,6 +488,15 @@ enum DeleteTarget {
     Branch(String),
     /// Worktree 绝对路径。
     Worktree(String),
+    /// 丢弃某个文件的未暂存改动。
+    GitFile(String),
+    /// 删除一条消息。
+    Message {
+        session_id: String,
+        message_id: String,
+    },
+    /// 删除工作区里的文件或目录（相对路径）。
+    File(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -783,7 +823,9 @@ pub struct AgentsView {
     settings: SettingsValues,
     schema: Vec<SettingSpec>,
     draft: SettingsDraft,
-    settings_dirty: bool,
+    /// 插件私有设置的渲染声明（`default_workspace` / `max_parallel` /
+    /// `git_provider` 等）。宿主 Schema 只负责宿主托管的 5 项，两者分开绘制。
+    private_schema: Vec<SettingSpec>,
     settings_open: bool,
     settings_tab: SettingsTab,
     field_ids: Vec<(String, String)>,
@@ -832,7 +874,8 @@ pub struct AgentsView {
     // —— 终端 ——
     terminals: Vec<TerminalPaneVm>,
     active_terminal: Option<String>,
-    terminal_bytes: u64,
+    /// 每个终端 pane 已收到的输出字节数（切 tab 不丢，也不互相覆盖）。
+    terminal_bytes: BTreeMap<String, u64>,
     terminal_state: BTreeMap<String, TerminalRunState>,
 
     // —— 文件与差异 ——
@@ -871,6 +914,10 @@ pub struct AgentsView {
     repo_page_loading: BTreeSet<String>,
     /// 拉取请求文件面板（`Some` 时弹模态）。
     pr_files: Option<PrFilesState>,
+    /// 逐文件 Git 状态（已暂存 / 未暂存）。
+    git_status: GitStatusVm,
+    /// Worktree 列表。
+    worktrees: Vec<WorktreeVm>,
     branches: Vec<BranchVm>,
     /// 最近 20 条提交（Git 面板）。
     commits: Vec<CommitVm>,
@@ -885,6 +932,12 @@ pub struct AgentsView {
     todo_title: String,
     todo_prompt: String,
     todo_agent: String,
+    /// 看板「新建待办」弹窗是否打开。
+    board_todo_open: bool,
+    /// 弹窗里选中的工作区（空 = 当前工作区）。
+    todo_workspace: String,
+    /// 弹窗里选中的优先级（0 低 / 1 普通 / 2 高）。
+    todo_priority: String,
     board: Vec<BoardCardVm>,
     board_columns: u8,
     tokens: TokenSummaryVm,
@@ -982,6 +1035,8 @@ pub struct AgentsView {
     mcp_rollback_confirm: bool,
     /// 删除分支 / Worktree 的二次确认（`None` = 没有待确认动作）。
     confirm_delete: Option<DeleteConfirm>,
+    /// 文件操作弹窗（新建 / 重命名 / 移动）。
+    file_op: Option<FileOpDraft>,
     /// 最近一次回滚结果（路径，说明）。
     mcp_rollback_result: Option<(String, String)>,
     delegations: Vec<DelegationVm>,
@@ -1009,6 +1064,8 @@ pub struct AgentsView {
     /// 通知 id 的自增序号：id 在会话内唯一，关掉一条后新来的不会撞号。
     notice_seq: u64,
     approval: Option<PermissionVm>,
+    /// 等待审批的其它请求（同一时刻只把队首渲染成审批卡与模态）。
+    approval_queue: Vec<PermissionVm>,
     new_workspace: NewWorkspaceDraft,
     commit: CommitDraft,
     issue: IssueDraft,
@@ -1032,13 +1089,16 @@ impl Default for AgentsView {
 impl AgentsView {
     /// 用落盘设置与设置声明构造状态机。
     pub fn new(settings: SettingsValues, schema: Vec<SettingSpec>) -> Self {
-        let draft = SettingsDraft::new(&schema, &settings);
-        let field_ids = build_field_ids(&schema);
+        let private_schema = crate::setting::private_setting_schema();
+        let mut specs = schema.clone();
+        specs.extend(private_schema.iter().cloned());
+        let draft = SettingsDraft::new(&specs, &settings);
+        let field_ids = build_field_ids(&private_schema);
         Self {
             settings,
             schema,
             draft,
-            settings_dirty: false,
+            private_schema,
             settings_open: false,
             settings_tab: SettingsTab::General,
             field_ids,
@@ -1077,7 +1137,7 @@ impl AgentsView {
 
             terminals: Vec::new(),
             active_terminal: None,
-            terminal_bytes: 0,
+            terminal_bytes: BTreeMap::new(),
             terminal_state: BTreeMap::new(),
 
             file_tree: Vec::new(),
@@ -1107,6 +1167,8 @@ impl AgentsView {
             repo_pages: BTreeMap::new(),
             repo_page_loading: BTreeSet::new(),
             pr_files: None,
+            git_status: GitStatusVm::default(),
+            worktrees: Vec::new(),
             branches: Vec::new(),
             commits: Vec::new(),
             branch_current: String::new(),
@@ -1119,6 +1181,9 @@ impl AgentsView {
             todo_title: String::new(),
             todo_prompt: String::new(),
             todo_agent: DEFAULT_AGENT.to_string(),
+            board_todo_open: false,
+            todo_workspace: String::new(),
+            todo_priority: "1".to_string(),
             board: Vec::new(),
             board_columns: DEFAULT_BOARD_COLUMNS,
             tokens: TokenSummaryVm::default(),
@@ -1191,6 +1256,7 @@ impl AgentsView {
             mcp_backups_message: String::new(),
             mcp_rollback_confirm: false,
             confirm_delete: None,
+            file_op: None,
             mcp_rollback_result: None,
             delegations: Vec::new(),
             delegation_modal: DelegationDraft::default(),
@@ -1209,6 +1275,7 @@ impl AgentsView {
             notices: Vec::new(),
             notice_seq: 0,
             approval: None,
+            approval_queue: Vec::new(),
             new_workspace: NewWorkspaceDraft::default(),
             commit: CommitDraft::default(),
             issue: IssueDraft::default(),
@@ -1238,9 +1305,10 @@ impl AgentsView {
             }
         }
         self.settings = settings;
-        if !self.settings_dirty {
-            self.draft = SettingsDraft::new(&self.schema, &self.settings);
-        }
+        // 私有项是「就地改、立即落盘」，没有待提交草稿：外部快照到达时直接用
+        // 生效值重建草稿即可，不会覆盖用户尚未提交的输入（不存在这种状态）。
+        let specs = self.all_setting_specs();
+        self.draft = SettingsDraft::new(&specs, &self.settings);
     }
 
     /// 当前输入区状态（daemon 用来做「未发送草稿」持久化）。
@@ -1710,7 +1778,7 @@ impl AgentsView {
             UiEvent::TextareaChanged { id, value } => self.on_textarea(&id, value),
             UiEvent::SwitchToggled { id, value } => self.on_switch(&id, value, &mut effects),
             UiEvent::SelectChanged { id, value } => self.on_select(&id, &value, &mut effects),
-            UiEvent::SliderChanged { id, value } => self.on_slider(&id, value),
+            UiEvent::SliderChanged { id, value } => self.on_slider(&id, value, &mut effects),
             UiEvent::TreeNodeSelected { id, node_id } => {
                 self.on_tree_select(&id, &node_id, &mut effects)
             }
@@ -1980,12 +2048,71 @@ impl AgentsView {
 
     /// 右键菜单项。
     fn on_context_menu(&mut self, id: &str, item_id: &str, effects: &mut Vec<Effect>) {
-        if item_id != CONTEXT_COPY_PATH {
+        // 文件面板容器上的菜单：动作按「当前选中的文件」解析。
+        if id == RIGHT_FILES_BODY || self.file_paths.contains_key(id) {
+            let selected = self
+                .file_paths
+                .get(id)
+                .cloned()
+                .or_else(|| self.selected_path());
+            match item_id {
+                CONTEXT_COPY_PATH => {
+                    if let Some(path) = selected {
+                        effects.push(Effect::CopyToClipboard { text: path });
+                    }
+                }
+                CONTEXT_REVEAL => {
+                    if let Some(path) = selected {
+                        effects.push(Effect::RevealInFileManager { path });
+                    }
+                }
+                CONTEXT_DELETE => {
+                    if let Some(path) = selected {
+                        if self.begin_modal() {
+                            self.confirm_delete = Some(DeleteConfirm {
+                                label: path.clone(),
+                                target: DeleteTarget::File(path),
+                            });
+                        }
+                    }
+                }
+                CONTEXT_NEW_FILE | CONTEXT_NEW_DIR => {
+                    if self.begin_modal() {
+                        self.file_op = Some(FileOpDraft {
+                            kind: if item_id == CONTEXT_NEW_FILE {
+                                FileOpKind::NewFile
+                            } else {
+                                FileOpKind::NewDir
+                            },
+                            path: String::new(),
+                            target: String::new(),
+                        });
+                    }
+                }
+                CONTEXT_RENAME | CONTEXT_MOVE => {
+                    if let Some(path) = selected {
+                        if self.begin_modal() {
+                            self.file_op = Some(FileOpDraft {
+                                kind: if item_id == CONTEXT_RENAME {
+                                    FileOpKind::Rename
+                                } else {
+                                    FileOpKind::Move
+                                },
+                                path: path.clone(),
+                                target: if item_id == CONTEXT_RENAME {
+                                    path
+                                } else {
+                                    String::new()
+                                },
+                            });
+                        }
+                    }
+                }
+                _ => {}
+            }
             return;
         }
-        // 文件树节点的「复制路径」。
-        if let Some(path) = self.file_paths.get(id).cloned() {
-            effects.push(Effect::CopyToClipboard { text: path });
+        if item_id != CONTEXT_COPY_PATH {
             return;
         }
         // 会话树节点的「复制标题」。
@@ -2259,17 +2386,22 @@ impl AgentsView {
             }),
             BOARD_TODO_CREATE => {
                 let title = self.todo_title.trim().to_string();
-                if !title.is_empty() {
-                    if let Some(workspace_id) = self.active_workspace.clone() {
-                        effects.push(Effect::CreateTodo {
-                            workspace_id,
-                            title,
-                            prompt: self.todo_prompt.clone(),
-                            agent_id: self.todo_agent.clone(),
-                        });
-                        self.todo_title.clear();
-                        self.todo_prompt.clear();
-                    }
+                let workspace_id = if self.todo_workspace.trim().is_empty() {
+                    self.active_workspace.clone().unwrap_or_default()
+                } else {
+                    self.todo_workspace.trim().to_string()
+                };
+                if !title.is_empty() && !workspace_id.is_empty() {
+                    effects.push(Effect::CreateTodo {
+                        workspace_id,
+                        title,
+                        prompt: self.todo_prompt.clone(),
+                        agent_id: self.todo_agent.clone(),
+                        priority: self.todo_priority.trim().parse::<u8>().unwrap_or(1).min(2),
+                    });
+                    self.todo_title.clear();
+                    self.todo_prompt.clear();
+                    self.board_todo_open = false;
                 }
             }
             REPO_REFRESH => {
@@ -2351,6 +2483,20 @@ impl AgentsView {
                         DeleteTarget::Worktree(path) => {
                             effects.push(Effect::RemoveWorktree { path })
                         }
+                        DeleteTarget::GitFile(path) => {
+                            effects.push(Effect::GitDiscardFile { path })
+                        }
+                        DeleteTarget::Message {
+                            session_id,
+                            message_id,
+                        } => effects.push(Effect::DeleteMessage {
+                            session_id,
+                            message_id,
+                        }),
+                        DeleteTarget::File(path) => effects.push(Effect::DeleteEntry {
+                            root: String::new(),
+                            path,
+                        }),
                     }
                 }
             }
@@ -2502,24 +2648,11 @@ impl AgentsView {
                     }
                 }
             }
-            SETTINGS_SAVE => {
-                let keys = self.draft.dirty_keys(&self.schema, &self.settings);
-                for key in keys {
-                    if let Some(value) = self.draft.get(&key).cloned() {
-                        effects.push(Effect::SaveSetting { key, value });
-                    }
-                }
-                self.settings_dirty = false;
-            }
-            SETTINGS_RESET => {
-                self.draft = SettingsDraft::new(&self.schema, &self.settings);
-                self.settings_dirty = false;
-            }
             SETTINGS_CLOSE => {
                 self.settings_open = false;
                 effects.push(Effect::CloseSettings);
             }
-            APPROVAL_REJECT => {
+            APPROVAL_REJECT | CONV_APPROVAL_REJECT => {
                 // 模态被关闭 / 用户点「拒绝」都走这里：清掉本地待审批状态，
                 // 让 daemon 把拒绝回传给 Agent。
                 if let Some(approval) = self.approval.take() {
@@ -2528,6 +2661,7 @@ impl AgentsView {
                         request_id: approval.request_id,
                     });
                 }
+                self.advance_approval();
             }
             SKILLS_INSTALL => {
                 let name = self.skill_name.trim().to_string();
@@ -2962,7 +3096,10 @@ impl AgentsView {
             }
             return;
         }
-        if let Some(rest) = id.strip_prefix(APPROVAL_OPTION_PREFIX) {
+        if let Some(rest) = id
+            .strip_prefix(APPROVAL_OPTION_PREFIX)
+            .or_else(|| id.strip_prefix(CONV_APPROVAL_OPTION_PREFIX))
+        {
             let index = parse_index(rest);
             // 先把决策算出来再改状态：两个可变借用不能同时活着。
             let decision = self.approval.as_ref().and_then(|approval| {
@@ -2979,7 +3116,130 @@ impl AgentsView {
                 // 本地立刻收起模态；daemon 之后仍会推 PermissionResolved，
                 // 那是幂等的。
                 self.approval = None;
+                self.advance_approval();
                 effects.push(effect);
+            }
+            return;
+        }
+        if let Some((session_id, message_id, index)) = self.tool_node_target(id) {
+            let path = self
+                .messages
+                .get(&session_id)
+                .and_then(|messages| messages.iter().find(|message| message.id == message_id))
+                .and_then(|message| message.tool_calls.get(index))
+                .and_then(|call| call.diff_path.clone());
+            if let Some(path) = path {
+                effects.push(Effect::OpenFileTab { path });
+            }
+            return;
+        }
+        if id.starts_with(MSG_COPY_PREFIX) {
+            if let Some((session_id, message_id)) =
+                self.message_for_action_node(id, MSG_COPY_PREFIX)
+            {
+                if let Some(message) = self.message_vm(&session_id, &message_id) {
+                    effects.push(Effect::CopyToClipboard {
+                        text: message.content.clone(),
+                    });
+                }
+            }
+            return;
+        }
+        if id.starts_with(MSG_QUOTE_PREFIX) {
+            if let Some((session_id, message_id)) =
+                self.message_for_action_node(id, MSG_QUOTE_PREFIX)
+            {
+                if let Some(message) = self.message_vm(&session_id, &message_id) {
+                    let quoted = message
+                        .content
+                        .lines()
+                        .map(|line| format!("> {line}"))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    if !self.composer.draft.is_empty() {
+                        self.composer.draft.push_str("\n\n");
+                    }
+                    self.composer.draft.push_str(&quoted);
+                    self.composer.draft.push('\n');
+                }
+            }
+            return;
+        }
+        if id.starts_with(MSG_RETRY_PREFIX) || id.starts_with(MSG_EDIT_PREFIX) {
+            let prefix = if id.starts_with(MSG_RETRY_PREFIX) {
+                MSG_RETRY_PREFIX
+            } else {
+                MSG_EDIT_PREFIX
+            };
+            if let Some((session_id, message_id)) = self.message_for_action_node(id, prefix) {
+                if let Some(message) = self.message_vm(&session_id, &message_id) {
+                    let text = message.content.clone();
+                    let is_user = message.role == MessageRole::User;
+                    if is_user && prefix == MSG_RETRY_PREFIX {
+                        effects.push(Effect::SendPrompt {
+                            session_id: session_id.clone(),
+                            text: text.clone(),
+                            attachments: Vec::new(),
+                            model: self.composer.model.clone(),
+                            reasoning: self.composer.reasoning.clone(),
+                            mode: self.composer.mode.clone(),
+                        });
+                    } else if is_user {
+                        self.composer.draft = text;
+                    }
+                }
+            }
+            return;
+        }
+        if id.starts_with(MSG_DELETE_PREFIX) {
+            if let Some((session_id, message_id)) =
+                self.message_for_action_node(id, MSG_DELETE_PREFIX)
+            {
+                if let Some(message) = self.message_vm(&session_id, &message_id) {
+                    let label = crate::text::truncate_chars(&message.content, 40);
+                    if self.begin_modal() {
+                        self.confirm_delete = Some(DeleteConfirm {
+                            target: DeleteTarget::Message {
+                                session_id: session_id.clone(),
+                                message_id: message_id.clone(),
+                            },
+                            label: if label.is_empty() {
+                                "这条消息".to_string()
+                            } else {
+                                label
+                            },
+                        });
+                    }
+                }
+            }
+            return;
+        }
+        if id == CONV_BACK_TO_PARENT {
+            if let Some(parent) = self
+                .active_session
+                .as_ref()
+                .and_then(|id| self.sessions.iter().find(|session| &session.id == id))
+                .and_then(|session| session.parent_id.clone())
+            {
+                self.jump_to_session(&parent, effects);
+            }
+            return;
+        }
+        if id.starts_with(CONV_DELEGATION_CARD_OPEN_PREFIX)
+            || id.starts_with(DELEGATION_OPEN_PREFIX)
+        {
+            let prefix = if id.starts_with(CONV_DELEGATION_CARD_OPEN_PREFIX) {
+                CONV_DELEGATION_CARD_OPEN_PREFIX
+            } else {
+                DELEGATION_OPEN_PREFIX
+            };
+            let child = self
+                .delegations
+                .iter()
+                .find(|delegation| task_scoped(prefix, &delegation.task_id) == id)
+                .and_then(|delegation| self.delegation_child_session_id(delegation));
+            if let Some(child) = child {
+                self.jump_to_session(&child, effects);
             }
             return;
         }
@@ -3418,6 +3678,16 @@ impl AgentsView {
             WORKSPACE_ROOT => self.new_workspace.root = value,
             CONV_TAG_INPUT => self.tag_input = value,
             BOARD_TODO_TITLE => self.todo_title = value,
+            FILE_OP_PATH => {
+                if let Some(draft) = self.file_op.as_mut() {
+                    draft.path = value;
+                }
+            }
+            FILE_OP_TARGET => {
+                if let Some(draft) = self.file_op.as_mut() {
+                    draft.target = value;
+                }
+            }
             SKILLS_NAME => self.skill_name = value,
             SYNC_BACKUP_PATH => self.backup_path = value,
             SYNC_RESTORE_PATH => self.restore_path = value,
@@ -3487,7 +3757,7 @@ impl AgentsView {
                     return;
                 }
                 if let Some(key) = self.setting_key_for(id) {
-                    self.set_draft_text(&key, value);
+                    self.set_draft_text(&key, value, effects);
                 }
             }
         }
@@ -3535,7 +3805,7 @@ impl AgentsView {
             }
             _ => {
                 if let Some(key) = self.setting_key_for(id) {
-                    self.set_draft_bool(&key, value);
+                    self.set_draft_bool(&key, value, effects);
                     return;
                 }
                 if let Some(rest) = id.strip_prefix(SKILL_TOGGLE_PREFIX) {
@@ -3634,6 +3904,8 @@ impl AgentsView {
                 }
             }
             BOARD_TODO_AGENT => self.todo_agent = value.to_string(),
+            BOARD_TODO_WORKSPACE => self.todo_workspace = value.to_string(),
+            BOARD_TODO_PRIORITY => self.todo_priority = value.to_string(),
             SKILLS_AGENT => self.skill_agent = value.to_string(),
             REPO_ISSUE_SELECT => self.issue_select = value.parse::<u64>().ok(),
             REPO_PR_SELECT => self.pull_select = value.parse::<u64>().ok(),
@@ -3696,15 +3968,15 @@ impl AgentsView {
             HISTORY_AGENT => self.import.agent = value.to_string(),
             _ => {
                 if let Some(key) = self.setting_key_for(id) {
-                    self.set_draft_select(&key, value);
+                    self.set_draft_select(&key, value, effects);
                 }
             }
         }
     }
 
-    fn on_slider(&mut self, id: &str, value: f32) {
+    fn on_slider(&mut self, id: &str, value: f32, effects: &mut Vec<Effect>) {
         if let Some(key) = self.setting_key_for(id) {
-            self.set_draft_number(&key, value as f64);
+            self.set_draft_number(&key, value as f64, effects);
         }
     }
 
@@ -3712,15 +3984,7 @@ impl AgentsView {
         match id {
             SIDEBAR_SESSION_TREE => {
                 if let Some(session_id) = self.session_for_node(node_id) {
-                    self.active_session = Some(session_id.clone());
-                    self.messages_loading = true;
-                    if let Some(session) = self.sessions.iter().find(|s| s.id == session_id) {
-                        if !session.agent_id.is_empty() {
-                            self.composer.agent = session.agent_id.clone();
-                        }
-                    }
-                    self.open_center_session(&session_id);
-                    effects.push(Effect::SelectSession { id: session_id });
+                    self.jump_to_session(&session_id, effects);
                 }
             }
             RIGHT_FILE_TREE => {
@@ -3821,7 +4085,9 @@ impl AgentsView {
         self.automation_history_open = None;
         self.mcp_install_preview = None;
         self.pr_files = None;
+        self.board_todo_open = false;
         self.confirm_delete = None;
+        self.file_op = None;
     }
 
     /// 打开弹窗前统一走这里：审批/浏览器确认占着弹窗位时不允许再叠一个，
@@ -3843,6 +4109,7 @@ impl AgentsView {
                         request_id: approval.request_id,
                     });
                 }
+                self.advance_approval();
             }
             MODAL_NEW_WORKSPACE => self.new_workspace = NewWorkspaceDraft::default(),
             MODAL_COMMIT => self.commit = CommitDraft::default(),
@@ -3873,6 +4140,8 @@ impl AgentsView {
             MODAL_MCP_ROLLBACK => self.mcp_rollback_confirm = false,
             MODAL_PR_FILES => self.pr_files = None,
             MODAL_CONFIRM_DELETE => self.confirm_delete = None,
+            MODAL_BOARD_TODO => self.board_todo_open = false,
+            MODAL_FILE_OP => self.file_op = None,
             _ => {}
         }
     }
@@ -4199,7 +4468,18 @@ impl AgentsView {
                 let visible = self.was_rendered(MODAL_APPROVAL);
                 self.close_local_modals();
                 self.full_render_required.set(true);
+                if self
+                    .approval
+                    .as_ref()
+                    .is_some_and(|approval| approval.request_id == request.request_id)
+                {
+                    return ops;
+                }
+                if let Some(current) = self.approval.take() {
+                    self.approval_queue.push(current);
+                }
                 self.approval = Some(request);
+                self.sync_approval_counts();
                 if visible {
                     let modal = self.build_approval_modal();
                     ops.push(ViewPatchOp::ReplaceNode {
@@ -4218,17 +4498,26 @@ impl AgentsView {
                 }
             }
             ViewUpdate::PermissionResolved { request_id } => {
-                let matches = self
+                let current = self
                     .approval
                     .as_ref()
                     .map(|approval| approval.request_id == request_id)
                     .unwrap_or(false);
-                if matches {
+                if current {
                     self.approval = None;
+                    self.advance_approval();
                     if self.was_rendered(MODAL_APPROVAL) {
-                        ops.push(ViewPatchOp::RemoveNode {
-                            id: MODAL_APPROVAL.to_string(),
-                        });
+                        if self.approval.is_some() {
+                            let modal = self.build_approval_modal();
+                            ops.push(ViewPatchOp::ReplaceNode {
+                                id: MODAL_APPROVAL.to_string(),
+                                node: modal,
+                            });
+                        } else {
+                            ops.push(ViewPatchOp::RemoveNode {
+                                id: MODAL_APPROVAL.to_string(),
+                            });
+                        }
                     }
                     if self.was_rendered(CONV_APPROVAL) {
                         let panel = self.build_approval_panel();
@@ -4237,6 +4526,14 @@ impl AgentsView {
                             node: panel,
                         });
                     }
+                } else if self
+                    .approval_queue
+                    .iter()
+                    .any(|approval| approval.request_id == request_id)
+                {
+                    self.approval_queue
+                        .retain(|approval| approval.request_id != request_id);
+                    self.sync_approval_counts();
                 }
             }
             ViewUpdate::TurnFinished { session_id } => {
@@ -4264,7 +4561,8 @@ impl AgentsView {
                 // 统计量。这里刻意不改 pane 标题：每来一帧就拼一次后缀，标题会
                 // 变成一长串「（有输出）」。
                 if self.terminals.iter().any(|pane| pane.pane_id == pane_id) {
-                    self.terminal_bytes = self.terminal_bytes.saturating_add(bytes);
+                    let entry = self.terminal_bytes.entry(pane_id).or_insert(0);
+                    *entry = entry.saturating_add(bytes);
                 }
             }
             ViewUpdate::TerminalOpened { pane } => {
@@ -4434,6 +4732,33 @@ impl AgentsView {
                             .unwrap_or_default()
                     };
                 }
+                if self.was_rendered(REPO_PAGE_BODY) {
+                    let body = self.build_repo_page_body();
+                    ops.push(ViewPatchOp::ReplaceNode {
+                        id: REPO_PAGE_BODY.to_string(),
+                        node: body,
+                    });
+                }
+            }
+            ViewUpdate::GitStatus { status } => {
+                self.git_status = status;
+                for scope in ["center", "right"] {
+                    let id = format!("{scope}-diff-pane");
+                    if self.was_rendered(&id) {
+                        let node = self.build_diff_pane(scope);
+                        ops.push(ViewPatchOp::ReplaceNode { id, node });
+                    }
+                }
+                if self.was_rendered(REPO_PAGE_BODY) {
+                    let body = self.build_repo_page_body();
+                    ops.push(ViewPatchOp::ReplaceNode {
+                        id: REPO_PAGE_BODY.to_string(),
+                        node: body,
+                    });
+                }
+            }
+            ViewUpdate::Worktrees { items } => {
+                self.worktrees = items;
                 if self.was_rendered(REPO_PAGE_BODY) {
                     let body = self.build_repo_page_body();
                     ops.push(ViewPatchOp::ReplaceNode {
@@ -5162,12 +5487,10 @@ impl AgentsView {
                 self.replace_settings_body(&mut ops);
             }
             ViewUpdate::SettingSaved { key, value } => {
-                self.settings.insert(key.clone(), value);
-                // 只把「这一条已落盘」算进去：还有别的脏键时保存按钮必须继续可用。
-                self.settings_dirty = !self
-                    .draft
-                    .dirty_keys(&self.schema, &self.settings)
-                    .is_empty();
+                self.settings.insert(key.clone(), value.clone());
+                if let Some(spec) = self.spec_for(&key).cloned() {
+                    let _ = self.draft.set(&spec, value);
+                }
                 self.replace_settings_body(&mut ops);
             }
         }
@@ -5680,6 +6003,17 @@ impl AgentsView {
     ///
     /// 按钮 id 是 `msg-fork-<段>`，段来自消息节点的唯一化 id，同一棵树里不会
     /// 重复；按下标存会在「裁掉最旧消息」之后错位，所以按 id 反查。
+    /// 「在代码页打开」按钮 →（会话, 消息, 工具下标）。
+    fn tool_node_target(&self, node_id: &str) -> Option<(String, String, usize)> {
+        let rest = node_id.strip_prefix(MSG_TOOL_OPEN_PREFIX)?;
+        let (stem, index) = rest.rsplit_once("--")?;
+        let index = index.parse::<usize>().ok()?;
+        self.message_nodes
+            .iter()
+            .find(|(_, ids)| ids.stem() == stem)
+            .map(|(key, _)| (key.0.clone(), key.1.clone(), index))
+    }
+
     fn message_for_fork_node(&self, node_id: &str) -> Option<(String, String)> {
         self.message_nodes
             .iter()
@@ -5812,42 +6146,49 @@ impl AgentsView {
     }
 
     fn spec_for(&self, key: &str) -> Option<&SettingSpec> {
-        self.schema.iter().find(|spec| spec.key == key)
+        self.schema
+            .iter()
+            .chain(self.private_schema.iter())
+            .find(|spec| spec.key == key)
     }
 
-    fn set_draft_text(&mut self, key: &str, value: String) {
-        if let Some(spec) = self.spec_for(key).cloned() {
-            if self.draft.set(&spec, SettingValue::Text(value)).is_ok() {
-                self.settings_dirty = true;
-            }
+    fn all_setting_specs(&self) -> Vec<SettingSpec> {
+        let mut specs = self.schema.clone();
+        specs.extend(self.private_schema.iter().cloned());
+        specs
+    }
+
+    /// 草稿变更即落盘：插件设置页没有「保存」按钮，改完立刻发
+    /// `SaveSetting`，daemon 写 `settings.json` 后回 `SettingSaved`。
+    fn set_draft_text(&mut self, key: &str, value: String, effects: &mut Vec<Effect>) {
+        self.commit_draft(key, SettingValue::Text(value), effects);
+    }
+
+    fn set_draft_bool(&mut self, key: &str, value: bool, effects: &mut Vec<Effect>) {
+        self.commit_draft(key, SettingValue::Bool(value), effects);
+    }
+
+    fn set_draft_number(&mut self, key: &str, value: f64, effects: &mut Vec<Effect>) {
+        self.commit_draft(key, SettingValue::Number(value), effects);
+    }
+
+    fn set_draft_select(&mut self, key: &str, value: &str, effects: &mut Vec<Effect>) {
+        self.commit_draft(key, SettingValue::Text(value.to_string()), effects);
+    }
+
+    fn commit_draft(&mut self, key: &str, value: SettingValue, effects: &mut Vec<Effect>) {
+        let Some(spec) = self.spec_for(key).cloned() else {
+            return;
+        };
+        if self.draft.set(&spec, value).is_err() {
+            return;
         }
-    }
-
-    fn set_draft_bool(&mut self, key: &str, value: bool) {
-        if let Some(spec) = self.spec_for(key).cloned() {
-            if self.draft.set(&spec, SettingValue::Bool(value)).is_ok() {
-                self.settings_dirty = true;
-            }
-        }
-    }
-
-    fn set_draft_number(&mut self, key: &str, value: f64) {
-        if let Some(spec) = self.spec_for(key).cloned() {
-            if self.draft.set(&spec, SettingValue::Number(value)).is_ok() {
-                self.settings_dirty = true;
-            }
-        }
-    }
-
-    fn set_draft_select(&mut self, key: &str, value: &str) {
-        if let Some(spec) = self.spec_for(key).cloned() {
-            if self
-                .draft
-                .set(&spec, SettingValue::Text(value.to_string()))
-                .is_ok()
-            {
-                self.settings_dirty = true;
-            }
+        // 发出去的是夹紧后的值：滑块越界时 daemon 与 UI 不应各记一个数。
+        if let Some(coerced) = self.draft.get(key).cloned() {
+            effects.push(Effect::SaveSetting {
+                key: key.to_string(),
+                value: coerced,
+            });
         }
     }
 
@@ -6130,7 +6471,7 @@ fn attach_dropped_paths(
 
 fn page_shortcuts() -> Vec<agents_protocol::host_api::ShortcutSpec> {
     [
-        (SHORTCUT_TERMINAL_CLEAR, "cmd+k", "清空当前终端"),
+        (SHORTCUT_TERMINAL_CLEAR, "cmd+shift+k", "清空当前终端"),
         (SHORTCUT_NEW_SESSION, "cmd+n", "新建会话"),
         (SHORTCUT_RESET_LAYOUT, "cmd+shift+r", "重置布局"),
     ]

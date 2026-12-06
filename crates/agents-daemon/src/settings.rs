@@ -17,9 +17,13 @@ use agents_ui::{option, SettingKind, SettingSpec, ViewSelectOption};
 
 /// 设置键：默认 Agent。
 pub const KEY_DEFAULT_AGENT: &str = "default_agent";
-/// 设置键：默认工作区。
+/// 插件私有设置键：默认工作区。
+///
+/// 从 Wave 3 起不再声明在 `plugin.toml` 的 `[[settings]]` 里：宿主设置页不再
+/// 渲染它，值只存在插件私有 `settings.json`。启动时会做一次性迁移，把旧版宿主
+/// 传下来的值搬进私有文件，绝不丢用户配置。
 pub const KEY_DEFAULT_WORKSPACE: &str = "default_workspace";
-/// 设置键：最大并发。
+/// 插件私有设置键：最大并发任务数。
 pub const KEY_MAX_PARALLEL: &str = "max_parallel";
 /// 设置键：本地服务开关。
 pub const KEY_ENABLE_LOCAL_SERVER: &str = "enable_local_server";
@@ -27,7 +31,7 @@ pub const KEY_ENABLE_LOCAL_SERVER: &str = "enable_local_server";
 pub const KEY_LOCAL_SERVER_PORT: &str = "local_server_port";
 /// 设置键：任务完成通知。
 pub const KEY_ENABLE_NOTIFICATIONS: &str = "enable_notifications";
-/// 设置键：代码托管平台。
+/// 插件私有设置键：代码托管平台。
 pub const KEY_GIT_PROVIDER: &str = "git_provider";
 /// 设置键：终端 Shell。
 pub const KEY_TERMINAL_SHELL: &str = "terminal_shell";
@@ -46,6 +50,12 @@ pub const KEY_BOARD_COLUMNS: &str = "board_columns";
 /// 1..=8。委托深度只影响桥接入口（有 `parent_task_id` 的任务），UI 直发的
 /// 委托永远是第 0 层。
 pub const KEY_MAX_DELEGATION_DEPTH: &str = "max_delegation_depth";
+
+/// 一次性迁移标记：宿主旧设置里的插件私有键已经搬进 `settings.json`。
+pub const KEY_LEGACY_MIGRATED: &str = "legacy_host_settings_migrated";
+
+/// 旧版由宿主托管、现已迁入插件私有文件的三个键。
+pub const LEGACY_HOST_KEYS: [&str; 3] = [KEY_DEFAULT_WORKSPACE, KEY_MAX_PARALLEL, KEY_GIT_PROVIDER];
 
 /// 插件持久化的设置文件名。
 pub const SETTINGS_FILE: &str = "settings.json";
@@ -100,7 +110,8 @@ pub fn load_persisted(config_dir: &std::path::Path) -> SettingsValues {
 pub fn save_persisted(config_dir: &std::path::Path, values: &SettingsValues) -> Result<(), String> {
     let mut safe = SettingsValues::new();
     for (key, value) in values.iter() {
-        if looks_like_secret_key(key) {
+        // 宿主托管的键由宿主自己持久化：写进插件私有文件只会制造第二个真源。
+        if is_host_key(key) || looks_like_secret_key(key) {
             continue;
         }
         safe.insert(key.clone(), value.clone());
@@ -157,20 +168,12 @@ fn git_provider_options() -> Vec<ViewSelectOption> {
     ]
 }
 
-/// 设置页 Schema（顺序与 `plugin.toml` 的 `[[settings]]` 一致）。
+/// 宿主设置页 Schema（顺序与 `plugin.toml` 的 `[[settings]]` 一致）。
+///
+/// 只有宿主托管的 5 项策略/边界配置。纯插件域配置见 [`private_schema`]。
 pub fn schema() -> Vec<SettingSpec> {
     vec![
         SettingSpec::new(KEY_DEFAULT_AGENT, "默认 Agent", SettingKind::Text),
-        SettingSpec::new(KEY_DEFAULT_WORKSPACE, "默认工作区", SettingKind::Text),
-        SettingSpec::new(
-            KEY_MAX_PARALLEL,
-            "最大并发任务数",
-            SettingKind::Number {
-                min: 1.0,
-                max: 16.0,
-                step: 1.0,
-            },
-        ),
         SettingSpec::new(
             KEY_ENABLE_LOCAL_SERVER,
             "启用本地 HTTP 服务",
@@ -186,6 +189,26 @@ pub fn schema() -> Vec<SettingSpec> {
             },
         ),
         SettingSpec::new(KEY_ENABLE_NOTIFICATIONS, "任务完成通知", SettingKind::Bool),
+        SettingSpec::new(KEY_TERMINAL_SHELL, "终端 Shell", SettingKind::Text),
+    ]
+}
+
+/// 插件私有设置 Schema（宿主设置页不渲染，只存在 `settings.json`）。
+///
+/// 与 [`schema`] 的区别是「谁来管」：这 3 项由插件自己的设置页编辑，改完立即
+/// 落盘；宿主再发整份设置快照也不会覆盖它们。
+pub fn private_schema() -> Vec<SettingSpec> {
+    vec![
+        SettingSpec::new(KEY_DEFAULT_WORKSPACE, "默认工作区", SettingKind::Text),
+        SettingSpec::new(
+            KEY_MAX_PARALLEL,
+            "最大并发任务数",
+            SettingKind::Number {
+                min: 1.0,
+                max: 16.0,
+                step: 1.0,
+            },
+        ),
         SettingSpec::new(
             KEY_GIT_PROVIDER,
             "代码托管平台",
@@ -193,8 +216,30 @@ pub fn schema() -> Vec<SettingSpec> {
                 options: git_provider_options(),
             },
         ),
-        SettingSpec::new(KEY_TERMINAL_SHELL, "终端 Shell", SettingKind::Text),
+        SettingSpec::new(
+            KEY_BOARD_COLUMNS,
+            "看板列数",
+            SettingKind::Number {
+                min: 2.0,
+                max: 4.0,
+                step: 1.0,
+            },
+        ),
+        SettingSpec::new(
+            KEY_MAX_DELEGATION_DEPTH,
+            "最大委托深度",
+            SettingKind::Number {
+                min: 1.0,
+                max: 8.0,
+                step: 1.0,
+            },
+        ),
     ]
+}
+
+/// 某个键是否由宿主托管（不在插件私有文件里持久化）。
+pub fn is_host_key(key: &str) -> bool {
+    schema().iter().any(|spec| spec.key == key)
 }
 
 /// 宿主 `SettingField` → `agents-ui::SettingSpec`。
@@ -255,21 +300,39 @@ pub fn spec_from_field(field: &SettingField) -> SettingSpec {
     }
 }
 
-/// 清单默认值（缺失键时补上，保证行为与设置页显示一致）。
+/// 宿主托管设置的清单默认值（缺失键时补上）。
 fn defaults() -> Vec<(&'static str, SettingValue)> {
     vec![
         (
             KEY_DEFAULT_AGENT,
             SettingValue::Text("claude-code".to_string()),
         ),
-        (KEY_DEFAULT_WORKSPACE, SettingValue::Text(String::new())),
-        (KEY_MAX_PARALLEL, SettingValue::Number(4.0)),
         (KEY_ENABLE_LOCAL_SERVER, SettingValue::Bool(false)),
         (KEY_LOCAL_SERVER_PORT, SettingValue::Number(8790.0)),
         (KEY_ENABLE_NOTIFICATIONS, SettingValue::Bool(true)),
-        (KEY_GIT_PROVIDER, SettingValue::Text("github".to_string())),
         (KEY_TERMINAL_SHELL, SettingValue::Text(String::new())),
     ]
+}
+
+/// 插件私有设置的默认值。
+fn private_defaults() -> Vec<(&'static str, SettingValue)> {
+    vec![
+        (KEY_DEFAULT_WORKSPACE, SettingValue::Text(String::new())),
+        (KEY_MAX_PARALLEL, SettingValue::Number(4.0)),
+        (KEY_GIT_PROVIDER, SettingValue::Text("github".to_string())),
+        (
+            KEY_BOARD_COLUMNS,
+            SettingValue::Number(agents_ui::DEFAULT_BOARD_COLUMNS as f64),
+        ),
+        (KEY_MAX_DELEGATION_DEPTH, SettingValue::Number(2.0)),
+    ]
+}
+
+/// 所有设置键的默认值（宿主 + 私有），按 Schema 顺序。
+fn all_defaults() -> Vec<(&'static str, SettingValue)> {
+    let mut all = defaults();
+    all.extend(private_defaults());
+    all
 }
 
 /// 运行期设置快照。
@@ -290,10 +353,14 @@ impl Default for Settings {
 impl Settings {
     /// 用宿主给的快照构造：缺失键补默认值，越界值按 Schema 夹紧。
     pub fn from_values(values: SettingsValues) -> Self {
-        let schema = schema();
+        let host_schema = schema();
+        let private_schema = private_schema();
         let mut merged = SettingsValues::new();
-        for (key, default) in defaults() {
-            let spec = schema.iter().find(|spec| spec.key == key);
+        for (key, default) in all_defaults() {
+            let spec = host_schema
+                .iter()
+                .chain(private_schema.iter())
+                .find(|spec| spec.key == key);
             let raw = values.get(key).cloned().unwrap_or(default);
             let coerced = spec
                 .map(|spec| {
@@ -314,20 +381,21 @@ impl Settings {
 
     /// 用「宿主快照 + 插件持久化值」构造。
     ///
-    /// 裁决（写进汇报，也是这里唯一的真源）：
+    /// 设置只有一份真源，两类键的裁决不同：
     ///
-    /// - 以 Schema 默认值为底；
-    /// - 叠加插件持久化值（`settings.json`，来自插件内嵌设置页的 `SaveSetting`）；
-    /// - **宿主显式值**最后覆盖：只有「与 Schema 默认值不同」的宿主值才算显式 ——
-    ///   宿主总是把整份快照发过来，全量覆盖会让插件刚保存的值在下次启动时被
-    ///   宿主那份「从没改过」的默认值冲掉。
+    /// - **宿主托管的 5 项**：以 Schema 默认值为底，宿主显式值（与默认值不同）
+    ///   覆盖持久化值，否则沿用持久化值。宿主总是把整份快照发过来，全量覆盖会让
+    ///   插件刚保存的值在下次启动时被宿主那份「从没改过」的默认值冲掉。
+    /// - **插件私有的 3 项**：`settings.json` 是唯一真源，持久化值优先；只有文件
+    ///   里没有时才用宿主旧值兜底（一次性迁移写入文件失败时也不丢配置）。
     ///
     /// 未知键（两边都可能带）原样保留：插件不认识不等于要丢掉。
     pub fn from_host_and_persisted(host: SettingsValues, persisted: SettingsValues) -> Self {
-        let schema = schema();
+        let host_schema = schema();
+        let private_schema = private_schema();
         let mut merged = SettingsValues::new();
         for (key, default) in defaults() {
-            let spec = schema.iter().find(|spec| spec.key == key);
+            let spec = host_schema.iter().find(|spec| spec.key == key);
             let persisted_value = persisted.get(key).cloned();
             let host_value = host.get(key).cloned();
             let chosen = match (host_value, persisted_value) {
@@ -345,6 +413,21 @@ impl Settings {
                 (None, Some(persisted_value)) => persisted_value,
                 (None, None) => default,
             };
+            let coerced = spec
+                .map(|spec| {
+                    spec.coerce(chosen.clone())
+                        .unwrap_or_else(|_| spec.default_value())
+                })
+                .unwrap_or(chosen);
+            merged.insert(key, coerced);
+        }
+        for (key, default) in private_defaults() {
+            let spec = private_schema.iter().find(|spec| spec.key == key);
+            let chosen = persisted
+                .get(key)
+                .cloned()
+                .or_else(|| host.get(key).cloned())
+                .unwrap_or(default);
             let coerced = spec
                 .map(|spec| {
                     spec.coerce(chosen.clone())
@@ -391,7 +474,7 @@ impl Settings {
         &mut self.values
     }
 
-    /// 写入一个设置项：按 Schema 校验并夹紧，未知键拒绝。
+    /// 写入一个宿主托管设置项：按 Schema 校验并夹紧，未知键拒绝。
     pub fn set(&mut self, key: &str, value: SettingValue) -> Result<SettingValue, String> {
         let schema = schema();
         let Some(spec) = schema.iter().find(|spec| spec.key == key) else {
@@ -400,6 +483,22 @@ impl Settings {
         let coerced = spec.coerce(value).map_err(|error| error.to_string())?;
         self.values.insert(key, coerced.clone());
         Ok(coerced)
+    }
+
+    /// 写入一个插件私有设置项：按私有 Schema 校验并夹紧，未知键拒绝。
+    pub fn set_private(&mut self, key: &str, value: SettingValue) -> Result<SettingValue, String> {
+        let schema = private_schema();
+        let Some(spec) = schema.iter().find(|spec| spec.key == key) else {
+            return Err(format!("未知的插件设置项 `{key}`"));
+        };
+        let coerced = spec.coerce(value).map_err(|error| error.to_string())?;
+        self.values.insert(key, coerced.clone());
+        Ok(coerced)
+    }
+
+    /// 键是否属于插件私有设置。
+    pub fn is_private_key(key: &str) -> bool {
+        private_schema().iter().any(|spec| spec.key == key)
     }
 
     /// 默认 Agent（空串回落到内置兜底）。
@@ -633,8 +732,9 @@ mod tests {
             )
             .is_err());
         assert!(settings
-            .set(KEY_GIT_PROVIDER, SettingValue::Text("gitlab".to_string()))
+            .set_private(KEY_GIT_PROVIDER, SettingValue::Text("gitlab".to_string()))
             .is_ok());
+        assert_eq!(settings.git_provider(), "gitlab");
     }
 
     #[test]
@@ -673,7 +773,7 @@ mod tests {
 
     #[test]
     fn ui_schema_is_built_from_the_same_options() {
-        let schema = schema();
+        let schema = private_schema();
         let provider = schema
             .iter()
             .find(|spec| spec.key == KEY_GIT_PROVIDER)

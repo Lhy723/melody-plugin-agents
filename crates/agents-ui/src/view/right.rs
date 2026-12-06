@@ -74,11 +74,7 @@ impl AgentsView {
             max_width: None,
             clickable: false,
             accept_drops: true,
-            context_menu: vec![agents_protocol::host_api::ContextMenuItem {
-                id: CONTEXT_COPY_PATH.to_string(),
-                label: "复制路径".to_string(),
-                disabled: self.file_selected.is_none(),
-            }],
+            context_menu: file_context_menu(self.file_selected.is_some()),
             child: Box::new(body),
         }
     }

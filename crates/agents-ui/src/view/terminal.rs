@@ -65,8 +65,14 @@ impl AgentsView {
 
         header.push(self.build_terminal_status());
         header.push(ViewNode::Spacer);
-        if self.terminal_bytes > 0 {
-            header.push(muted_text(format!("累计输出 {} 字节", self.terminal_bytes)));
+        let active_output = self
+            .active_terminal
+            .as_ref()
+            .and_then(|id| self.terminal_bytes.get(id))
+            .copied()
+            .unwrap_or(0);
+        if active_output > 0 {
+            header.push(badge("有输出", ColorToken::Muted));
         }
         // 清屏只作用在「当前正在显示的那个 pane」上：没有 pane 就没有可清的对象，
         // 按钮禁用，而不是发给 daemon 一个空 id。

@@ -102,6 +102,10 @@ pub async fn execute(services: &Services, context: &EffectContext, effect: Effec
         }
 
         // ── 对话 ──────────────────────────────────────────────────────
+        Effect::DeleteMessage {
+            session_id,
+            message_id,
+        } => delete_message(services, &session_id, &message_id).await,
         Effect::SendPrompt {
             session_id,
             text,
@@ -183,8 +187,15 @@ pub async fn execute(services: &Services, context: &EffectContext, effect: Effec
         Effect::OpenInBrowser { url } => open_in_browser(services, &url).await,
 
         // ── Git ───────────────────────────────────────────────────────
-        Effect::GitStage { path } => git_index(services, context, &path, true).await,
-        Effect::GitUnstage { path } => git_index(services, context, &path, false).await,
+        Effect::GitStage { path } | Effect::GitStageFile { path } => {
+            git_index(services, context, &path, true).await
+        }
+        Effect::GitUnstage { path } | Effect::GitUnstageFile { path } => {
+            git_index(services, context, &path, false).await
+        }
+        Effect::GitStageAll => git_index_all(services, context, true).await,
+        Effect::GitUnstageAll => git_index_all(services, context, false).await,
+        Effect::GitDiscardFile { path } => git_discard_file(services, context, &path).await,
         Effect::GitCommit { message } => git_commit(services, context, &message).await,
         Effect::GitDiff { path } => git_diff(services, context, &path).await,
         Effect::ResolveHunk {
@@ -2486,6 +2497,7 @@ async fn git_index(services: &Services, context: &EffectContext, path: &str, sta
                     path,
                 )
                 .await;
+            push_git_status(services, context).await;
         }
         Err(error) => services.error(format!("Git 操作失败：{error}")).await,
     }
@@ -2639,6 +2651,8 @@ pub async fn push_branch_list(services: &Services, context: &EffectContext) {
             services
                 .update(ViewUpdate::Commits { items: Vec::new() })
                 .await;
+            push_git_status(services, context).await;
+            push_worktrees(services, context).await;
             return;
         }
     };
@@ -2678,6 +2692,8 @@ pub async fn push_branch_list(services: &Services, context: &EffectContext) {
             services
                 .update(ViewUpdate::Commits { items: commits })
                 .await;
+            push_git_status(services, context).await;
+            push_worktrees(services, context).await;
         }
         Err(error) => services.error(format!("读取分支列表失败：{error}")).await,
     }
@@ -2892,7 +2908,8 @@ async fn remove_worktree(services: &Services, context: &EffectContext, path: &st
     };
     let target_for_git = target.clone();
     let result = crate::blocking(move || {
-        repo.remove_worktree(&target_for_git, true)
+        // 非 force：有未提交改动时由 Git 拒绝删除，这是最后一道数据保护。
+        repo.remove_worktree(&target_for_git, false)
             .map_err(|error| error.to_string())
     })
     .await;
@@ -2903,8 +2920,15 @@ async fn remove_worktree(services: &Services, context: &EffectContext, path: &st
             services
                 .notice("success", "Worktree 已删除", target.display().to_string())
                 .await;
+            push_worktrees(services, context).await;
         }
-        Err(error) => services.error(format!("删除 Worktree 失败：{error}")).await,
+        Err(error) => {
+            services
+                .error(format!(
+                    "删除 Worktree 失败：{error}（有未提交改动时会被拒绝，请先提交或丢弃）"
+                ))
+                .await;
+        }
     }
 }
 
@@ -2918,12 +2942,14 @@ async fn create_todo(
     title: &str,
     prompt: &str,
     agent_id: &str,
+    priority: u8,
 ) {
     if title.trim().is_empty() {
         services.error("待办标题不能为空").await;
         return;
     }
     let mut todo = Todo::new(workspace_id, title.trim());
+    todo.priority = i64::from(priority.min(2));
     todo.prompt = Some(prompt.to_string());
     todo.agent_id = if agent_id.trim().is_empty() {
         None
@@ -4481,6 +4507,10 @@ fn transcript_message_row(session_id: &str, message: &agents_acp::TranscriptMess
             .iter()
             .enumerate()
             .map(|(index, call)| agents_ui::ToolCallVm {
+                input_preview: None,
+                output_preview: None,
+                diff_path: None,
+                elapsed_ms: None,
                 id: call
                     .call_id
                     .clone()
@@ -8041,6 +8071,7 @@ pub fn effect_inventory() -> Vec<Effect> {
             title: "t".to_string(),
             prompt: "p".to_string(),
             agent_id: "claude-code".to_string(),
+            priority: 1,
         },
         Effect::RunTodo {
             id: "t".to_string(),
@@ -11353,6 +11384,7 @@ mod p1_tests {
         let workspace = rig.add_workspace_blocking("w", rig.authorized.path())?;
         // 占满名额。
         let record = crate::delegations::Record {
+            session_id: None,
             task_id: "delegation-running".to_string(),
             agent: "Claude Code".to_string(),
             agent_id: "claude-code".to_string(),

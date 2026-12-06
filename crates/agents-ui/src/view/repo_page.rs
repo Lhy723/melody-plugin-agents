@@ -39,6 +39,10 @@ impl AgentsView {
             REPO_PAGE_BODY,
             Spacing::None,
             vstack(vec![
+                self.build_git_status_section(),
+                divider(),
+                self.build_worktrees_section(),
+                divider(),
                 self.build_branch_section(),
                 divider(),
                 self.build_commits_section(),

@@ -552,6 +552,11 @@ pub(crate) const BOARD_TODO_PROMPT: &str = "board-todo-prompt";
 pub(crate) const BOARD_TODO_AGENT: &str = "board-todo-agent";
 /// 看板页：创建待办。
 pub(crate) const BOARD_TODO_CREATE: &str = "board-todo-create";
+pub(crate) const BOARD_TODO_OPEN: &str = "board-todo-open";
+pub(crate) const BOARD_TODO_CANCEL_MODAL: &str = "board-todo-cancel-modal";
+pub(crate) const BOARD_TODO_WORKSPACE: &str = "board-todo-workspace";
+pub(crate) const BOARD_TODO_PRIORITY: &str = "board-todo-priority";
+pub(crate) const MODAL_BOARD_TODO: &str = "modal-board-todo";
 /// 看板页：卡片节点前缀。
 pub(crate) const BOARD_CARD_PREFIX: &str = "board-card-";
 /// 看板页：卡片聚焦前缀。
@@ -594,10 +599,6 @@ pub(crate) const TOKENS_NEXT: &str = "tokens-next";
 pub(crate) const SETTINGS_TABS: &str = "settings-tabs";
 /// 设置：字段前缀。
 pub(crate) const SETTINGS_FIELD_PREFIX: &str = "settings-field-";
-/// 设置：保存。
-pub(crate) const SETTINGS_SAVE: &str = "settings-save";
-/// 设置：还原。
-pub(crate) const SETTINGS_RESET: &str = "settings-reset";
 /// 设置：关闭。
 pub(crate) const SETTINGS_CLOSE: &str = "settings-close";
 /// 设置：技能安装名。
@@ -694,6 +695,32 @@ pub(crate) const ISSUE_CANCEL: &str = "issue-cancel";
 pub(crate) const MODAL_APPROVAL: &str = "modal-approval";
 /// 模态：权限选项前缀（后接序号）。
 pub(crate) const APPROVAL_OPTION_PREFIX: &str = "approval-option-";
+/// 对话内审批面板的选项前缀：与弹窗分开，避免同一请求在树上出现重复 id。
+pub(crate) const CONV_APPROVAL_OPTION_PREFIX: &str = "conv-approval-option-";
+pub(crate) const CONV_APPROVAL_REJECT: &str = "conv-approval-reject";
+/// 单条消息操作（后缀是消息节点 stem）。
+pub(crate) const MSG_COPY_PREFIX: &str = "msg-copy-";
+pub(crate) const MSG_RETRY_PREFIX: &str = "msg-retry-";
+pub(crate) const MSG_EDIT_PREFIX: &str = "msg-edit-";
+pub(crate) const MSG_QUOTE_PREFIX: &str = "msg-quote-";
+pub(crate) const MSG_DELETE_PREFIX: &str = "msg-delete-";
+/// 委托卡片 / 委托页：打开子会话。
+pub(crate) const CONV_DELEGATION_CARD_OPEN_PREFIX: &str = "conv-delegation-open-";
+pub(crate) const DELEGATION_OPEN_PREFIX: &str = "delegation-open-";
+/// 对话工具栏：返回父会话。
+pub(crate) const CONV_BACK_TO_PARENT: &str = "conv-back-to-parent";
+/// 逐文件暂存 / 取消暂存 / 丢弃改动。
+pub(crate) const GIT_STAGE_ALL: &str = "git-stage-all";
+pub(crate) const GIT_UNSTAGE_ALL: &str = "git-unstage-all";
+pub(crate) const GIT_FILE_OPEN_PREFIX: &str = "git-file-open-";
+pub(crate) const GIT_FILE_STAGE_PREFIX: &str = "git-file-stage-";
+pub(crate) const GIT_FILE_UNSTAGE_PREFIX: &str = "git-file-unstage-";
+pub(crate) const GIT_FILE_DISCARD_PREFIX: &str = "git-file-discard-";
+/// Worktree 列表：打开 / 删除。
+pub(crate) const WORKTREE_OPEN_PREFIX: &str = "worktree-open-";
+pub(crate) const WORKTREE_REMOVE_PREFIX: &str = "worktree-remove-";
+/// 工具调用详情里的「在代码页打开」按钮（`msg-tool-open-<stem>--<index>`）。
+pub(crate) const MSG_TOOL_OPEN_PREFIX: &str = "msg-tool-open-";
 /// 模态：拒绝。
 pub(crate) const APPROVAL_REJECT: &str = "approval-reject";
 
@@ -749,7 +776,7 @@ pub(crate) fn unique_id(
 
 // ── 宿主 v2 协议：快捷键 / 右键菜单 / 剪贴板 ──────────────────────────────
 
-/// 快捷键：清空当前终端（`cmd+k`）。
+/// 快捷键：清空当前终端（`cmd+shift+k`；`cmd+k` 留给宿主命令面板）。
 pub(crate) const SHORTCUT_TERMINAL_CLEAR: &str = "shortcut-terminal-clear";
 /// 快捷键：新建会话（`cmd+n`）。
 pub(crate) const SHORTCUT_NEW_SESSION: &str = "shortcut-new-session";
@@ -757,6 +784,17 @@ pub(crate) const SHORTCUT_NEW_SESSION: &str = "shortcut-new-session";
 pub(crate) const SHORTCUT_RESET_LAYOUT: &str = "shortcut-reset-layout";
 /// 右键菜单项：复制路径。
 pub(crate) const CONTEXT_COPY_PATH: &str = "context-copy-path";
+pub(crate) const CONTEXT_NEW_FILE: &str = "context-new-file";
+pub(crate) const CONTEXT_NEW_DIR: &str = "context-new-dir";
+pub(crate) const CONTEXT_RENAME: &str = "context-rename";
+pub(crate) const CONTEXT_MOVE: &str = "context-move";
+pub(crate) const CONTEXT_DELETE: &str = "context-delete";
+pub(crate) const CONTEXT_REVEAL: &str = "context-reveal";
+pub(crate) const MODAL_FILE_OP: &str = "modal-file-op";
+pub(crate) const FILE_OP_PATH: &str = "file-op-path";
+pub(crate) const FILE_OP_TARGET: &str = "file-op-target";
+pub(crate) const FILE_OP_OK: &str = "file-op-ok";
+pub(crate) const FILE_OP_CANCEL: &str = "file-op-cancel";
 /// Office 预览：内嵌图片节点。
 pub(crate) const OFFICE_IMAGE: &str = "office-image";
 /// 浏览器截图：内嵌预览节点。

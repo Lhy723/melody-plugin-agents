@@ -554,6 +554,10 @@ fn message_body_is_trimmed_to_the_tree_budget() {
     let mut view = fixture();
     let calls: Vec<agents_ui::ToolCallVm> = (0..9)
         .map(|index| agents_ui::ToolCallVm {
+            input_preview: None,
+            output_preview: None,
+            diff_path: None,
+            elapsed_ms: None,
             id: format!("c{index}"),
             name: "read_file".to_string(),
             status: agents_ui::ToolCallStatus::Success,
@@ -958,6 +962,8 @@ fn dashboard_tables_stay_within_the_host_limits() {
     let mut view = fixture();
     let many: Vec<DelegationVm> = (0..60)
         .map(|index| DelegationVm {
+            session_id: None,
+
             task_id: format!("task-{index}"),
             agent: "Claude Code".to_string(),
             prompt: "提示".repeat(400),

@@ -201,3 +201,18 @@ fn branch_already_checked_out_elsewhere_is_reported() -> TestResult {
     assert_eq!(result, Err(GitErrorKind::InvalidArgument));
     Ok(())
 }
+
+#[test]
+fn worktree_dirty_reports_uncommitted_changes() -> TestResult {
+    let fixture = TempRepo::seeded()?;
+    let repo = fixture.open_with_worktree_root()?;
+    let target = fixture.temp_root().join("dirty-check");
+    repo.create_worktree("agents/dirty-check", &target, None)?;
+    assert!(!repo.worktree_dirty(&target)?);
+
+    std::fs::write(target.join("README.md"), "未提交的改动\n")?;
+    assert!(repo.worktree_dirty(&target)?);
+    assert!(repo.remove_worktree(&target, false).is_err());
+    repo.remove_worktree(&target, true)?;
+    Ok(())
+}

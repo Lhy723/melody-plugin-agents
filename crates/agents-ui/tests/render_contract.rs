@@ -225,21 +225,29 @@ fn settings_page_renders_every_declared_field_kind() {
     let tree = view.render_page(PageId::Settings);
     must(tree.validate());
 
+    // 宿主托管的字段只读展示，不再渲染可编辑表单。
+    assert!(find(&tree, "settings-field-general.auto_start").is_none());
+    assert!(flat_text(&tree).contains("由宿主应用设置托管"));
+    // 插件私有字段仍然是可编辑控件，改完立即落盘。
     assert!(matches!(
-        find(&tree, "settings-field-general.auto_start"),
-        Some(ViewNode::Switch { value: true, .. })
-    ));
-    assert!(matches!(
-        find(&tree, "settings-field-general.concurrency"),
-        Some(ViewNode::Slider { .. })
-    ));
-    assert!(matches!(
-        find(&tree, "settings-field-general.model"),
+        find(&tree, "settings-field-default_workspace"),
         Some(ViewNode::Input { .. })
     ));
     assert!(matches!(
-        find(&tree, "settings-field-general.mode"),
+        find(&tree, "settings-field-max_parallel"),
+        Some(ViewNode::Slider { .. })
+    ));
+    assert!(matches!(
+        find(&tree, "settings-field-git_provider"),
         Some(ViewNode::Select { .. })
+    ));
+    assert!(matches!(
+        find(&tree, "settings-field-board_columns"),
+        Some(ViewNode::Slider { .. })
+    ));
+    assert!(matches!(
+        find(&tree, "settings-field-max_delegation_depth"),
+        Some(ViewNode::Slider { .. })
     ));
 }
 
@@ -288,6 +296,10 @@ fn tool_calls_fold_after_six_and_inline_diffs_are_truncated() {
     });
     let calls: Vec<ToolCallVm> = (0..9)
         .map(|index| ToolCallVm {
+            input_preview: None,
+            output_preview: None,
+            diff_path: None,
+            elapsed_ms: None,
             id: format!("c{index}"),
             name: "read_file".to_string(),
             status: ToolCallStatus::Success,

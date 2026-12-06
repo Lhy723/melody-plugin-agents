@@ -71,8 +71,11 @@ impl AgentsView {
         }
 
         children.push(divider());
-        children.push(text("待办队列"));
-        children.push(self.build_todo_composer());
+        children.push(hstack(vec![
+            text("待办队列"),
+            ViewNode::Spacer,
+            small_button(BOARD_TODO_OPEN, "新建待办", Some("plus")),
+        ]));
         children.extend(self.build_todo_rows());
 
         boxed(BOARD_BODY, Spacing::None, vstack_gap(Spacing::Sm, children))
@@ -148,25 +151,38 @@ impl AgentsView {
                 ViewNode::Input {
                     id: BOARD_TODO_TITLE.to_string(),
                     value: self.todo_title.clone(),
-                    label: None,
-                    placeholder: Some("待办标题（例如：修复登录超时）".to_string()),
+                    label: Some("标题".to_string()),
+                    placeholder: Some("例如：修复登录超时".to_string()),
                     secret: false,
                 },
                 ViewNode::Textarea {
                     id: BOARD_TODO_PROMPT.to_string(),
                     value: self.todo_prompt.clone(),
-                    label: None,
+                    label: Some("提示词".to_string()),
                     placeholder: Some("交给 Agent 的完整提示词".to_string()),
-                    rows: 3,
+                    rows: 4,
                 },
+                select(
+                    BOARD_TODO_AGENT,
+                    Some("Agent"),
+                    self.agents.clone(),
+                    &self.todo_agent,
+                ),
+                select(
+                    BOARD_TODO_WORKSPACE,
+                    Some("工作区"),
+                    workspace_options,
+                    &self.todo_workspace,
+                ),
+                select(
+                    BOARD_TODO_PRIORITY,
+                    Some("优先级"),
+                    priority_options(),
+                    &self.todo_priority,
+                ),
                 hstack(vec![
-                    select(
-                        BOARD_TODO_AGENT,
-                        None,
-                        self.agents.clone(),
-                        &self.todo_agent,
-                    ),
                     ViewNode::Spacer,
+                    small_button(BOARD_TODO_CANCEL_MODAL, "取消", Some("x")),
                     ViewNode::Button {
                         id: BOARD_TODO_CREATE.to_string(),
                         label: "创建待办".to_string(),
@@ -183,7 +199,13 @@ impl AgentsView {
                     },
                 ]),
             ],
-        )
+        );
+        ViewNode::Modal {
+            id: MODAL_BOARD_TODO.to_string(),
+            open: self.board_todo_open,
+            title: "新建待办".to_string(),
+            child: Box::new(child),
+        }
     }
 
     fn build_todo_rows(&self) -> Vec<ViewNode> {
@@ -197,6 +219,11 @@ impl AgentsView {
             let mut status_row = vec![badge(todo.status.label(), todo_tone(todo.status))];
             if todo.paused {
                 status_row.push(badge("已暂停", ColorToken::Warning));
+            }
+            match todo.priority {
+                2 => status_row.push(badge("高优先级", ColorToken::Danger)),
+                0 => status_row.push(badge("低优先级", ColorToken::Muted)),
+                _ => {}
             }
             let pause_action = if todo.paused {
                 small_button(
@@ -296,4 +323,21 @@ fn todo_tone(status: TodoStatus) -> ColorToken {
         TodoStatus::Failed => ColorToken::Danger,
         TodoStatus::Cancelled => ColorToken::Muted,
     }
+}
+
+fn priority_options() -> Vec<agents_protocol::ViewSelectOption> {
+    vec![
+        agents_protocol::ViewSelectOption {
+            value: "0".to_string(),
+            label: "低".to_string(),
+        },
+        agents_protocol::ViewSelectOption {
+            value: "1".to_string(),
+            label: "普通".to_string(),
+        },
+        agents_protocol::ViewSelectOption {
+            value: "2".to_string(),
+            label: "高".to_string(),
+        },
+    ]
 }

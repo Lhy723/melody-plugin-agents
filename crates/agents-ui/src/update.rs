@@ -215,6 +215,16 @@ pub enum ViewUpdate {
         /// 当前激活的路径。
         active: Option<String>,
     },
+    /// 逐文件 Git 状态。
+    GitStatus {
+        /// 已暂存 + 未暂存两份列表。
+        status: GitStatusVm,
+    },
+    /// Worktree 列表。
+    Worktrees {
+        /// 全部 Worktree。
+        items: Vec<WorktreeVm>,
+    },
     /// 分支列表整体替换（本地分支）。
     BranchList {
         /// 分支列表。

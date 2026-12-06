@@ -95,6 +95,10 @@ fn tool_call_updates_replace_the_accordion() {
         session_id: "s1".to_string(),
         message_id: "m2".to_string(),
         call: ToolCallVm {
+            input_preview: None,
+            output_preview: None,
+            diff_path: None,
+            elapsed_ms: None,
             id: "t2".to_string(),
             name: "apply_patch".to_string(),
             status: ToolCallStatus::Success,
@@ -125,6 +129,10 @@ fn a_new_tool_call_on_a_message_without_accordion_requires_a_full_render() {
         session_id: "s1".to_string(),
         message_id: "m1".to_string(),
         call: ToolCallVm {
+            input_preview: None,
+            output_preview: None,
+            diff_path: None,
+            elapsed_ms: None,
             id: "t9".to_string(),
             name: "grep".to_string(),
             status: ToolCallStatus::Running,

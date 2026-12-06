@@ -4,7 +4,9 @@
 //! 路径要拼好，全部在 daemon 这一侧做完。这里的所有函数都是纯函数（除了
 //! `format_time` 读一次本地时区），可以在没有数据库的情况下单测。
 
-use agents_acp::{AgentPreset, ToolCall, ToolCallStatus as AcpToolStatus};
+use agents_acp::{
+    AgentPreset, ToolCall, ToolCallContent, ToolCallStatus as AcpToolStatus, ToolKind,
+};
 use agents_db::{
     Automation, CustomAgent, McpServer, Message, MessageRole, SearchHit, Session, SessionStatus,
     Skill, Todo, TodoStatus, Workspace,
@@ -110,6 +112,7 @@ pub fn todo_vm(row: &Todo) -> TodoVm {
         title: row.title.clone(),
         status: todo_status(row.status),
         agent_id: row.agent_id.clone().unwrap_or_default(),
+        priority: u8::try_from(row.priority.clamp(0, 2)).unwrap_or(1),
         worktree_path: row.worktree_path.clone().unwrap_or_default(),
         diff_summary: String::new(),
         can_merge: matches!(row.status, TodoStatus::Review),
@@ -297,6 +300,9 @@ pub fn search_hit_vm(hit: &SearchHit) -> SearchHitVm {
     }
 }
 
+/// 展开详情里入参/出参预览的上限（字符数）。
+pub const TOOL_PREVIEW_CHARS: usize = 4096;
+
 /// ACP 工具调用 → VM。
 pub fn tool_call_vm(call: &ToolCall) -> ToolCallVm {
     ToolCallVm {
@@ -305,6 +311,10 @@ pub fn tool_call_vm(call: &ToolCall) -> ToolCallVm {
         status: tool_status(&call.status),
         summary: summarize_tool(&call.raw_input, &call.raw_output, &call.title),
         elapsed_label: String::new(),
+        input_preview: preview_json(&call.raw_input),
+        output_preview: preview_json(&call.raw_output),
+        diff_path: diff_path_for(call),
+        elapsed_ms: None,
     }
 }
 
@@ -586,6 +596,24 @@ mod tests {
         );
     }
 
+    fn tool_call(
+        kind: ToolKind,
+        raw_input: Option<serde_json::Value>,
+        content: Vec<ToolCallContent>,
+    ) -> ToolCall {
+        ToolCall {
+            tool_call_id: "call-1".to_string(),
+            title: "执行命令".to_string(),
+            kind,
+            status: AcpToolStatus::InProgress,
+            content,
+            locations: Vec::new(),
+            raw_input,
+            raw_output: None,
+            raw: serde_json::Value::Null,
+        }
+    }
+
     #[test]
     fn tool_calls_parse_from_json_array() -> Result<(), Box<dyn std::error::Error>> {
         let raw = serde_json::json!([
@@ -619,6 +647,10 @@ mod tests {
             thinking: "思".repeat(4 * 1024),
             tool_calls: (0..10)
                 .map(|index| ToolCallVm {
+                    input_preview: None,
+                    output_preview: None,
+                    diff_path: None,
+                    elapsed_ms: None,
                     id: format!("t{index}"),
                     name: "read".to_string(),
                     ..Default::default()

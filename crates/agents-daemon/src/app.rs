@@ -178,6 +178,8 @@ pub struct App {
     message_snapshots: HashMap<String, MessageSnapshot>,
     /// 会话 → 看板卡片上的实时字段。
     board_live: HashMap<String, BoardLive>,
+    /// 工具开始时间（`会话\x1f调用 id` → 开始时刻），用于真实耗时。
+    tool_started: HashMap<String, std::time::Instant>,
     /// Token 页当前的筛选与页码（daemon 侧那份：刷新时不必等 UI 回传）。
     token_query: TokenQuery,
     started: bool,
@@ -209,6 +211,7 @@ impl App {
             turns: HashMap::new(),
             message_snapshots: HashMap::new(),
             board_live: HashMap::new(),
+            tool_started: HashMap::new(),
             token_query: TokenQuery::default(),
             started: false,
             terminal_replayed: false,
@@ -508,7 +511,14 @@ impl App {
             self.exit_requested = true;
             return;
         }
-        // 设置合并：宿主快照为底，插件持久化值补齐（宿主显式改过的项仍然赢）。
+        // 一次性迁移：旧版宿主设置里还带着 default_workspace / max_parallel /
+        // git_provider 时，先把它们搬进插件私有 settings.json，绝不丢配置。
+        let migration = crate::settings::migrate_legacy_host_settings(
+            self.services.env.config_dir(),
+            &settings,
+        );
+        // 设置合并：宿主托管的 5 项以宿主显式值为准，插件私有的 5 项以
+        // settings.json 为唯一真源（刚迁移进来的值已在文件里）。
         let persisted = crate::settings::load_persisted(self.services.env.config_dir());
         self.settings = Settings::from_host_and_persisted(settings, persisted);
         self.services
@@ -546,6 +556,16 @@ impl App {
         // 否则待办页第一次渲染就会把它们画成「执行中」。
         crate::effects::recover_interrupted_todos(&self.services).await;
         self.push_startup_updates().await;
+        if !migration.migrated.is_empty() {
+            self.notify(
+                "info",
+                "已迁移插件设置",
+                format!(
+                    "{} 已从宿主旧设置迁移到插件配置文件，后续可在「设置 → 通用」里修改。",
+                    migration.migrated.join("、")
+                ),
+            );
+        }
         // 恢复「上次退出时的打开标签」并按需重建激活文件的内容。
         if let Some(workspace_id) = self.selected_workspace.clone() {
             crate::file_tabs::restore(&self.services, &workspace_id).await;
@@ -624,8 +644,16 @@ impl App {
     }
 
     /// 回写一个设置项（UI 的 `SaveSetting` / `ToggleLocalServer` 最终都走这里）。
+    ///
+    /// 宿主托管的键走 `set`（按清单 Schema 校验）；插件私有的键走 `set_private`
+    /// （只写 `settings.json`，宿主快照不会覆盖）。
     async fn apply_setting(&mut self, key: &str, value: agents_ui::SettingValue) {
-        match self.settings.set(key, value) {
+        let result = if Settings::is_private_key(key) {
+            self.settings.set_private(key, value)
+        } else {
+            self.settings.set(key, value)
+        };
+        match result {
             Ok(coerced) => {
                 self.services
                     .set_default_agent(self.settings.default_agent());
@@ -2101,6 +2129,16 @@ impl App {
             vm.status = status;
         }
         let message_id = turn.message_id.clone();
+        let key = tool_timing_key(session_id, &vm.id);
+        if vm.status == agents_ui::ToolCallStatus::Running {
+            self.tool_started.insert(key, std::time::Instant::now());
+        } else {
+            self.tool_started.remove(&key);
+            if vm.elapsed_ms.is_none() {
+                vm.elapsed_ms = Some(0);
+                vm.elapsed_label = convert::format_elapsed(0);
+            }
+        }
         turn.upsert_tool(vm.clone());
         {
             let live = self.board_live.entry(session_id.to_string()).or_default();
@@ -2144,6 +2182,7 @@ impl App {
                     .unwrap_or_default(),
                 160,
             );
+            vm.output_preview = convert::preview_json(&update.raw_output);
         }
         let message_id = turn.message_id.clone();
         turn.upsert_tool(vm.clone());
@@ -2171,10 +2210,31 @@ impl App {
             .options
             .iter()
             .map(|option| PermissionOptionVm {
+                scope: None,
                 id: option.option_id.clone(),
                 label: option.name.clone(),
             })
             .collect::<Vec<_>>();
+        let title = if request.tool_call.title.trim().is_empty() {
+            "权限审批".to_string()
+        } else {
+            request.tool_call.title.clone()
+        };
+        let detail = convert::truncate_chars(
+            &request
+                .tool_call
+                .raw_input
+                .as_ref()
+                .and_then(|value| serde_json::to_string(value).ok())
+                .unwrap_or_default(),
+            400,
+        );
+        let target = request
+            .tool_call
+            .locations
+            .first()
+            .map(|location| location.path.clone())
+            .unwrap_or_default();
         let permission = PermissionVm {
             session_id: session_id.to_string(),
             request_id: crate::acp_manager::encode_rpc_id(&request_id),
@@ -2183,15 +2243,11 @@ impl App {
             } else {
                 request.tool_call.title.clone()
             },
-            detail: convert::truncate_chars(
-                &request
-                    .tool_call
-                    .raw_input
-                    .as_ref()
-                    .and_then(|value| serde_json::to_string(value).ok())
-                    .unwrap_or_default(),
-                400,
-            ),
+            queued_count: 1,
+            session_id: session_id.to_string(),
+            request_id: crate::acp_manager::encode_rpc_id(&request_id),
+            title,
+            detail,
             options,
         };
         {
@@ -2720,6 +2776,11 @@ fn board_elapsed(created_at: i64, now: i64) -> String {
     format!("{} 分钟", minutes.max(1))
 }
 
+/// 工具耗时表的键：同一工具 id 在不同会话里不能互相覆盖。
+fn tool_timing_key(session_id: &str, tool_call_id: &str) -> String {
+    format!("{session_id}\u{1f}{tool_call_id}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2728,16 +2789,28 @@ mod tests {
     fn turn_upsert_keeps_order_and_replaces_by_id() {
         let mut turn = TurnState::new("m1".to_string());
         turn.upsert_tool(agents_ui::ToolCallVm {
+            input_preview: None,
+            output_preview: None,
+            diff_path: None,
+            elapsed_ms: None,
             id: "a".to_string(),
             name: "read".to_string(),
             ..Default::default()
         });
         turn.upsert_tool(agents_ui::ToolCallVm {
+            input_preview: None,
+            output_preview: None,
+            diff_path: None,
+            elapsed_ms: None,
             id: "b".to_string(),
             name: "write".to_string(),
             ..Default::default()
         });
         turn.upsert_tool(agents_ui::ToolCallVm {
+            input_preview: None,
+            output_preview: None,
+            diff_path: None,
+            elapsed_ms: None,
             id: "a".to_string(),
             name: "read2".to_string(),
             ..Default::default()
@@ -3164,14 +3237,18 @@ mod tests {
         assert_eq!(merged.max_parallel(), 9, "重启后要读回插件的值");
         assert_eq!(host.max_parallel(), 4);
 
-        // 宿主显式改成 2：宿主赢。
+        // 私有键以插件自己的 settings.json 为准：宿主残留的旧值不会覆盖它。
         let mut explicit = SettingsValues::new();
         explicit.insert(
             crate::settings::KEY_MAX_PARALLEL,
             agents_protocol::SettingValue::Number(2.0),
         );
         let merged = Settings::from_host_and_persisted(explicit, persisted);
-        assert_eq!(merged.max_parallel(), 2, "宿主的显式设置优先");
+        assert_eq!(
+            merged.max_parallel(),
+            9,
+            "max_parallel 已迁入插件私有设置，宿主旧值只能通过一次性迁移写入"
+        );
         Ok(())
     }
 

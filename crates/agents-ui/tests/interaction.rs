@@ -366,22 +366,23 @@ fn terminal_buttons_create_and_close_panes() {
 }
 
 #[test]
-fn editing_a_setting_then_saving_emits_save_setting() {
+fn editing_a_setting_saves_immediately_without_a_save_button() {
     let mut view = fixture();
-    let effects = view.handle(UiEvent::SwitchToggled {
-        id: "settings-field-general.auto_start".to_string(),
-        value: false,
+    let effects = view.handle(UiEvent::SliderChanged {
+        id: "settings-field-max_parallel".to_string(),
+        value: 8.0,
     });
-    assert!(effects.is_empty(), "改草稿不发副作用");
-
-    let effects = view.handle(click("settings-save"));
     assert_eq!(
         effects,
         vec![Effect::SaveSetting {
-            key: "general.auto_start".to_string(),
-            value: SettingValue::Bool(false),
+            key: "max_parallel".to_string(),
+            value: SettingValue::Number(8.0),
         }]
     );
+
+    let tree = view.render();
+    assert!(find(&tree, "settings-save").is_none());
+    assert!(find(&tree, "settings-reset").is_none());
 }
 
 #[test]
@@ -389,6 +390,7 @@ fn board_cards_and_todos_emit_their_effects() {
     let mut view = fixture();
 
     view.handle(input("board-todo-title", "补齐会话解析器"));
+    view.handle(select("board-todo-priority", "2"));
     let effects = view.handle(click("board-todo-create"));
     assert_eq!(
         effects,
@@ -397,8 +399,10 @@ fn board_cards_and_todos_emit_their_effects() {
             title: "补齐会话解析器".to_string(),
             prompt: String::new(),
             agent_id: "claude-code".to_string(),
+            priority: 2,
         }]
     );
+    assert!(find(&view.render(), "modal-board-todo").is_none());
 
     let effects = view.handle(click("board-todo-run-0"));
     assert_eq!(

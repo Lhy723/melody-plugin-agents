@@ -636,7 +636,7 @@ impl AgentsView {
                 size: ControlSize::Sm,
             },
         ]));
-        children.push(muted_text("执行前会弹出确认，批准后 daemon 才会操作页面。"));
+        children.push(muted_text("每一步执行前都会弹出确认，确认后才会操作页面。"));
         vstack_gap(Spacing::Sm, children)
     }
 
@@ -670,7 +670,7 @@ impl AgentsView {
                 style: ButtonStyle::Primary,
                 disabled: false,
                 icon: Some("check".to_string()),
-                tooltip: Some("批准后 daemon 会真的执行这一步".to_string()),
+                tooltip: Some("确认后会真的执行这一步".to_string()),
                 loading: false,
                 size: ControlSize::Sm,
             },

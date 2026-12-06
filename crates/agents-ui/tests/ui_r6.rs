@@ -545,6 +545,8 @@ fn office_refresh_uses_the_previewed_path_and_disables_when_empty() {
 
 fn queued_delegation() -> DelegationVm {
     DelegationVm {
+        session_id: None,
+
         task_id: "task-9".to_string(),
         agent: "Codex CLI".to_string(),
         prompt: "排队中的任务".to_string(),

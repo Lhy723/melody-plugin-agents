@@ -8,7 +8,7 @@ use crate::repo::{execute, parse_enum, query_all, query_i64, query_optional};
 use crate::util::{checked_paging, now_ms};
 use crate::Db;
 
-const COLUMNS: &str = "id, workspace_id, title, prompt, agent_id, model, source_ref, \
+const COLUMNS: &str = "id, workspace_id, title, prompt, agent_id, model, priority, source_ref, \
                        worktree_path, branch_name, delete_worktree_on_merge, auto_merge, \
                        status, session_id, created_at, updated_at";
 
@@ -20,20 +20,21 @@ fn map_row(row: &Row<'_>) -> DbResult<Todo> {
         prompt: row.get(3)?,
         agent_id: row.get(4)?,
         model: row.get(5)?,
-        source_ref: row.get(6)?,
-        worktree_path: row.get(7)?,
-        branch_name: row.get(8)?,
-        delete_worktree_on_merge: row.get(9)?,
-        auto_merge: row.get(10)?,
+        priority: row.get(6)?,
+        source_ref: row.get(7)?,
+        worktree_path: row.get(8)?,
+        branch_name: row.get(9)?,
+        delete_worktree_on_merge: row.get(10)?,
+        auto_merge: row.get(11)?,
         status: parse_enum(
-            row.get(11)?,
+            row.get(12)?,
             "todos.status",
             TodoStatus::NAMES,
             TodoStatus::parse,
         )?,
-        session_id: row.get(12)?,
-        created_at: row.get(13)?,
-        updated_at: row.get(14)?,
+        session_id: row.get(13)?,
+        created_at: row.get(14)?,
+        updated_at: row.get(15)?,
     })
 }
 
@@ -54,10 +55,10 @@ impl TodoRepo {
             execute(
                 conn,
                 "INSERT INTO todos
-                     (id, workspace_id, title, prompt, agent_id, model, source_ref, worktree_path,
-                      branch_name, delete_worktree_on_merge, auto_merge, status, session_id,
-                      created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                     (id, workspace_id, title, prompt, agent_id, model, priority, source_ref,
+                      worktree_path, branch_name, delete_worktree_on_merge, auto_merge, status,
+                      session_id, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
                 params![
                     todo.id,
                     todo.workspace_id,
@@ -65,6 +66,7 @@ impl TodoRepo {
                     todo.prompt,
                     todo.agent_id,
                     todo.model,
+                    todo.priority,
                     todo.source_ref,
                     todo.worktree_path,
                     todo.branch_name,
@@ -126,9 +128,9 @@ impl TodoRepo {
                 conn,
                 "UPDATE todos SET
                      workspace_id = ?2, title = ?3, prompt = ?4, agent_id = ?5, model = ?6,
-                     source_ref = ?7, worktree_path = ?8, branch_name = ?9,
-                     delete_worktree_on_merge = ?10, auto_merge = ?11, status = ?12,
-                     session_id = ?13, created_at = ?14, updated_at = ?15
+                     priority = ?7, source_ref = ?8, worktree_path = ?9, branch_name = ?10,
+                     delete_worktree_on_merge = ?11, auto_merge = ?12, status = ?13,
+                     session_id = ?14, created_at = ?15, updated_at = ?16
                  WHERE id = ?1",
                 params![
                     todo.id,
@@ -137,6 +139,7 @@ impl TodoRepo {
                     todo.prompt,
                     todo.agent_id,
                     todo.model,
+                    todo.priority,
                     todo.source_ref,
                     todo.worktree_path,
                     todo.branch_name,
