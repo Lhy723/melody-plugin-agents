@@ -1,6 +1,6 @@
 # 08. 交付状态与验收说明（melody.agents 0.1.0）
 
-> 基线：`22ecc1f`（`feat/p0-closures-and-cleanup`，P0 闭环提交）。本版在其上完成 Stage 2：对接宿主旁路协议 v2（`melody-alpha` rev `07c22a2`）。
+> 基线：`93f3eb6`（`main`）。本版（Wave 2）在其上完成四块核心能力：委托持久化与对话流进度卡、能力总线 `[[exports]]`、远程 MCP / Cron 漏跑 / Token 筛选 / 导入原地续接、Bearer 认证与 Docker 部署、Office 生成与编辑。
 >
 > 上一版基线：`79ebb8a`（2026-12-05，`main`，Browser CDP/CUA 与 MCP Registry 提交）。本版在其上提交 `feat: 补齐动态 UI 白名单、仓库详情与委托队列`（含本文的数字同步），提交后工作区干净。
 >
@@ -37,18 +37,18 @@
 
 | crate | passed |
 | :--- | ---: |
-| agents-acp | 106 |
+| agents-acp | 116 |
 | agents-cli | 48 |
-| agents-daemon | 227（214 lib + 13 e2e） |
-| agents-db | 66（含 1 个 doc-test） |
+| agents-daemon | 250 |
+| agents-db | 76 |
 | agents-git | 119 |
 | agents-mcp | 57 |
-| agents-protocol | 37（31 lib + 6 manifest） |
-| agents-runtime | 163 |
-| agents-ui | 240（47 lib + 23 interaction + 13 patching + 10 removal + 16 render_contract + 6 source_scan + 35 ui_p1 + 19 ui_r4 + 22 ui_r5 + 23 ui_r6 + 26 ui_v2） |
-| **合计** | **1063 passed / 0 failed / 4 ignored** |
+| agents-protocol | 37 |
+| agents-runtime | 171 |
+| agents-ui | 258 |
+| **合计** | **1132 passed / 0 failed / 0 ignored** |
 
-4 个 ignored 均为 doc-test（agents-acp / git / protocol / ui 各 1）。共 45 个 test binary + 9 个 doc-test 套件（54 个测试目标）。较上版 1002 增加 61：ui +32（新增 `ui_r6` 23 条 + `ui_render` 单测 8 条 + effect 往返 1 条）、git +16（`forge` 的 PR 文件/分页用例）、daemon +12（lib 202→214；e2e 仍 13）、protocol +1（`parent_task_id` 编解码与旧帧兼容）。
+较上一版 1063 增加 69。主要增量：`delegations` 表与仓储（7 条）、`[[exports]]` 能力总线（3 条 lib + 1 条 e2e 真实服务调用）、远程 MCP 序列化（6 条）、Cron 漏跑检测（3 条 runtime + 2 条 daemon）、Token 多维筛选（1 条仓储 + 3 条 UI）、导入原地续接（1 条解析器 + 1 条 daemon）、Bearer 认证（3 条）、Office 写入（9 条 runtime + 3 条 daemon + 3 条 UI）。
 
 ### 2.2 四条门禁
 
@@ -56,8 +56,8 @@
 | :--- | :--- |
 | `cargo fmt --all --check` | 退出码 0，全绿（0.6s） |
 | `cargo clippy --workspace --all-targets -- -D warnings` | 退出码 0，0 warning（4.0s） |
-| `cargo test --workspace` | 退出码 0，1063 passed / 0 failed / 4 ignored（37.6s） |
-| `./scripts/package.sh` | 退出码 0，release 构建 47.9s（脚本 48.3s），产出 zip 4,674,389 B |
+| `cargo test --workspace` | 退出码 0，1132 passed / 0 failed / 0 ignored |
+| `./scripts/package.sh` | 本轮未重打包（`dist/` 内仍是上一版基线产物） |
 
 本轮唯一最小修复：Gitea/GitHub 的 PR 文件状态可能原样返回 `changed` / `unchanged`，`status_label` 原先没有这两项会把英文漏进中文界面；已补两条映射（`变更` / `未变更`）与 2 条断言，未改 daemon 状态字面量，也未放宽任何 lint。修复后四条门禁全 0；本地使用 `CARGO_TARGET_DIR=/tmp/melody-agents-target-r6daemon`，未在仓库内留 target。`zip` 每次打包都会写入当前时间戳，sha 不可复现，本文与磁盘上最后一份产物一致。
 
@@ -193,7 +193,9 @@
 - `./scripts/package.sh` → `dist/melody.agents-0.1.0-aarch64-apple-darwin.zip`，4,727,725 字节，sha256 `c2faa088223505ca73576fcdca10beadf5caec4da67d8528af2ec0ae18fa643e`。
 - 用宿主自己的 `SidecarPluginBackend`（`melody-plugin-host`，rev `07c22a2`）加载解包后的真实包跑完整链路：`load → start（v2 ready 协商）→ render → dispatch → 热授权 → pick_path → stop`。结果：首帧 `page`（10,983 字节）、3 条 shortcuts、切标签产生 `view_patched`、热授权后插件收到 `authorized_dirs_changed` 并推流、`pick_path{mode:Directory}` 到达宿主、stop 后 pid 确认消失 —— **零 fault、零孤儿进程**。
 
-**仍未对齐（留待后续）**：本插件没有声明 `[[exports]]`，因此 `invoke` 只做「明确拒绝」而不是真实能力桥接；`CodeEditor` 的脏标记仍由 UI 本地维护（宿主不提供独立的 dirty 事件）。
+**本版已对齐**：插件声明了 4 个 `[[exports]]`（`agents.list_sessions` / `agents.create_todo` / `agents.delegate_task` / `agents.get_status`），`invoke` 真实路由到 SQLite 与委托表，未知方法与非法参数回 `ok = false` + 中文原因（`crates/agents-daemon/src/exports.rs`，`plugin.toml` 与代码的方法列表由单测逐条钉住）。`agents.delegate_task` 拿到并发名额就返回 `task_id` + 初始状态，执行体交给 `tokio::spawn`，**不占住宿主主循环**（e2e `delegate_task_returns_while_the_agent_is_still_running`：12 秒的回合未结束时受理已返回，随后的能力调用与渲染帧都不排队）。
+
+**仍未对齐**：`CodeEditor` 的脏标记仍由 UI 本地维护（宿主不提供独立的 dirty 事件）。
 
 ## 六、已知阻断 / 边界
 
@@ -204,10 +206,10 @@
 5. **Windows 包未构建**：`dist/` 只有 macOS arm64 zip；`plugin.toml` 已声明 `windows-x86_64` 入口，但 Windows 宿主当前拿不到可执行文件。需 push 后由 `release.yml` 在 `windows-latest` 构建，不能把 macOS 包当双平台发。
 6. **大文件编辑：数据损坏路径已封死（`bec6a3d` 修复）**：打开文件统一走 `files::open_text`——**>5 MiB 直接拒绝**（且不进入标签）、非 UTF-8 只读、**>16 KiB 只读**并按字符边界截断；只读内容不渲染保存按钮（disabled + 原因 tooltip）。保存前依次校验：文件仍存在 → mtime/size 与打开时一致（外部修改给「文件已被外部修改，请重新打开后再保存」）→ 当前仍 ≤16 KiB → 仍为 UTF-8，全部通过才写；写入用「同目录 `create_new` 临时文件 + 保留权限 + `sync_all` + `rename`」原子替换，失败清理临时文件。剩余风险：temp+rename 不保留 xattrs/ACL、会打断硬链接；Windows 目标被其它进程占用时 rename 失败（给中文错误）；粗粒度 mtime 文件系统靠 size 兜底；16 KiB 字符的多字节内容首次保存后文件可能 >16 KiB 字节，之后再次保存会被双保险拒绝。行分页仍未实现（大文件只能只读）。
 7. **Agent 安装/升级只覆盖官方安装器**：npx / uvx / 二进制三类；安装过程只回状态帧，**没有流式日志与取消**；「版本锁定」作用于安装命令（`pkg@ver`），没有在每次会话启动前校验版本。
-8. **自动化离线错过不补跑**：daemon 不在线期间错过的批次不会在启动时补执行，也不会写「已跳过」；重叠跳过会写 `last_status`，UI 统一翻成中文。
+8. **自动化离线错过**：本版已补检测与审计——启动时按 `automations.last_run_at` 对账，错过的计划点默认写一条 `skipped` 运行记录（`automation_runs.status = skipped`，摘要写明错过几个点），逐条自动化可开 `catch_up_missed` 在启动后补跑**最近一次**（不会把停机三天的 72 次全部补上）。重叠跳过仍写 `last_status`。
 9. **终端清屏是按钮**：`PtyManager::clear` 写 `0x0C`，入口在终端工具条；插件协议没有自定义快捷键，Cmd+K 由宿主键位决定。
 10. **CUA 后端的平台边界**：macOS 文本/按键走 `osascript` + System Events，点击走 `cliclick`（缺失时给 `brew install cliclick` 中文提示），滚动走 JXA CoreGraphics（与点击不是同一个工具，需要辅助功能权限）；Windows 只用 PowerShell SendKeys + user32（鼠标/滚轮），未做真实 GUI 验收；Linux 明确不支持。所有动作退出码非 0 一律报错，不假成功。
-11. **R6 的取舍与硬上限**：动态 UI 白名单单条消息最多 8 个块、表格 12 列 × 100 行、原始 JSON 12 KiB（解析上限 64 KiB），未知类型跳过并记 note、坏 JSON 降级 `code-block`；PR 文件列表最多 300 条、单条 patch 只保留 4 KiB，仓库分页每页 50 条；委托队列只在内存（重启丢失），运行中取消会先把名额让给下一个（旧 ACP 收尾期间可能短暂超过 `max_parallel`）；嵌套深度上限 `max_delegation_depth`（默认 2，夹紧 1..=8）存插件私有 `settings.json`，宿主设置页不可见，需手改或后续 UI 增加。
+11. **R6 的取舍与硬上限**：动态 UI 白名单单条消息最多 8 个块、表格 12 列 × 100 行、原始 JSON 12 KiB（解析上限 64 KiB），未知类型跳过并记 note、坏 JSON 降级 `code-block`；PR 文件列表最多 300 条、单条 patch 只保留 4 KiB，仓库分页每页 50 条；委托任务本版已落库（`delegations` 表，DB v5）并在启动时把残留运行态标成 `interrupted`，运行中取消会先把名额让给下一个（旧 ACP 收尾期间可能短暂超过 `max_parallel`）；嵌套深度上限 `max_delegation_depth`（默认 2，夹紧 1..=8）存插件私有 `settings.json`，宿主设置页不可见，需手改或后续 UI 增加。
 
 ## 七、安装与验收步骤（用户）
 

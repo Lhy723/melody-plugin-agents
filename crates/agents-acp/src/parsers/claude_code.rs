@@ -66,6 +66,14 @@ pub(crate) fn parse(
             return;
         };
         let kind = string_field(object, &["type"]).unwrap_or_default();
+        // 每一行都带同一个 `sessionId`：读第一次即可，后续行不覆盖。
+        if transcript.native_session_id.is_none() {
+            if let Some(session_id) =
+                string_field(object, &["sessionId", "session_id"]).filter(|value| !value.is_empty())
+            {
+                transcript.native_session_id = Some(session_id);
+            }
+        }
         match kind.as_str() {
             "summary" => {
                 if transcript.title.trim().is_empty() {

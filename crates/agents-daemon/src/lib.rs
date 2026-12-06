@@ -31,6 +31,7 @@ pub mod cron;
 pub mod delegations;
 pub mod effects;
 pub mod env;
+pub mod exports;
 pub mod file_tabs;
 pub mod files;
 pub mod mcp_session;

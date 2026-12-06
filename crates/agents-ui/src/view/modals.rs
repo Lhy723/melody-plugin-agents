@@ -58,6 +58,9 @@ impl AgentsView {
         if self.mcp_install_preview.is_some() {
             modals.push(self.build_mcp_install_modal());
         }
+        if self.office_new.open {
+            modals.push(self.build_office_new_modal());
+        }
         if self.mcp_rollback_confirm {
             modals.push(self.build_mcp_rollback_modal());
         }

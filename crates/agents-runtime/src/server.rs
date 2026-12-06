@@ -10,17 +10,25 @@
 //! | `/api/tasks` | POST | 提交任务（JSON `{title, prompt}`） |
 //! | `/ws` | GET | WebSocket：连上先推一条 `connected` 事件，之后转发广播事件 |
 //!
-//! **无登录页、无认证中间件**（项目红线）：绑定地址由配置决定，默认只绑
-//! `127.0.0.1`；端口写 0 时由内核分配并通过 [`LocalServer::port`] 返回。
-//! 关闭是幂等的：第二次 `shutdown()` 直接返回 `Ok`，端口已释放。
+//! **Token 认证**：除 `/health` 只回极简存活状态外，`/api/*` 与 `/ws` 一律要求
+//! `Authorization: Bearer <token>`（WS 也接受 `?token=` 一次性查询参数，给浏览器
+//! 的 `WebSocket` 构造器用 —— 它没法自定义请求头）。未授权一律 `401`。
+//!
+//! Token 来自 [`LocalServerConfig::token`]：可以是配置里固定的，也可以留空让
+//! 启动时生成一个高熵随机值（[`LocalServer::token`] 返回实际值，只写进
+//! 配置文件/日志的受保护位置，不回显给未授权方）。
+//!
+//! 绑定地址由配置决定，默认只绑 `127.0.0.1`；显式 [`BindScope::Lan`] 才绑
+//! `0.0.0.0`。关闭是幂等的：第二次 `shutdown()` 直接返回 `Ok`，端口已释放。
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::State;
-use axum::http::StatusCode;
+use axum::extract::{Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
@@ -70,6 +78,12 @@ pub struct LocalServerConfig {
     pub bind: BindScope,
     /// 端口（0 = 内核分配）。
     pub port: u16,
+    /// 访问 token（空 = 启动时生成一个随机值）。
+    ///
+    /// 序列化时**不**跳过空串：配置文件里显式写着 `token = ""` 表示「每次启动
+    /// 换一个新 token」，与「字段缺失」在语义上是同一件事，不必区分。
+    #[serde(default)]
+    pub token: String,
 }
 
 impl Default for LocalServerConfig {
@@ -78,6 +92,7 @@ impl Default for LocalServerConfig {
             enabled: false,
             bind: BindScope::Loopback,
             port: 0,
+            token: String::new(),
         }
     }
 }
@@ -89,12 +104,19 @@ impl LocalServerConfig {
             enabled: true,
             bind: BindScope::Loopback,
             port: 0,
+            token: String::new(),
         }
     }
 
     /// 指定端口。
     pub fn with_port(mut self, port: u16) -> Self {
         self.port = port;
+        self
+    }
+
+    /// 指定访问 token（空串 = 启动时随机生成）。
+    pub fn with_token(mut self, token: impl Into<String>) -> Self {
+        self.token = token.into();
         self
     }
 
@@ -207,17 +229,35 @@ pub trait ServerState: Send + Sync {
     }
 }
 
-/// Axum 的应用状态：业务端口 + 本次启动的实例 id。
+/// Axum 的应用状态：业务端口 + 本次启动的实例 id + 访问 token。
 #[derive(Clone)]
 struct AppState {
     server: Arc<dyn ServerState>,
-    instance_id: Arc<str>,
+    token: Arc<str>,
+}
+
+impl AppState {
+    /// 校验一个候选 token 是否匹配（常量时间比较，避免按字节提前返回泄漏长度前缀）。
+    fn token_matches(&self, candidate: &str) -> bool {
+        let expected = self.token.as_bytes();
+        let actual = candidate.as_bytes();
+        if expected.len() != actual.len() {
+            return false;
+        }
+        let mut diff = 0u8;
+        for (left, right) in expected.iter().zip(actual.iter()) {
+            diff |= left ^ right;
+        }
+        diff == 0
+    }
 }
 
 /// 运行中的本地服务。
 pub struct LocalServer {
     addr: SocketAddr,
     instance_id: String,
+    /// 实际生效的访问 token（配置留空时这里是随机生成的那个）。
+    token: String,
     shutdown_tx: Mutex<Option<oneshot::Sender<()>>>,
     join: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
@@ -244,7 +284,13 @@ impl LocalServer {
             .map_err(|error| RuntimeError::Server(format!("读取实际端口失败：{error}")))?;
 
         let instance_id = uuid::Uuid::new_v4().to_string();
-        let app = build_router(state, instance_id.clone());
+        // 空 token = 每次启动换一个：32 字节随机数，base64 后 43 个字符。
+        let token = if config.token.trim().is_empty() {
+            generate_token()
+        } else {
+            config.token.trim().to_string()
+        };
+        let app = build_router(state, token.clone());
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
         let join = tokio::spawn(async move {
             let served = axum::serve(listener, app)
@@ -260,6 +306,7 @@ impl LocalServer {
         Ok(Self {
             addr,
             instance_id,
+            token,
             shutdown_tx: Mutex::new(Some(shutdown_tx)),
             join: Mutex::new(Some(join)),
         })
@@ -278,6 +325,14 @@ impl LocalServer {
     /// 本次启动的实例 id（`/health` 里也有一份，便于区分多开）。
     pub fn instance_id(&self) -> &str {
         &self.instance_id
+    }
+
+    /// 实际生效的访问 token。
+    ///
+    /// 只在插件内部（设置页 / 本地配置文件）使用：调用方负责不把它写进日志或
+    /// 回显给未授权的客户端。
+    pub fn token(&self) -> &str {
+        &self.token
     }
 
     /// 关闭服务（幂等）。
@@ -310,26 +365,85 @@ impl Drop for LocalServer {
     }
 }
 
-fn build_router(state: Arc<dyn ServerState>, instance_id: String) -> Router {
+fn build_router(state: Arc<dyn ServerState>, token: String) -> Router {
     let app = AppState {
         server: state,
-        instance_id: instance_id.into(),
+        token: token.into(),
     };
+    // `/health` 故意不鉴权：它只回极简存活状态，是给容器探针 / 负载均衡用的，
+    // 带认证的探针在很多部署里根本配不出来。它不泄漏任务、会话、token。
     Router::new()
         .route("/health", get(health))
-        .route("/api/tasks", get(list_tasks).post(create_task))
+        .route(
+            "/api/tasks",
+            get(list_tasks)
+                .post(create_task)
+                .route_layer(middleware::from_fn_with_state(app.clone(), require_token)),
+        )
         .route("/ws", get(ws_upgrade))
         .with_state(app)
 }
 
+/// `/api/*` 的鉴权中间件：`Authorization: Bearer <token>`。
+async fn require_token(
+    State(app): State<AppState>,
+    headers: HeaderMap,
+    request: axum::extract::Request,
+    next: Next,
+) -> Response {
+    let authorized = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(bearer_token)
+        .map(|candidate| app.token_matches(candidate))
+        .unwrap_or(false);
+    if authorized {
+        next.run(request).await
+    } else {
+        unauthorized("缺少或错误的访问 token")
+    }
+}
+
+/// 从 `Authorization` 头里取 Bearer 值（大小写不敏感的前缀）。
+fn bearer_token(value: &str) -> Option<&str> {
+    let value = value.trim();
+    let (scheme, token) = value.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    let token = token.trim();
+    if token.is_empty() {
+        None
+    } else {
+        Some(token)
+    }
+}
+
+fn unauthorized(reason: &str) -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        [(axum::http::header::WWW_AUTHENTICATE, "Bearer")],
+        Json(serde_json::json!({ "error": reason })),
+    )
+        .into_response()
+}
+
+/// 生成一个高熵访问 token（32 字节随机数，URL-safe base64，无填充）。
+fn generate_token() -> String {
+    use rand::RngCore;
+    let mut bytes = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    use base64::Engine;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+}
+
+/// 存活探针：只回「我活着」，不碰业务状态（不列任务、不碰数据库）。
 async fn health(State(app): State<AppState>) -> Json<serde_json::Value> {
     Json(serde_json::json!({
         "ok": true,
         "plugin": app.server.plugin_id(),
-        "instance": app.instance_id.as_ref(),
         "version": env!("CARGO_PKG_VERSION"),
         "api_version": SERVER_API_VERSION,
-        "tasks": app.server.tasks().len(),
     }))
 }
 
@@ -359,8 +473,35 @@ async fn create_task(
     }
 }
 
-async fn ws_upgrade(State(app): State<AppState>, ws: WebSocketUpgrade) -> Response {
-    ws.on_upgrade(move |socket| handle_socket(socket, app.server))
+/// `/ws` 的查询参数。
+#[derive(Debug, Default, Deserialize)]
+struct WsQuery {
+    /// 一次性 token（浏览器的 `WebSocket` 构造器不能自定义请求头）。
+    #[serde(default)]
+    token: String,
+}
+
+/// WebSocket 升级：header 里的 Bearer 优先，其次 `?token=` 查询参数。
+///
+/// 查询参数里的 token 会进浏览器历史 / 访问日志，所以它只是「让浏览器能用」的
+/// 退路；文档里明确要求用完后轮换。两者都错一律 401，绝不降级放行。
+async fn ws_upgrade(
+    State(app): State<AppState>,
+    Query(query): Query<WsQuery>,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> Response {
+    let from_header = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(bearer_token)
+        .map(str::to_string);
+    let candidate = from_header.unwrap_or(query.token);
+    if !app.token_matches(candidate.trim()) {
+        return unauthorized("WebSocket 需要正确的访问 token");
+    }
+    let server = app.server.clone();
+    ws.on_upgrade(move |socket| handle_socket(socket, server))
 }
 
 async fn handle_socket(mut socket: WebSocket, state: Arc<dyn ServerState>) {
@@ -509,23 +650,49 @@ mod tests {
     async fn health_and_tasks_roundtrip() -> Result<(), Box<dyn std::error::Error>> {
         let (_state, server) = start_test_server().await?;
         assert_ne!(server.port(), 0, "端口 0 必须换回真实端口");
+        assert!(
+            server.token().len() >= 32,
+            "配置留空时必须生成高熵 token：{}",
+            server.token()
+        );
         let base = format!("http://{}", server.addr());
         let client = reqwest::Client::new();
+        let token = server.token().to_string();
 
+        // `/health` 不鉴权，但只回存活信息（不含任务数等业务数据）。
         let health = client.get(format!("{base}/health")).send().await?;
         assert_eq!(health.status(), 200);
         let body: serde_json::Value = health.json().await?;
         assert_eq!(body["ok"], true);
         assert_eq!(body["plugin"], agents_protocol::PLUGIN_ID);
         assert_eq!(body["api_version"], SERVER_API_VERSION);
-        assert_eq!(
-            body["instance"].as_str().map(str::len),
-            Some(36),
-            "实例 id 必须是 UUID"
+        assert!(
+            body.get("tasks").is_none(),
+            "健康探针不该泄漏业务数据：{body}"
         );
+        assert!(body.get("token").is_none(), "健康探针绝不能回 token");
+
+        // 无 token / 错 token：401。
+        let missing = client.get(format!("{base}/api/tasks")).send().await?;
+        assert_eq!(missing.status(), 401);
+        assert_eq!(
+            missing
+                .headers()
+                .get("www-authenticate")
+                .and_then(|value| value.to_str().ok()),
+            Some("Bearer"),
+            "401 要带 WWW-Authenticate: Bearer"
+        );
+        let wrong = client
+            .get(format!("{base}/api/tasks"))
+            .bearer_auth("not-the-token")
+            .send()
+            .await?;
+        assert_eq!(wrong.status(), 401);
 
         let empty: serde_json::Value = client
             .get(format!("{base}/api/tasks"))
+            .bearer_auth(&token)
             .send()
             .await?
             .json()
@@ -534,6 +701,7 @@ mod tests {
 
         let created = client
             .post(format!("{base}/api/tasks"))
+            .bearer_auth(&token)
             .json(&serde_json::json!({"title": "修一个 bug", "prompt": "改一行"}))
             .send()
             .await?;
@@ -543,6 +711,7 @@ mod tests {
 
         let listed: serde_json::Value = client
             .get(format!("{base}/api/tasks"))
+            .bearer_auth(&token)
             .send()
             .await?
             .json()
@@ -551,6 +720,7 @@ mod tests {
 
         let bad = client
             .post(format!("{base}/api/tasks"))
+            .bearer_auth(&token)
             .json(&serde_json::json!({"title": "", "prompt": ""}))
             .send()
             .await?;
@@ -560,12 +730,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn configured_token_is_used_verbatim() -> Result<(), Box<dyn std::error::Error>> {
+        let state = TestState::new();
+        let config = LocalServerConfig::loopback().with_token("s3cret-token");
+        let server = LocalServer::start(config, state).await?;
+        assert_eq!(server.token(), "s3cret-token");
+        let base = format!("http://{}", server.addr());
+        let client = reqwest::Client::new();
+        let wrong = client
+            .get(format!("{base}/api/tasks"))
+            .bearer_auth("s3cret")
+            .send()
+            .await?;
+        assert_eq!(wrong.status(), 401, "前缀相同的短 token 不能放行");
+        let ok = client
+            .get(format!("{base}/api/tasks"))
+            .bearer_auth("s3cret-token")
+            .send()
+            .await?;
+        assert_eq!(ok.status(), 200);
+        server.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn websocket_pushes_connected_event() -> Result<(), Box<dyn std::error::Error>> {
         let (state, server) = start_test_server().await?;
         let addr = server.addr();
         let mut stream = TcpStream::connect(addr).await?;
-        let request = format!(
+        // 不带 token 的 WS 握手必须被拒。
+        let unauthenticated = format!(
             "GET /ws HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        );
+        stream.write_all(unauthenticated.as_bytes()).await?;
+        let response = read_handshake(&mut stream).await?;
+        assert!(
+            response.contains("401"),
+            "无 token 的 WS 握手必须 401：{response}"
+        );
+        drop(stream);
+
+        // `?token=` 查询参数：浏览器 WebSocket 构造器没法加请求头。
+        let mut stream = TcpStream::connect(addr).await?;
+        let request = format!(
+            "GET /ws?token={} HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+            server.token()
         );
         stream.write_all(request.as_bytes()).await?;
         let response = read_handshake(&mut stream).await?;

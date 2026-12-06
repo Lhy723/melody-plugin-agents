@@ -12,7 +12,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
@@ -61,22 +61,42 @@ impl FakeDaemon {
         let (sender, requests) = channel();
         let handle = thread::spawn(move || {
             let Ok((mut stream, _)) = listener.accept() else {
+                eprintln!("[fake-daemon] accept 失败");
                 return;
             };
             let Ok(mut reader) = stream.try_clone() else {
+                eprintln!("[fake-daemon] try_clone 失败，立刻关闭连接");
                 return;
             };
             let mut line = String::new();
-            if BufReader::new(&mut reader).read_line(&mut line).is_err() {
-                return;
+            match BufReader::new(&mut reader).read_line(&mut line) {
+                Ok(0) => {
+                    eprintln!("[fake-daemon] 客户端在我读到请求前就关闭了");
+                    return;
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    eprintln!("[fake-daemon] 读请求失败：{error}（{:?}）", error.kind());
+                    return;
+                }
             }
             let Ok(request) = serde_json::from_str::<Value>(&line) else {
+                eprintln!("[fake-daemon] 请求不是合法 JSON：{line:?}");
                 return;
             };
             if sender.send(line).is_err() {
+                eprintln!("[fake-daemon] 请求通道已被丢弃");
                 return;
             }
-            let _ = script(&mut stream, &request);
+            let started = Instant::now();
+            match script(&mut stream, &request) {
+                Ok(()) => eprintln!("[fake-daemon] 脚本结束于 {:?}", started.elapsed()),
+                Err(error) => eprintln!(
+                    "[fake-daemon] 脚本报错（{:?}）：{error}，结束于 {:?}",
+                    error.kind(),
+                    started.elapsed()
+                ),
+            }
         });
         Ok(Self {
             endpoint: address.to_string(),
@@ -105,6 +125,56 @@ impl FakeDaemon {
 
     fn join(self) {
         let _ = self.handle.join();
+    }
+}
+
+/// 保持连接直到客户端主动关闭（读到 0 字节），最多等 [`HOLD_LIMIT`]。
+///
+/// 用它替代 `thread::sleep(固定时长)`：客户端有 `--timeout 1`，服务端睡 1.5s
+/// 关连接 —— 在慢一档的机器上（尤其是 Windows），服务端会先关，客户端于是读到
+/// 「连接被关闭」而不是「读超时」，测试失败且与产品行为无关。读直到 EOF 让
+/// 「谁先结束」变成确定的一件事：客户端一定先结束。
+///
+/// 但「一直读」没有上限就会在客户端异常时把 CI 拖到 job 超时：读超时
+/// （`set_read_timeout`）把等待切成可检查的小段，累计超过 `HOLD_LIMIT` 就
+/// 主动收尾 —— 测试最坏只是失败，不会挂住整条流水线。
+fn hold_until_client_closes(stream: &mut TcpStream) -> io::Result<()> {
+    const HOLD_LIMIT: Duration = Duration::from_secs(15);
+    const POLL: Duration = Duration::from_secs(1);
+    stream.set_read_timeout(Some(POLL))?;
+    let started = Instant::now();
+    let mut scratch = [0u8; 256];
+    loop {
+        match stream.read(&mut scratch) {
+            Ok(0) => {
+                eprintln!("[hold] 客户端关闭（{:?}）", started.elapsed());
+                return Ok(());
+            }
+            // 客户端还在说话（正常路径不会发生）：继续等它关。
+            Ok(count) => {
+                eprintln!("[hold] 又读到 {count} 字节");
+                continue;
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                if started.elapsed() >= HOLD_LIMIT {
+                    eprintln!("[hold] 到达上限（{:?}）主动收尾", started.elapsed());
+                    return Ok(());
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                eprintln!("[hold] 读被中断，继续");
+                continue;
+            }
+            Err(error) => {
+                eprintln!("[hold] 读失败（{:?}）：{error}", error.kind());
+                return Err(error);
+            }
+        }
     }
 }
 
@@ -406,10 +476,7 @@ fn empty_prompt_is_a_usage_error() {
 #[test]
 fn run_times_out_when_daemon_is_silent() -> Result<(), Box<dyn std::error::Error>> {
     // 假 daemon 收下请求后什么都不回，客户端只能靠 --timeout 收场。
-    let daemon = FakeDaemon::start(|_stream, _request| {
-        thread::sleep(Duration::from_secs(5));
-        Ok(())
-    })?;
+    let daemon = FakeDaemon::start(|stream, _request| hold_until_client_closes(stream))?;
 
     let (mut io, stdout, stderr) = cli_io("");
     let code = run_with(
@@ -746,8 +813,7 @@ fn steer_reads_text_from_stdin() -> Result<(), Box<dyn std::error::Error>> {
             json!({"type":"progress","task_id":task_id,"percent":10,"message":"收到"}),
         )?;
         // 保持连接直到客户端超时，模拟「任务仍在运行」。
-        thread::sleep(Duration::from_millis(1500));
-        Ok(())
+        hold_until_client_closes(stream)
     })?;
 
     let (mut io, _stdout, stderr) = cli_io("从标准输入来的指令\n第二行");
@@ -765,10 +831,7 @@ fn steer_reads_text_from_stdin() -> Result<(), Box<dyn std::error::Error>> {
 #[test]
 fn steer_timeout_is_a_success_with_running_hint() -> Result<(), Box<dyn std::error::Error>> {
     // daemon 收到请求后保持连接、只在超时之后才关闭。
-    let daemon = FakeDaemon::start(|_stream, _request| {
-        thread::sleep(Duration::from_millis(1500));
-        Ok(())
-    })?;
+    let daemon = FakeDaemon::start(|stream, _request| hold_until_client_closes(stream))?;
 
     let (mut io, stdout, stderr) = cli_io("");
     let code = run_with(
@@ -828,8 +891,7 @@ fn steer_json_without_terminal_frame_emits_accepted() -> Result<(), Box<dyn std:
             stream,
             json!({"type":"progress","task_id":task_id,"percent":20,"message":"继续跑"}),
         )?;
-        thread::sleep(Duration::from_millis(1500));
-        Ok(())
+        hold_until_client_closes(stream)
     })?;
 
     let (mut io, stdout, _stderr) = cli_io("");

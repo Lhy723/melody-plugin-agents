@@ -13,6 +13,7 @@
 //! 提示里点名，而不是让整个标签条消失。
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use agents_db::Workspace;
@@ -121,6 +122,17 @@ async fn load_state(services: &Services, workspace_id: &str) -> Result<TabState,
 }
 
 /// 把标签列表写回 `workspaces.open_tabs_json`。
+/// 把一个可能带符号链接的路径解析成标签里存的那种规范形态。
+///
+/// 解析失败（文件已删、越权）返回 `None`，调用方回落到原始路径：关闭一个已经
+/// 不存在的文件仍然要能把它从标签条里摘掉。
+fn resolve_existing(dirs: &[PathBuf], path: &str) -> Option<String> {
+    Guard::new(dirs)
+        .read_file(path)
+        .ok()
+        .map(|resolved| resolved.to_string_lossy().into_owned())
+}
+
 async fn persist(services: &Services, workspace_id: &str, tabs: &[String]) {
     let encoded = if tabs.is_empty() {
         None
@@ -265,6 +277,11 @@ pub async fn close(services: &Services, context: &EffectContext, path: &str) {
             return;
         }
     };
+    // 标签里存的是 `Guard::read_file` 规范化后的路径（符号链接会被解析），
+    // 这里必须先做同样的解析，否则用另一条等价路径关闭会静默失配 ——
+    // 标签没被删掉，`open_files` 也没被忘掉，保存会「意外成功」。
+    let canonical = resolve_existing(&context.authorized_dirs, path);
+    let path = canonical.as_deref().unwrap_or(path);
     let mut state = match load_state(services, &workspace_id).await {
         Ok(state) => state,
         Err(error) => {

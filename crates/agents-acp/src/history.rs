@@ -93,6 +93,9 @@ pub struct ImportedTranscript {
     pub updated_at: Option<i64>,
     /// 归一化消息（按时间升序）。
     pub messages: Vec<TranscriptMessage>,
+    /// 源 Agent 自己的会话 id（能读到才有）：导入后可直接原地续接。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_session_id: Option<String>,
 }
 
 /// 一次扫描的汇总。
@@ -286,6 +289,7 @@ fn scan_candidates(
             title,
             updated_at: transcript.updated_at,
             messages,
+            native_session_id: transcript.native_session_id,
         });
     }
 
@@ -520,6 +524,13 @@ mod tests {
         Ok(())
     }
 
+    /// 文件名（跨平台断言用；完整路径在不同平台/临时目录下形态不同）。
+    fn file_name(path: &std::path::Path) -> String {
+        path.file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    }
+
     #[test]
     fn broken_and_empty_files_are_skipped_with_reasons() -> Result<(), Box<dyn std::error::Error>> {
         let home = TempHome::new("broken")?;
@@ -533,8 +544,16 @@ mod tests {
         assert_eq!(scan.skipped_files, 2);
         assert_eq!(scan.errors.len(), 2);
         let joined = scan.errors.join("\n");
-        assert!(joined.contains(&broken.display().to_string()), "{joined}");
-        assert!(joined.contains(&empty.display().to_string()), "{joined}");
+        // 断言用文件名而不是完整路径：Windows 的 `temp_dir()` 是 8.3 短路径
+        // （`RUNNER~1`），而扫描出来的是长路径，整串比较会假失败。
+        assert!(
+            joined.contains(&file_name(&broken)),
+            "坏文件要点名：{joined}"
+        );
+        assert!(
+            joined.contains(&file_name(&empty)),
+            "空文件要点名：{joined}"
+        );
         assert!(joined.contains("解析失败"), "{joined}");
         assert!(joined.contains("没有可导入的消息"), "{joined}");
         Ok(())

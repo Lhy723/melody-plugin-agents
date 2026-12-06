@@ -15,7 +15,10 @@
 //! - 连接断开不影响任务；任务结束帧写不出去只会让写线程退出。
 
 use std::collections::BTreeMap;
-use std::io::{BufReader, Write};
+use std::io::BufReader;
+// `write_all` 只在 unix 分支里用（Windows 走 `std::fs::write`）。
+#[cfg(unix)]
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -35,6 +38,27 @@ use agents_runtime::server::{
 use agents_runtime::{RuntimeError, RuntimeResult};
 use agents_ui::ViewUpdate;
 use tokio::sync::broadcast;
+
+/// 访问 token 的环境变量名（Docker / headless 部署传入）。
+pub const SERVER_TOKEN_ENV: &str = "AGENTS_SERVER_TOKEN";
+
+/// 当前本地服务的绑定地址标签（通知 / 日志用）。
+pub fn local_server_bind_label() -> &'static str {
+    if std::env::var(SERVER_BIND_ENV)
+        .map(|value| value.trim().eq_ignore_ascii_case("lan"))
+        .unwrap_or(false)
+    {
+        "0.0.0.0"
+    } else {
+        "127.0.0.1"
+    }
+}
+
+/// 绑定范围的环境变量名（`lan` = 绑 `0.0.0.0`，其余一律回环）。
+///
+/// 默认只绑回环是安全默认值；容器里要让端口映射生效必须显式声明 `lan`，
+/// 这时访问仍然需要 Bearer token。
+pub const SERVER_BIND_ENV: &str = "AGENTS_SERVER_BIND";
 
 use crate::bus::{Msg, ReloadWhat, Services};
 use crate::settings::Settings;
@@ -1044,12 +1068,36 @@ impl TaskService {
         let state: Arc<dyn ServerState> = Arc::new(TaskServerState {
             core: self.core.clone(),
         });
-        let server = LocalServer::start(LocalServerConfig::loopback().with_port(port), state)
+        // Token 来自环境变量（Docker / headless 部署用），没有就每次启动随机生成。
+        // 生成的那个会通过 `local_server_token()` 交给设置页展示，方便用户复制。
+        let token = std::env::var(SERVER_TOKEN_ENV).unwrap_or_default();
+        let mut config = LocalServerConfig::loopback()
+            .with_port(port)
+            .with_token(token);
+        // 只有显式声明 `lan` 才绑 0.0.0.0；拼错 / 缺失一律回环（fail closed）。
+        if std::env::var(SERVER_BIND_ENV)
+            .map(|value| value.trim().eq_ignore_ascii_case("lan"))
+            .unwrap_or(false)
+        {
+            config = config.with_lan();
+        }
+        let server = LocalServer::start(config, state)
             .await
             .map_err(|error| format!("启动本地服务失败：{error}"))?;
         let actual = server.port();
         *guard = Some(server);
         Ok(Some(actual))
+    }
+
+    /// 当前本地服务的访问 token（服务未启动时为 `None`）。
+    ///
+    /// 只给设置页 / 日志用：调用方负责不把它写进任何可被外部读到的位置。
+    pub async fn local_server_token(&self) -> Option<String> {
+        self.server
+            .lock()
+            .await
+            .as_ref()
+            .map(|server| server.token().to_string())
     }
 
     /// 事件广播订阅。

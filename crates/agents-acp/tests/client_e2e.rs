@@ -512,10 +512,22 @@ async fn fs_read_inside_authorized_dir_succeeds() -> TestResult {
 #[tokio::test(flavor = "multi_thread")]
 async fn fs_read_outside_authorized_dir_is_rejected() -> TestResult {
     let dir = TempDir::new("fs-deny")?;
+    // 用一个「确实存在、且绝对路径在授权目录之外」的文件：写死 `/etc/passwd`
+    // 在 Windows 上不是绝对路径（没有盘符），会被当成「非绝对路径」拒绝，
+    // 测不到「越权」这条分支。
+    let outside = std::env::temp_dir().join(format!(
+        "agents-acp-outside-{}-{}.txt",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::write(&outside, "越权探针")?;
     let behavior = MockBehavior {
         reverse_calls: vec![(
             "fs/read_text_file".to_string(),
-            json!({ "sessionId": "mock-session-1", "path": "/etc/passwd" }),
+            json!({ "sessionId": "mock-session-1", "path": outside.to_string_lossy() }),
         )],
         ..MockBehavior::default()
     };
@@ -528,6 +540,7 @@ async fn fs_read_outside_authorized_dir_is_rejected() -> TestResult {
     let message = response["error"]["message"]
         .as_str()
         .ok_or("应该返回错误响应")?;
+    let _ = std::fs::remove_file(&outside);
     assert!(message.contains("越权"), "错误信息应说明越权：{message}");
     Ok(())
 }

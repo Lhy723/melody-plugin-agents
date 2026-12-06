@@ -549,6 +549,7 @@ fn queued_delegation() -> DelegationVm {
         status: "queued".to_string(),
         depth: 2,
         queue_position: Some(3),
+        parent_session_id: None,
     }
 }
 

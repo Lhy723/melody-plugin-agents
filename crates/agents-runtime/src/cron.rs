@@ -22,6 +22,23 @@ use crate::error::{RuntimeError, RuntimeResult};
 /// 调度窗口长度：60 秒。`due()` 只在这个窗口内寻找触发点。
 pub const DUE_WINDOW_MS: i64 = 60_000;
 
+/// 一次「错过」的计划点（离线 / 停机期间到点但没跑）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissedRun {
+    /// 自动化 id。
+    pub id: String,
+    /// 最近一次错过的计划点（毫秒）。补跑与审计都用它。
+    pub expected_ms: i64,
+    /// 错过几个计划点（`>= 1`；统计上限见 [`MAX_MISSED_SCAN`]）。
+    pub count: usize,
+}
+
+/// 统计错过点数时最多往回扫多少个计划点。
+///
+/// 一个停了半年的 `*/1 * * * *` 能算出 26 万个点 —— 既没用又会拖慢启动。超过
+/// 上限时只报「至少错过 N 个」，`expected_ms` 取**最近**那一个（补跑也只需要它）。
+pub const MAX_MISSED_SCAN: usize = 50;
+
 /// 一条自动化任务的定义（对应 `automations` 表）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AutomationSpec {
@@ -182,6 +199,54 @@ impl CronScheduler {
         due
     }
 
+    /// 离线漏跑检测：`last_run_ms` 之后、`now_ms` 之前错过的计划点。
+    ///
+    /// 语义刻意与 [`CronScheduler::due`] 分开：
+    ///
+    /// - `due` 只看当前 60 秒窗口，是「现在该不该跑」；
+    /// - `missed` 看整个空档，是「我不在的时候错过了什么」。
+    ///
+    /// 从没跑过的自动化（`last_run_ms = None`）不算漏跑：它还没建立起「上一次」
+    /// 这个锚点，把历史全算成错过只会让第一次启动刷出一堆无意义的审计记录。
+    /// 停用项也不算。
+    pub fn missed(&self, now_ms: i64) -> Vec<MissedRun> {
+        let mut missed = Vec::new();
+        for entry in self.entries.values() {
+            if !entry.spec.enabled {
+                continue;
+            }
+            let Some(last) = entry.spec.last_run_ms else {
+                continue;
+            };
+            // 当前窗口内的点由 `due` 负责，这里从窗口左界之前开始算。
+            let cutoff = now_ms.saturating_sub(DUE_WINDOW_MS);
+            if last >= cutoff {
+                continue;
+            }
+            let Some(start) = self.to_local(last.saturating_add(1)) else {
+                continue;
+            };
+            let mut latest: Option<i64> = None;
+            let mut count = 0_usize;
+            for point in entry.schedule.after(&start).take(MAX_MISSED_SCAN) {
+                let ms = point.timestamp_millis();
+                if ms > cutoff {
+                    break;
+                }
+                latest = Some(ms);
+                count += 1;
+            }
+            if let Some(expected_ms) = latest {
+                missed.push(MissedRun {
+                    id: entry.spec.id.clone(),
+                    expected_ms,
+                    count,
+                });
+            }
+        }
+        missed
+    }
+
     /// 下一次运行时间（严格晚于 `now_ms`，停用项返回 `None`）。
     pub fn next_run_after(&self, id: &str, now_ms: i64) -> Option<i64> {
         let entry = self.entries.get(id)?;
@@ -281,6 +346,61 @@ mod tests {
             scheduler.next_run_after("hourly", at(zone, 12, 1, 13, 30, 0)?),
             Some(at(zone, 12, 1, 14, 0, 0)?)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn missed_reports_offline_gap_since_last_run() -> Result<(), Box<dyn std::error::Error>> {
+        let zone = zone()?;
+        let mut scheduler = CronScheduler::with_offset(zone);
+        scheduler.upsert(AutomationSpec::new("hourly", "0 * * * *"))?;
+        // 上次运行 09:00；现在 12:30 —— 10:00 / 11:00 / 12:00 三个点都没跑。
+        assert!(scheduler.mark_run("hourly", at(zone, 12, 1, 9, 0, 0)?));
+        let now = at(zone, 12, 1, 12, 30, 0)?;
+        let missed = scheduler.missed(now);
+        assert_eq!(missed.len(), 1);
+        assert_eq!(missed[0].id, "hourly");
+        assert_eq!(missed[0].count, 3);
+        assert_eq!(
+            missed[0].expected_ms,
+            at(zone, 12, 1, 12, 0, 0)?,
+            "最近错过的那一个计划点"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn missed_ignores_never_run_disabled_and_current_window(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let zone = zone()?;
+        let mut scheduler = CronScheduler::with_offset(zone);
+        scheduler.upsert(AutomationSpec::new("never", "0 * * * *"))?;
+        scheduler.upsert(AutomationSpec::new("off", "0 * * * *").enabled(false))?;
+        scheduler.upsert(AutomationSpec::new("fresh", "0 * * * *"))?;
+        // 从没跑过：没有锚点，不算漏跑。
+        assert!(scheduler.missed(at(zone, 12, 1, 12, 30, 0)?).is_empty());
+        // 停用项即便有锚点也不算。
+        assert!(scheduler.mark_run("off", at(zone, 12, 1, 8, 0, 0)?));
+        scheduler.set_enabled("off", false)?;
+        // 刚跑过：当前窗口内的点交给 `due`，不算漏跑。
+        assert!(scheduler.mark_run("fresh", at(zone, 12, 1, 12, 30, 0)?));
+        assert!(scheduler.missed(at(zone, 12, 1, 12, 30, 30)?).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn missed_scan_is_capped_for_long_outages() -> Result<(), Box<dyn std::error::Error>> {
+        let zone = zone()?;
+        let mut scheduler = CronScheduler::with_offset(zone);
+        scheduler.upsert(AutomationSpec::new("minutely", "* * * * *"))?;
+        scheduler.mark_run("minutely", at(zone, 12, 1, 0, 0, 0)?);
+        let missed = scheduler.missed(at(zone, 12, 1, 6, 0, 0)?);
+        assert_eq!(missed.len(), 1);
+        assert_eq!(
+            missed[0].count, MAX_MISSED_SCAN,
+            "停机 6 小时不能扫出 360 个点"
+        );
+        assert_eq!(missed[0].expected_ms, at(zone, 12, 1, 0, 50, 0)?);
         Ok(())
     }
 

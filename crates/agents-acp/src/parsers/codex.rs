@@ -68,6 +68,11 @@ pub(crate) fn parse(
         match kind.as_str() {
             "session_meta" => {
                 // cwd / cli_version 对回放有用，但统一模型里没有字段；标题仍取首条用户消息。
+                // `payload.id` 是 Codex 自己的会话 id（rollout 文件名里那个 uuid），
+                // 导入后可以拿它做 `session/load` 原地续接。
+                transcript.native_session_id =
+                    string_field(payload, &["id", "sessionId", "session_id"])
+                        .filter(|value| !value.trim().is_empty());
             }
             "response_item" => {
                 let item_kind = string_field(payload, &["type"]).unwrap_or_default();

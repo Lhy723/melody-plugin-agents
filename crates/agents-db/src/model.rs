@@ -512,6 +512,9 @@ pub struct Automation {
     pub last_run_at: Option<i64>,
     /// 上次触发结果（`ok` / 错误摘要）。
     pub last_status: Option<String>,
+    /// 错过计划点后是否在启动时补跑一次（默认 false：只写 `skipped` 审计记录）。
+    #[serde(default)]
+    pub catch_up_missed: bool,
 }
 
 impl Automation {
@@ -530,6 +533,7 @@ impl Automation {
             enabled: true,
             last_run_at: None,
             last_status: None,
+            catch_up_missed: false,
         }
     }
 }
@@ -874,4 +878,82 @@ pub struct UsageBucket {
     pub key: String,
     /// 该组的汇总。
     pub summary: TokenSummary,
+}
+
+/// 一条委托任务的持久化记录（`delegations` 表）。
+///
+/// 与 `agents-daemon` 的进程内表一一对应，但多存两样东西：`parent_session_id`
+/// （发起委托的会话，UI 主对话流据此把子任务挂回原会话）和 `result_summary`
+/// （Agent 最终回了什么）。`status` 是自由字符串，daemon 负责落终态，
+/// 重启恢复时把仍在 `queued` / `running` 的行改写成 `interrupted`。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Delegation {
+    /// 主键（`delegation-<n>` 或桥接入口给的任务 id）。
+    pub id: String,
+    /// 发起委托的会话（桥接直发时为 `None`）。
+    pub parent_session_id: Option<String>,
+    /// 目标工作区。
+    pub workspace_id: Option<String>,
+    /// 目标 Agent id。
+    pub target_agent: String,
+    /// 目标 Agent 展示名（快照：Agent 被卸载后历史仍可读）。
+    pub agent_name: String,
+    /// 交给对方的提示词。
+    pub prompt: String,
+    /// `queued` / `running` / `done` / `failed` / `cancelled` / `interrupted`。
+    pub status: String,
+    /// 嵌套深度。
+    pub depth: i64,
+    /// 进度 0..=100。
+    pub percent: i64,
+    /// 最新一条回执。
+    pub message: Option<String>,
+    /// Agent 最终输出摘要（成功时）。
+    pub result_summary: Option<String>,
+    /// 失败原因（失败 / 中断时）。
+    pub error: Option<String>,
+    /// 创建时间（毫秒）。
+    pub created_at: i64,
+    /// 最后更新时间（毫秒）。
+    pub updated_at: i64,
+}
+
+impl Delegation {
+    /// 新建一条「排队中」的委托。
+    pub fn new(
+        id: impl Into<String>,
+        target_agent: impl Into<String>,
+        prompt: impl Into<String>,
+    ) -> Self {
+        let now = now_ms();
+        Self {
+            id: id.into(),
+            parent_session_id: None,
+            workspace_id: None,
+            target_agent: target_agent.into(),
+            agent_name: String::new(),
+            prompt: prompt.into(),
+            status: "queued".to_string(),
+            depth: 0,
+            percent: 0,
+            message: None,
+            result_summary: None,
+            error: None,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    /// 是否已经结束（终态）。
+    pub fn terminal(&self) -> bool {
+        matches!(
+            self.status.as_str(),
+            "done" | "failed" | "cancelled" | "interrupted"
+        )
+    }
+
+    /// 是否仍是「排队 / 运行」这类未结束的活体状态（重启恢复时要把它们标成中断）。
+    pub fn live(&self) -> bool {
+        !self.terminal()
+    }
 }

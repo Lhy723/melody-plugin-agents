@@ -1,0 +1,50 @@
+# melody.agents 的 headless 部署编排。
+#
+# 用法：
+#   export AGENTS_SERVER_TOKEN="$(openssl rand -hex 32)"
+#   docker compose up -d
+#   curl -H "Authorization: Bearer $AGENTS_SERVER_TOKEN" http://127.0.0.1:8790/api/tasks
+#
+# `/data` 是唯一的持久化点：SQLite、state.json、worktree、备份全在里面。
+# 删掉这个 volume 等于清空全部历史。
+
+services:
+  agents:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: melody-agents:latest
+    container_name: melody-agents
+    restart: unless-stopped
+    # 端口只映射到宿主机回环：token 之外再加一层网络边界。
+    ports:
+      - "127.0.0.1:8790:8790"
+    environment:
+      # 必填：不设就每次启动随机生成，容器重启后旧 token 失效。
+      AGENTS_SERVER_TOKEN: "${AGENTS_SERVER_TOKEN:?请先设置 AGENTS_SERVER_TOKEN}"
+      AGENTS_SERVER_PORT: "8790"
+      # 容器内必须绑 0.0.0.0，否则宿主映射不进来。
+      AGENTS_SERVER_BIND: "lan"
+      MELODY_CONFIG_DIR: "/data"
+      # 想让 Agent 在容器里能访问某个仓库，把这个目录挂进来并授权。
+      MELODY_AUTHORIZED_DIRS: '["/workspace"]'
+    volumes:
+      - agents-data:/data
+      # 只读挂载工作仓库：容器不该改写宿主源码（需要写时改成 :rw 并自行承担风险）。
+      - "${AGENTS_WORKSPACE:-.}:/workspace:ro"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8790/health"]
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
+    # Agent 子进程与 PTY 需要更多文件描述符与进程数。
+    ulimits:
+      nofile:
+        soft: 4096
+        hard: 8192
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  agents-data:

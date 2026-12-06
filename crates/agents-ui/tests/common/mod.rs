@@ -13,8 +13,9 @@ use agents_ui::{
     AgentsView, AutomationVm, BoardCardVm, BrowserAuditVm, BrowserTabVm, CheckVm, DayUsageVm,
     DelegationVm, DiffVm, FileNodeVm, IssueVm, MessageVm, ModelUsageVm, OpenFileVm,
     PermissionOptionVm, PermissionVm, PullVm, RepoConnectionVm, SessionStatus, SessionVm,
-    SettingKind, SettingSpec, SettingValue, SettingsValues, TodoStatus, TodoVm, TokenSummaryVm,
-    ToolCallStatus, ToolCallVm, UsageToday, ViewNode, ViewSelectOption, ViewUpdate, WorkspaceVm,
+    SettingKind, SettingSpec, SettingValue, SettingsValues, TodoStatus, TodoVm, TokenDetailVm,
+    TokenFilterVm, TokenPageVm, TokenSummaryVm, ToolCallStatus, ToolCallVm, UsageToday, ViewNode,
+    ViewSelectOption, ViewUpdate, WorkspaceVm, TOKEN_PAGE_SIZE,
 };
 
 /// 取 `Ok`，否则带上下文 panic。
@@ -344,6 +345,41 @@ pub fn tokens() -> TokenSummaryVm {
         total_cache: 7_000,
         total_cost_usd: 1.23,
         note: String::new(),
+        details: (0..3)
+            .map(|index| TokenDetailVm {
+                date_label: format!("12-{:02}", index + 1),
+                agent: "claude-code".to_string(),
+                model: "claude-sonnet".to_string(),
+                input_tokens: 1_000 + index as u64 * 120,
+                output_tokens: 400,
+                cache_tokens: 800,
+                cost_usd: 0.12,
+            })
+            .collect(),
+        page: TokenPageVm {
+            page: 1,
+            page_size: TOKEN_PAGE_SIZE,
+            total_rows: 3,
+            total_pages: 1,
+        },
+        filter: TokenFilterVm {
+            workspaces: vec![ViewSelectOption {
+                value: "w1".to_string(),
+                label: "示例工作区".to_string(),
+            }],
+            agents: vec![ViewSelectOption {
+                value: "claude-code".to_string(),
+                label: "claude-code".to_string(),
+            }],
+            models: vec![ViewSelectOption {
+                value: "claude-sonnet".to_string(),
+                label: "claude-sonnet".to_string(),
+            }],
+            workspace_id: String::new(),
+            agent_id: String::new(),
+            model: String::new(),
+            range: "30d".to_string(),
+        },
     }
 }
 
@@ -360,6 +396,7 @@ pub fn automations() -> Vec<AutomationVm> {
             // 2025-12-08 01:00 UTC。
             next_run_at: Some(1_765_155_600),
             running: false,
+            catch_up_missed: true,
         },
         AutomationVm {
             id: "auto-2".to_string(),
@@ -370,6 +407,7 @@ pub fn automations() -> Vec<AutomationVm> {
             prompt: None,
             next_run_at: None,
             running: false,
+            catch_up_missed: false,
         },
     ]
 }
@@ -397,6 +435,7 @@ pub fn delegations() -> Vec<DelegationVm> {
         status: "running".to_string(),
         depth: 1,
         queue_position: None,
+        parent_session_id: None,
     }]
 }
 

@@ -178,6 +178,12 @@ pub struct Transcript {
     /// 解析时跳过/损坏的行数（UI 上显示「跳过 N 行」）。
     #[serde(default)]
     pub skipped_lines: usize,
+    /// 源 Agent 自己的会话 id（能从文件里读到时才有）。
+    ///
+    /// 这是「原地续接」的唯一凭据：导入时写进 `sessions.acp_session_id`，之后
+    /// 发送消息会先尝试 `session/load` 把它接上，接不上再退回历史种子。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_session_id: Option<String>,
 }
 
 impl Transcript {
@@ -190,6 +196,7 @@ impl Transcript {
             source_path: source_path.into(),
             updated_at: None,
             skipped_lines: 0,
+            native_session_id: None,
         }
     }
 

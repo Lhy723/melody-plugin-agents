@@ -51,6 +51,38 @@ http_domains = [
 # 能力总线白名单：本插件不主动调用其他插件的能力。
 bus_invoke = []
 
+# ── 导出的能力（`[[exports]]`）────────────────────────────────────────────────
+# 宿主把这些方法注册进能力总线，别的插件 / 宿主面板可以按
+# `<plugin_id>::<method>` 调用。方法名与 `agents-daemon` 的 `exports` 模块逐字
+# 对应（`crates/agents-daemon/src/exports.rs` 有同名常量，两边由单测钉住）。
+#
+# `input_schema` 必须是 JSON 对象；这里只声明调用方真正需要的字段，未声明的
+# 字段会被服务端忽略，声明了但类型不对会被拒绝并回一条中文原因。
+
+[[exports]]
+method = "agents.list_sessions"
+title = "列出会话"
+description = "按工作区列出最近更新的会话，供外部 Agent 找到可续接的上下文。"
+input_schema = { type = "object", properties = { workspace_id = { type = "string", description = "工作区 id；省略表示全部工作区" }, limit = { type = "integer", minimum = 1, maximum = 200, default = 20 } }, required = [] }
+
+[[exports]]
+method = "agents.create_todo"
+title = "创建待办"
+description = "往指定工作区的待办队列里插入一条任务，交给队列调度执行。"
+input_schema = { type = "object", properties = { workspace_id = { type = "string", description = "目标工作区 id" }, title = { type = "string", description = "任务标题" }, prompt = { type = "string", description = "交给 Agent 的提示词" }, agent_id = { type = "string", description = "执行该任务的 Agent id；省略表示工作区默认" }, model = { type = "string" }, auto_merge = { type = "boolean", default = false } }, required = ["workspace_id", "title"] }
+
+[[exports]]
+method = "agents.delegate_task"
+title = "委托任务"
+description = "把一个一次性任务派给另一个 Agent 在指定工作区执行；返回任务 id 供轮询状态。"
+input_schema = { type = "object", properties = { workspace_id = { type = "string", description = "目标工作区 id" }, prompt = { type = "string", description = "交给对方的提示词" }, agent_id = { type = "string", description = "目标 Agent id；省略表示默认 Agent" }, parent_session_id = { type = "string", description = "发起委托的会话 id（进度卡会挂在该会话下）" } }, required = ["workspace_id", "prompt"] }
+
+[[exports]]
+method = "agents.get_status"
+title = "查询状态"
+description = "按 id 查委托 / 待办 / 会话的当前状态；kind 省略时依次尝试三者。"
+input_schema = { type = "object", properties = { id = { type = "string", description = "委托任务 id / 待办 id / 会话 id" }, kind = { type = "string", enum = ["delegation", "todo", "session"], description = "限定查找类型" } }, required = ["id"] }
+
 # ── 设置项 ────────────────────────────────────────────────────────────────────
 # 键名与 `agents-daemon` 的 `Settings` 结构逐字段对齐（见 docs/06-CRATE-CONTRACTS.md）。
 # 宿主只负责渲染与持久化，越界值会被宿主钳制到区间内，插件侧仍要再校验一次。

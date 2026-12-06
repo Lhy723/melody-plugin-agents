@@ -46,7 +46,7 @@ pub struct Migration {
 }
 
 /// 全部业务表（含 FTS5 虚拟表），顺序与 `docs/04` 的表格一致。
-pub const BUSINESS_TABLES: [&str; 15] = [
+pub const BUSINESS_TABLES: [&str; 16] = [
     "workspaces",
     "sessions",
     "messages",
@@ -62,6 +62,7 @@ pub const BUSINESS_TABLES: [&str; 15] = [
     "mcp_servers",
     "repo_connections",
     "sync_configs",
+    "delegations",
 ];
 
 /// 迁移 1：13 张关系表与全部索引。
@@ -344,6 +345,47 @@ const MIGRATION_V4: &str = r#"
 ALTER TABLE sessions ADD COLUMN acp_session_id TEXT;
 "#;
 
+/// 迁移 5：委托持久化（`delegations`）与自动化的漏跑补跑开关。
+///
+/// 委托此前只活在 daemon 的内存表里，重启就丢 —— 用户看不到「昨天派出去的那个
+/// 任务后来怎么了」。这里落一张真表：
+///
+/// - `parent_session_id` 是发起委托的会话（UI 主对话流按它筛选出「本会话派出去
+///   的子任务」），无父会话（桥接入口直发）时为 NULL；
+/// - `status` 是自由字符串（`queued` / `running` / `done` / `failed` /
+///   `cancelled` / `interrupted`），与 UI 的状态徽章一一对应；
+/// - `result_summary` / `error` 分开存：前者是「Agent 说了什么」，后者是「为什么
+///   没跑成」，重启恢复时据此把中断的运行态标成 `interrupted`；
+/// - 不挂外键：删掉会话之后委托历史仍应可查（排查「上次派给谁了」最需要它）。
+///
+/// `automations.catch_up_missed` 是逐条自动化的漏跑策略开关：默认 0（只写
+/// `skipped` 审计记录），置 1 时启动后补跑一次错过的计划。
+const MIGRATION_V5: &str = r#"
+CREATE TABLE IF NOT EXISTS delegations (
+    id                TEXT PRIMARY KEY NOT NULL,
+    parent_session_id TEXT,
+    workspace_id      TEXT,
+    target_agent      TEXT NOT NULL,
+    agent_name        TEXT NOT NULL DEFAULT '',
+    prompt            TEXT NOT NULL DEFAULT '',
+    status            TEXT NOT NULL DEFAULT 'queued',
+    depth             INTEGER NOT NULL DEFAULT 0,
+    percent           INTEGER NOT NULL DEFAULT 0,
+    message           TEXT,
+    result_summary    TEXT,
+    error             TEXT,
+    created_at        INTEGER NOT NULL,
+    updated_at        INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_delegations_parent_created
+    ON delegations (parent_session_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_delegations_status
+    ON delegations (status);
+
+ALTER TABLE automations ADD COLUMN catch_up_missed INTEGER NOT NULL DEFAULT 0;
+"#;
+
 /// 全部迁移，按版本号升序。
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -362,10 +404,14 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 4,
         sql: MIGRATION_V4,
     },
+    Migration {
+        version: 5,
+        sql: MIGRATION_V5,
+    },
 ];
 
 /// 当前代码期望的 Schema 版本。
-pub const LATEST_VERSION: i64 = 4;
+pub const LATEST_VERSION: i64 = 5;
 
 /// 应用所有未执行的迁移（幂等、原子）。
 pub(crate) fn migrate(db: &Db) -> Result<(), DbError> {

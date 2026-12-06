@@ -11,6 +11,7 @@
 mod automation;
 mod automation_run;
 mod custom_agent;
+mod delegation;
 mod mcp_server;
 mod message;
 mod repo_connection;
@@ -25,6 +26,7 @@ mod workspace;
 pub use automation::AutomationRepo;
 pub use automation_run::AutomationRunRepo;
 pub use custom_agent::CustomAgentRepo;
+pub use delegation::DelegationRepo;
 pub use mcp_server::McpServerRepo;
 pub use message::MessageRepo;
 pub use repo_connection::RepoConnectionRepo;
@@ -33,7 +35,7 @@ pub use skill::SkillRepo;
 pub use sync_config::SyncConfigRepo;
 pub use tag::TagRepo;
 pub use todo::TodoRepo;
-pub use token_usage::TokenUsageRepo;
+pub use token_usage::{TokenFilter, TokenUsageRepo};
 pub use workspace::WorkspaceRepo;
 
 use rusqlite::{Connection, Params, Row};

@@ -463,6 +463,16 @@ pub enum ViewUpdate {
         /// 任务列表。
         items: Vec<DelegationVm>,
     },
+    /// 本地 HTTP 服务的访问凭据（服务未启动时 `port == 0`、`token` 为空）。
+    ///
+    /// 这条更新只走插件与宿主之间的私有管道（不进日志、不进 `/health`），
+    /// 设置页据此把 token 展示给用户，供伴生 CLI / 浏览器面板配置使用。
+    LocalServerToken {
+        /// 实际端口（0 = 服务未启动）。
+        port: u16,
+        /// 访问 token。
+        token: String,
+    },
     /// 站内通知。
     Notifications {
         /// 通知列表（追加）。

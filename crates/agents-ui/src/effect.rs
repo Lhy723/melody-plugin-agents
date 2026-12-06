@@ -315,6 +315,11 @@ pub enum Effect {
         /// 新值。
         value: agents_protocol::SettingValue,
     },
+    /// 重新加载 Token 统计（筛选 / 翻页都走它）。
+    LoadTokens {
+        /// 查询条件。
+        query: crate::model::TokenQuery,
+    },
     /// 开关本地 HTTP 服务。
     ToggleLocalServer {
         /// 是否启用。
@@ -437,6 +442,28 @@ pub enum Effect {
         /// 文件路径。
         path: String,
     },
+    /// 新建一个 Office 文档（`.docx` / `.xlsx` / `.pptx`）。
+    CreateOfficeDocument {
+        /// 目标绝对路径（扩展名决定格式，必须与 `kind` 一致）。
+        path: String,
+        /// 文档类型（`docx` / `xlsx` / `pptx`）。
+        kind: String,
+        /// 标题（docx 的一级标题 / pptx 的封面标题；xlsx 忽略）。
+        title: String,
+        /// 正文：docx 按空行分段、xlsx 按 CSV 行、pptx 用 `---` 分页。
+        body: String,
+    },
+    /// 对已存在的 Office 文档做一次基础编辑并原子写回。
+    EditOfficeDocument {
+        /// 目标绝对路径。
+        path: String,
+        /// 文档类型（`docx` / `xlsx` / `pptx`）。
+        kind: String,
+        /// 编辑模式（`append` / `replace` / `cells` / `slide`）。
+        mode: String,
+        /// 编辑内容（含义随 `mode` 变化，见 daemon 的解析）。
+        body: String,
+    },
     /// 切换 Office 预览到某个工作表 / 页。
     PreviewOfficeSheet {
         /// 文件路径。
@@ -529,8 +556,10 @@ pub enum Effect {
         cron_expr: String,
         /// 提示词。
         prompt: String,
+        /// 离线漏跑时是否在启动后补跑一次。
+        catch_up_missed: bool,
     },
-    /// 更新一条自动化（名称 / 表达式 / 提示词 / 启用）。
+    /// 更新一条自动化（名称 / 表达式 / 提示词 / 启用 / 漏跑补跑）。
     AutomationUpdate {
         /// 自动化 id。
         id: String,
@@ -542,6 +571,8 @@ pub enum Effect {
         prompt: String,
         /// 是否启用。
         enabled: bool,
+        /// 离线漏跑时是否在启动后补跑一次。
+        catch_up_missed: bool,
     },
     /// 删除一条自动化。
     AutomationDelete {

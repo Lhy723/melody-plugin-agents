@@ -33,6 +33,16 @@ use zip::ZipArchive;
 
 use crate::error::{RuntimeError, RuntimeResult};
 
+/// OOXML 的写入侧（新建 / 基础编辑 `.docx` / `.xlsx` / `.pptx`）。
+///
+/// 与读取侧对称：读写两侧共用同一套 zip + XML 边界，往返测试保证「写出去的文件
+/// 一定能被读回来」。
+pub mod write;
+
+pub use write::{
+    create_document, edit_document, OfficeDocument, OfficeEdit, OfficeSheet, OfficeSlide,
+};
+
 /// 超过这个大小就不再内嵌预览，提示用系统应用打开。
 pub const MAX_INLINE_PREVIEW_BYTES: u64 = 50 * 1024 * 1024;
 

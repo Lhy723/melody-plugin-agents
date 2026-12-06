@@ -4,7 +4,7 @@
 //! 指令全部由 [`crate::canvas`] 从 `TokenSummaryVm` 算出来（不是 daemon 塞进来
 //! 的死图，也不是占位符）。下面的表格给「按模型」的明细。
 
-use agents_protocol::{ColorToken, Spacing, ViewNode};
+use agents_protocol::{ButtonStyle, ColorToken, ControlSize, Spacing, ViewNode};
 
 use super::*;
 
@@ -26,7 +26,47 @@ impl AgentsView {
                 ViewNode::Spacer,
                 muted_text("数据由 daemon 聚合，界面只负责画图"),
             ]),
+            self.build_tokens_filters(),
             self.build_tokens_body(),
+        ])
+    }
+
+    /// 筛选条：工作区 / Agent / 模型 / 时间范围。
+    ///
+    /// 候选值来自 daemon 的 `DISTINCT` 结果，第一项固定是「全部」。
+    fn build_tokens_filters(&self) -> ViewNode {
+        let filter = &self.tokens.filter;
+        let with_all = |options: &[ViewSelectOption], label: &str| {
+            let mut values = vec![option(TOKEN_FILTER_ALL, format!("全部{label}"))];
+            values.extend(options.iter().cloned());
+            values
+        };
+        let ranges = vec![
+            option("7d", "近 7 天"),
+            option("30d", "近 30 天"),
+            option("90d", "近 90 天"),
+            option("all", "全部"),
+        ];
+        hstack_wrap(vec![
+            select(
+                TOKENS_FILTER_WORKSPACE,
+                Some("工作区"),
+                with_all(&filter.workspaces, "工作区"),
+                TokenQuery::selection_value(&filter.workspace_id),
+            ),
+            select(
+                TOKENS_FILTER_AGENT,
+                Some("Agent"),
+                with_all(&filter.agents, "Agent"),
+                TokenQuery::selection_value(&filter.agent_id),
+            ),
+            select(
+                TOKENS_FILTER_MODEL,
+                Some("模型"),
+                with_all(&filter.models, "模型"),
+                TokenQuery::selection_value(&filter.model),
+            ),
+            select(TOKENS_FILTER_RANGE, Some("时间范围"), ranges, &filter.range),
         ])
     }
 
@@ -88,6 +128,8 @@ impl AgentsView {
             });
         }
 
+        children.push(self.build_tokens_details());
+
         children.push(text("活动热力图"));
         children.push(ViewNode::Canvas {
             id: TOKENS_HEATMAP.to_string(),
@@ -105,6 +147,83 @@ impl AgentsView {
             Spacing::None,
             vstack_gap(Spacing::Sm, children),
         )
+    }
+}
+
+impl AgentsView {
+    /// 明细表 + 分页控制。
+    ///
+    /// 表格只放当前页的行（每页 [`TOKEN_PAGE_SIZE`] 条）；总数与页码在下面的
+    /// 一行里，翻页按钮到边界时禁用而不是消失 —— 消失会让布局跳一下。
+    fn build_tokens_details(&self) -> ViewNode {
+        let summary = &self.tokens;
+        let page = &summary.page;
+        let total_pages = page.total_pages.max(1);
+        let current = page.page.max(1);
+        let mut children: Vec<ViewNode> = vec![hstack(vec![
+            text("用量明细"),
+            ViewNode::Spacer,
+            muted_text(format!("共 {} 条", page.total_rows)),
+        ])];
+        if summary.details.is_empty() {
+            children.push(empty(
+                "没有符合条件的用量",
+                "换个筛选条件，或跑一个回合后再看",
+            ));
+        } else {
+            children.push(ViewNode::Table {
+                headers: vec![
+                    "日期".to_string(),
+                    "Agent".to_string(),
+                    "模型".to_string(),
+                    "输入".to_string(),
+                    "输出".to_string(),
+                    "缓存".to_string(),
+                    "成本".to_string(),
+                ],
+                rows: summary
+                    .details
+                    .iter()
+                    .map(|row| {
+                        vec![
+                            row.date_label.clone(),
+                            crate::text::truncate_chars(&row.agent, 32),
+                            crate::text::truncate_chars(&row.model, 32),
+                            crate::text::format_count(row.input_tokens),
+                            crate::text::format_count(row.output_tokens),
+                            crate::text::format_count(row.cache_tokens),
+                            crate::text::format_cost(row.cost_usd),
+                        ]
+                    })
+                    .collect(),
+            });
+        }
+        children.push(hstack_wrap(vec![
+            ViewNode::Button {
+                id: TOKENS_PREV.to_string(),
+                label: "上一页".to_string(),
+                style: ButtonStyle::Secondary,
+                disabled: current <= 1,
+                icon: Some("chevron-left".to_string()),
+                tooltip: Some("上一页".to_string()),
+                loading: false,
+                size: ControlSize::Sm,
+            },
+            muted_text(format!("第 {current} / {total_pages} 页")),
+            ViewNode::Button {
+                id: TOKENS_NEXT.to_string(),
+                label: "下一页".to_string(),
+                style: ButtonStyle::Secondary,
+                disabled: current >= total_pages,
+                icon: Some("chevron-right".to_string()),
+                tooltip: Some("下一页".to_string()),
+                loading: false,
+                size: ControlSize::Sm,
+            },
+            ViewNode::Spacer,
+            muted_text(format!("每页 {} 条", page.page_size)),
+        ]));
+        vstack_gap(Spacing::Sm, children)
     }
 }
 

@@ -147,6 +147,7 @@ pub fn automation_vm(row: &Automation, next_run_at: Option<i64>, running: bool) 
         prompt: composer_prompt(row.composer_json.as_deref()),
         next_run_at,
         running,
+        catch_up_missed: row.catch_up_missed,
     }
 }
 
@@ -249,13 +250,41 @@ pub fn mcp_vm(row: &McpServer) -> McpServerVm {
         name: row.name.clone(),
         transport: row.transport.clone(),
         enabled: row.enabled,
-        // ACP 的 `McpServerConfig` 只有 stdio（command/args/env），远程
-        // http/sse 目前注入不进去；这里明说，别让用户以为开关没生效。
-        note: if row.transport.trim() == "stdio" {
-            String::new()
-        } else {
-            "当前 ACP 仅支持 stdio，暂不注入".to_string()
-        },
+        // 三种形态都会注入（stdio 走 command/args/env，http/sse 走 url/headers）。
+        // 配置缺关键字段时明确标出来 —— 那种行会被注入层跳过。
+        note: mcp_note(row),
+    }
+}
+
+/// MCP 行的一句话补充说明（空串表示「配置完整，可注入」）。
+fn mcp_note(row: &McpServer) -> String {
+    let transport = row.transport.trim().to_ascii_lowercase();
+    match transport.as_str() {
+        "stdio" => {
+            let has_command = row
+                .command
+                .as_deref()
+                .map(|value| !value.trim().is_empty())
+                .unwrap_or(false);
+            if has_command {
+                String::new()
+            } else {
+                "缺少 command，不会注入".to_string()
+            }
+        }
+        "http" | "sse" => {
+            let has_url = row
+                .url
+                .as_deref()
+                .map(|value| !value.trim().is_empty())
+                .unwrap_or(false);
+            if has_url {
+                String::new()
+            } else {
+                "缺少 url，不会注入".to_string()
+            }
+        }
+        other => format!("未知传输方式 `{other}`，不会注入"),
     }
 }
 
@@ -492,8 +521,10 @@ mod tests {
     }
 
     #[test]
-    fn custom_agent_vm_uses_install_cache() {
-        let row = CustomAgent::new("本地助手", "/bin/sh");
+    fn custom_agent_vm_uses_install_cache() -> Result<(), Box<dyn std::error::Error>> {
+        // `/bin/sh` 在 Windows 上不存在；测试二进制本身两边都在。
+        let binary = std::env::current_exe()?.to_string_lossy().to_string();
+        let row = CustomAgent::new("本地助手", binary.as_str());
         let preset = crate::adapters::preset_from_custom_row(&row).ok();
         let status = AgentStatus {
             installed: true,
@@ -516,7 +547,8 @@ mod tests {
             "能力摘要应来自预设元数据：{:?}",
             vm.capabilities
         );
-        assert!(vm.installed, "/bin/sh 在本机一定存在");
+        assert!(vm.installed, "本机一定存在当前的测试二进制");
+        Ok(())
     }
 
     #[test]

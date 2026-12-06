@@ -120,6 +120,33 @@ pub fn save_persisted(config_dir: &std::path::Path, values: &SettingsValues) -> 
     std::fs::rename(&temporary, &path).map_err(|error| error.to_string())
 }
 
+/// headless（Docker）模式的初始设置快照。
+///
+/// 没有宿主推 `start` 帧，因此这里给出一份「打开本地服务」的默认值：容器里唯一
+/// 有意义的入口就是 HTTP API，服务关着等于部署完什么也做不了。端口默认取
+/// `AGENTS_SERVER_PORT`（缺省 8790），token 由服务自己生成或读
+/// `AGENTS_SERVER_TOKEN`。
+pub fn headless_settings() -> SettingsValues {
+    let mut values = SettingsValues::new();
+    for (key, value) in defaults() {
+        values.insert(key.to_string(), value);
+    }
+    values.insert(
+        KEY_ENABLE_LOCAL_SERVER.to_string(),
+        SettingValue::Bool(true),
+    );
+    let port = std::env::var("AGENTS_SERVER_PORT")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u16>().ok())
+        .filter(|port| *port >= 1024)
+        .unwrap_or(8790);
+    values.insert(
+        KEY_LOCAL_SERVER_PORT.to_string(),
+        SettingValue::Number(f64::from(port)),
+    );
+    values
+}
+
 /// 托管的平台选项（与 `plugin.toml` 的 `options` 逐项一致）。
 fn git_provider_options() -> Vec<ViewSelectOption> {
     vec![
@@ -494,6 +521,26 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn headless_settings_enable_the_http_api() {
+        let settings = headless_settings();
+        assert_eq!(
+            settings
+                .get(KEY_ENABLE_LOCAL_SERVER)
+                .and_then(SettingValue::as_bool),
+            Some(true),
+            "headless 部署里 HTTP API 是唯一入口，必须默认打开"
+        );
+        let port = settings
+            .get(KEY_LOCAL_SERVER_PORT)
+            .and_then(SettingValue::as_number)
+            .unwrap_or(0.0);
+        assert!(
+            (1024.0..=65535.0).contains(&port),
+            "端口要落在合法区间：{port}"
+        );
     }
 
     #[test]

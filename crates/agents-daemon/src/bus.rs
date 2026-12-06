@@ -106,6 +106,11 @@ pub enum Msg {
         /// 列数（2..=4）。
         columns: u8,
     },
+    /// 按新的筛选 / 页码重算 Token 统计。
+    LoadTokens {
+        /// 查询条件。
+        query: agents_ui::TokenQuery,
+    },
     /// 一次自动化触发结束（主循环据此发站内通知 + 宿主通知帧）。
     AutomationFinished {
         /// 自动化 id。

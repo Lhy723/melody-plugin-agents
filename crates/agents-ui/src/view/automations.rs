@@ -205,6 +205,16 @@ impl AgentsView {
                             "新建后默认启用，创建后可随时停用".to_string()
                         }),
                     },
+                    ViewNode::Switch {
+                        id: AUTOMATIONS_CATCH_UP.to_string(),
+                        label: "错过补跑".to_string(),
+                        value: self.automation_modal.catch_up_missed,
+                        description: Some(if self.automation_modal.catch_up_missed {
+                            "插件离线期间错过的计划，启动后补跑一次".to_string()
+                        } else {
+                            "错过只写一条 skipped 审计记录，不补跑".to_string()
+                        }),
+                    },
                     hstack(vec![
                         ViewNode::Spacer,
                         small_button(AUTOMATIONS_CANCEL, "取消", None),

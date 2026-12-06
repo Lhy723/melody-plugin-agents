@@ -358,6 +358,7 @@ fn schema_columns_match_the_contract() -> Result<(), Box<dyn std::error::Error>>
                 ("enabled", "INTEGER"),
                 ("last_run_at", "INTEGER"),
                 ("last_status", "TEXT"),
+                ("catch_up_missed", "INTEGER"),
             ],
         ),
         (
@@ -441,10 +442,29 @@ fn schema_columns_match_the_contract() -> Result<(), Box<dyn std::error::Error>>
                 ("metadata_json", "TEXT"),
             ],
         ),
+        (
+            "delegations",
+            &[
+                ("id", "TEXT"),
+                ("parent_session_id", "TEXT"),
+                ("workspace_id", "TEXT"),
+                ("target_agent", "TEXT"),
+                ("agent_name", "TEXT"),
+                ("prompt", "TEXT"),
+                ("status", "TEXT"),
+                ("depth", "INTEGER"),
+                ("percent", "INTEGER"),
+                ("message", "TEXT"),
+                ("result_summary", "TEXT"),
+                ("error", "TEXT"),
+                ("created_at", "INTEGER"),
+                ("updated_at", "INTEGER"),
+            ],
+        ),
     ];
 
     let db = common::memory_db()?;
-    assert_eq!(expected.len(), 13, "13 张关系表 + messages_fts = 14");
+    assert_eq!(expected.len(), 14, "14 张关系表 + messages_fts = 15");
 
     for (table, columns) in expected {
         let actual: Vec<(String, String)> = {

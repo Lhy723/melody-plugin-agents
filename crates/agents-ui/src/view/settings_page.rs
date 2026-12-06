@@ -248,7 +248,7 @@ impl AgentsView {
             value: self.mcp_spec.clone(),
             label: None,
             placeholder: Some(
-                "MCP Server 规格（JSON）：{\"name\":\"...\",\"transport\":\"stdio\"|\"http\"|\"sse\",\"command\"/\"url\":\"...\"}；远程配置会保存，但当前 ACP 仅支持 stdio，暂不注入".to_string(),
+                "MCP Server 规格（JSON）：{\"name\":\"...\",\"transport\":\"stdio\"|\"http\"|\"sse\",\"command\"/\"url\":\"...\"}；stdio 走 command/args，http/sse 走 url（env 当请求头）".to_string(),
             ),
             rows: 4,
         });
@@ -271,7 +271,7 @@ impl AgentsView {
                     }),
                 }];
                 if !server.note.is_empty() {
-                    row.push(badge("暂不注入", ColorToken::Warning));
+                    row.push(badge("配置不完整", ColorToken::Warning));
                 }
                 row.push(ViewNode::Spacer);
                 row.push(small_button(
@@ -392,7 +392,27 @@ impl AgentsView {
                     id: SYNC_LOCAL_SERVER.to_string(),
                     label: "本地接口服务".to_string(),
                     value: self.local_server,
-                    description: Some("仅监听 127.0.0.1，提供 JSON API".to_string()),
+                    description: Some(
+                        "默认只监听 127.0.0.1，提供 JSON API；除 /health 外都要 Bearer token"
+                            .to_string(),
+                    ),
+                },
+                // 服务起来之后把 token 亮出来：伴生 CLI / 浏览器面板要拿它配置。
+                // 没起来时不给一个空框，避免用户以为「复制到了空 token」。
+                ViewNode::Input {
+                    id: SYNC_LOCAL_SERVER_TOKEN.to_string(),
+                    value: if self.local_server_port == 0 {
+                        String::new()
+                    } else {
+                        format!("{} · {}", self.local_server_port, self.local_server_token)
+                    },
+                    label: Some("访问凭据（端口 · token）".to_string()),
+                    placeholder: Some(if self.local_server_port == 0 {
+                        "服务未启动：打开上面的开关后这里会显示 token".to_string()
+                    } else {
+                        "复制给伴生 CLI / 浏览器面板".to_string()
+                    }),
+                    secret: false,
                 },
                 ViewNode::Input {
                     id: SYNC_BACKUP_PATH.to_string(),

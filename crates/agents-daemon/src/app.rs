@@ -18,8 +18,8 @@ use agents_acp::{RpcId, SessionEvent, ToolCall};
 use agents_db::{Session, SessionStatus, Skill, SyncConfig, Workspace};
 use agents_protocol::{LogLevel, PluginFrame, SettingsValues, UiEvent, ViewNode};
 use agents_ui::{
-    option, AgentsView, Effect, PermissionOptionVm, PermissionVm, TokenSummaryVm, UsageToday,
-    ViewUpdate,
+    option, AgentsView, Effect, PermissionOptionVm, PermissionVm, TokenQuery, TokenSummaryVm,
+    UsageToday, ViewUpdate,
 };
 
 use crate::bus::{Msg, ReloadWhat, Services};
@@ -174,6 +174,8 @@ pub struct App {
     message_snapshots: HashMap<String, MessageSnapshot>,
     /// 会话 → 看板卡片上的实时字段。
     board_live: HashMap<String, BoardLive>,
+    /// Token 页当前的筛选与页码（daemon 侧那份：刷新时不必等 UI 回传）。
+    token_query: TokenQuery,
     started: bool,
     /// 终端回放是否已经做过（启动后首次 render 只补一次）。
     terminal_replayed: bool,
@@ -199,6 +201,7 @@ impl App {
             turns: HashMap::new(),
             message_snapshots: HashMap::new(),
             board_live: HashMap::new(),
+            token_query: TokenQuery::default(),
             started: false,
             terminal_replayed: false,
             exit_requested: false,
@@ -617,13 +620,23 @@ impl App {
         let settings = self.settings.clone();
         match tasks.apply_local_server(&settings).await {
             Ok(Some(port)) => {
+                // token 只走这条私有更新交给设置页，不进通知正文 / 日志。
+                let token = tasks.local_server_token().await.unwrap_or_default();
+                self.apply_update(ViewUpdate::LocalServerToken { port, token });
                 self.notify(
                     "success",
                     "本地服务已启动",
-                    format!("监听 127.0.0.1:{port}"),
+                    format!(
+                        "监听 {}:{port}（访问需要 Bearer token，见设置页）",
+                        crate::bridge_server::local_server_bind_label()
+                    ),
                 );
             }
             Ok(None) => {
+                self.apply_update(ViewUpdate::LocalServerToken {
+                    port: 0,
+                    token: String::new(),
+                });
                 self.notify("info", "本地服务已关闭", "监听端口已释放");
             }
             Err(error) => {
@@ -942,24 +955,91 @@ impl App {
     }
 
     pub async fn reload_tokens(&mut self) {
+        let query = self.token_query.clone();
+        self.reload_tokens_with(query).await;
+    }
+
+    /// 按给定查询条件重新聚合 Token 统计（筛选与翻页共用）。
+    ///
+    /// 所有口径（KPI、趋势、按模型、明细）都走同一份 [`agents_db::TokenFilter`]：
+    /// 否则会出现「表头算全量、表格算筛选后」这种自相矛盾的页面。
+    pub async fn reload_tokens_with(&mut self, query: TokenQuery) {
+        self.token_query = query.clone();
         let repos = self.services.repos.clone();
         let now = chrono::Utc::now().timestamp_millis();
-        let from = now - TOKEN_TREND_DAYS * agents_db::DAY_MS;
+        let filter = agents_db::TokenFilter {
+            workspace_id: Some(query.workspace_id.clone()).filter(|v| !v.is_empty()),
+            agent_id: Some(query.agent_id.clone()).filter(|v| !v.is_empty()),
+            model: Some(query.model.clone()).filter(|v| !v.is_empty()),
+            from_ms: query
+                .range_days()
+                .map(|days| now - days * agents_db::DAY_MS),
+            to_ms: None,
+        };
+        let trend_days = query
+            .range_days()
+            .unwrap_or(TOKEN_TREND_DAYS)
+            .min(TOKEN_TREND_DAYS);
+        let from = now - trend_days * agents_db::DAY_MS;
+        let page_size = i64::from(agents_ui::TOKEN_PAGE_SIZE);
+        let page = i64::from(query.page.max(1));
+        let offset = (page - 1) * page_size;
         let loaded = crate::blocking(move || {
-            let totals = repos.tokens.summary().map_err(|error| error.to_string())?;
+            let totals = repos
+                .tokens
+                .summary_filtered(&filter)
+                .map_err(|error| error.to_string())?;
             let days = repos
                 .tokens
-                .summary_by_day(from, now)
+                .summary_by_day_filtered(&filter, from, now)
                 .map_err(|error| error.to_string())?;
             let models = repos
                 .tokens
-                .summary_by_model()
+                .summary_by_model_filtered(&filter)
                 .map_err(|error| error.to_string())?;
-            Ok((totals, days, models))
+            let details = repos
+                .tokens
+                .list_page_filtered(&filter, offset, page_size)
+                .map_err(|error| error.to_string())?;
+            let total_rows = repos
+                .tokens
+                .count_filtered(&filter)
+                .map_err(|error| error.to_string())?;
+            let workspaces = repos
+                .tokens
+                .distinct_workspaces()
+                .map_err(|error| error.to_string())?;
+            let agents = repos
+                .tokens
+                .distinct_agents()
+                .map_err(|error| error.to_string())?;
+            let model_names = repos
+                .tokens
+                .distinct_models()
+                .map_err(|error| error.to_string())?;
+            Ok((
+                totals,
+                days,
+                models,
+                details,
+                total_rows,
+                workspaces,
+                agents,
+                model_names,
+            ))
         })
         .await;
         match loaded {
-            Ok((totals, days, models)) => {
+            Ok((totals, days, models, details, total_rows, workspaces, agents, model_names)) => {
+                let page_size_u32 = agents_ui::TOKEN_PAGE_SIZE.max(1);
+                let total_pages = if total_rows <= 0 {
+                    1
+                } else {
+                    u32::try_from(
+                        (total_rows + i64::from(page_size_u32) - 1) / i64::from(page_size_u32),
+                    )
+                    .unwrap_or(u32::MAX)
+                };
                 let summary = TokenSummaryVm {
                     days: days
                         .iter()
@@ -988,6 +1068,64 @@ impl App {
                     total_cache: (totals.cache_read + totals.cache_write).max(0) as u64,
                     total_cost_usd: totals.estimated_cost_usd,
                     note: unpriced_note(&models),
+                    details: details
+                        .iter()
+                        .map(|row| agents_ui::TokenDetailVm {
+                            date_label: convert::day_label(&agents_db::date_key(row.date)),
+                            agent: row
+                                .agent_id
+                                .clone()
+                                .filter(|value| !value.trim().is_empty())
+                                .unwrap_or_else(|| "（未记录）".to_string()),
+                            model: row
+                                .model
+                                .clone()
+                                .filter(|value| !value.trim().is_empty())
+                                .unwrap_or_else(|| "（未记录）".to_string()),
+                            input_tokens: row.input_tokens.max(0) as u64,
+                            output_tokens: row.output_tokens.max(0) as u64,
+                            cache_tokens: (row.cache_read + row.cache_write).max(0) as u64,
+                            cost_usd: row.estimated_cost_usd,
+                        })
+                        .collect(),
+                    page: agents_ui::TokenPageVm {
+                        page: query.page.max(1).min(total_pages),
+                        page_size: page_size_u32,
+                        total_rows,
+                        total_pages,
+                    },
+                    filter: agents_ui::TokenFilterVm {
+                        workspaces: workspaces
+                            .iter()
+                            .map(|id| agents_ui::ViewSelectOption {
+                                value: id.clone(),
+                                label: self
+                                    .workspaces
+                                    .iter()
+                                    .find(|workspace| &workspace.id == id)
+                                    .map(|workspace| workspace.name.clone())
+                                    .unwrap_or_else(|| id.clone()),
+                            })
+                            .collect(),
+                        agents: agents
+                            .iter()
+                            .map(|id| agents_ui::ViewSelectOption {
+                                value: id.clone(),
+                                label: id.clone(),
+                            })
+                            .collect(),
+                        models: model_names
+                            .iter()
+                            .map(|name| agents_ui::ViewSelectOption {
+                                value: name.clone(),
+                                label: name.clone(),
+                            })
+                            .collect(),
+                        workspace_id: query.workspace_id.clone(),
+                        agent_id: query.agent_id.clone(),
+                        model: query.model.clone(),
+                        range: query.range.clone(),
+                    },
                 };
                 self.apply_update(ViewUpdate::TokenSummary { summary });
             }
@@ -1311,6 +1449,9 @@ impl App {
                 // 列数是结构性变化（Grid 的 columns），整树重发最省心。
                 self.push_view();
             }
+            Msg::LoadTokens { query } => {
+                self.reload_tokens_with(query).await;
+            }
             Msg::AutomationFinished {
                 automation_id,
                 name,
@@ -1459,16 +1600,15 @@ impl App {
             HostFrame::Invoke {
                 request_id,
                 method,
-                caller: _,
-                depth: _,
-                params: _,
+                caller,
+                depth,
+                params,
             } => {
-                // 本插件当前没有声明 `exports`：明确回一条「不支持」，而不是让
-                // 宿主等到超时。
-                self.publish(&PluginFrame::error(
-                    request_id,
-                    format!("本插件未导出能力 `{method}`"),
-                ));
+                // 能力总线调用：真正路由到服务上执行，把结果放进 `response.result`。
+                // 未知方法 / 参数不合法都回 `ok = false` + 中文原因，宿主不会
+                // 等到超时，调用方也能直接展示失败理由。
+                self.handle_invoke(request_id, &method, &caller, depth, params)
+                    .await;
             }
             HostFrame::HostActionResult {
                 request_id,
@@ -1483,6 +1623,34 @@ impl App {
             HostFrame::Unknown { kind, .. } => {
                 eprintln!("melody.agents：忽略未知宿主帧 `{kind}`");
             }
+        }
+    }
+
+    /// 处理一次能力总线调用。
+    ///
+    /// `depth` 是宿主给的调用深度（防环）：超过 1 层说明另一个插件在本插件的
+    /// 能力里又调了一次插件，直接拒绝，避免 A→B→A 的无限环。
+    async fn handle_invoke(
+        &mut self,
+        request_id: u64,
+        method: &str,
+        caller: &str,
+        depth: usize,
+        params: serde_json::Value,
+    ) {
+        if depth > crate::exports::EXPORTED_METHODS.len() + 8 {
+            self.publish(&PluginFrame::error(
+                request_id,
+                format!("能力调用深度超限（第 {depth} 层），疑似环"),
+            ));
+            return;
+        }
+        if !caller.trim().is_empty() {
+            eprintln!("melody.agents：能力调用 `{method}` 来自 `{caller}`");
+        }
+        match crate::exports::invoke(&self.services, method, &params).await {
+            Ok(result) => self.publish(&PluginFrame::ok_with_result(request_id, result)),
+            Err(error) => self.publish(&PluginFrame::error(request_id, error)),
         }
     }
 

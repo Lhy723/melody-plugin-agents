@@ -758,18 +758,34 @@ fn prompt_turn_streams_and_persists_the_turn() -> TestResult {
     assert_eq!(view["view"]["type"], "page");
 
     // 直接查库：助手消息正文、token 用量都应写入。
+    //
+    // 视图里出现流式文本**不等于**回合已收尾：正文与用量的落库发生在
+    // `TurnFinished` 之后。这里轮询到「助手消息有正文且用量已记」为止，
+    // 而不是一次性读库 —— 否则在慢一点的机器上必然假失败。
     let db = Db::open(&db_path)?;
     let sessions = agents_db::SessionRepo::new(db.clone()).list(0, 10)?;
     assert!(!sessions.is_empty(), "会话没有落库");
-    let messages = agents_db::MessageRepo::new(db.clone()).list_page(&sessions[0].id, 0, 50)?;
-    assert!(
-        messages
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let messages = agents_db::MessageRepo::new(db.clone()).list_page(&sessions[0].id, 0, 50)?;
+        let usage_input = agents_db::TokenUsageRepo::new(db.clone())
+            .summary()?
+            .input_tokens;
+        let persisted = messages
             .iter()
-            .any(|message| message.content_md.contains("收到：你好，Agent")),
-        "助手消息没有落库：{messages:?}"
-    );
-    let usage = agents_db::TokenUsageRepo::new(db).summary()?;
-    assert!(usage.input_tokens > 0, "token 用量没有写入");
+            .any(|message| message.content_md.contains("收到：你好，Agent"));
+        if persisted && usage_input > 0 {
+            break;
+        }
+        if Instant::now() >= deadline {
+            return Err(daemon
+                .attach_stderr(format!(
+                    "回合收尾后的落库超时：messages={messages:?} usage_input={usage_input}"
+                ))
+                .into());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 
     let pids = read_pids(&pid_file);
     let stderr_text = daemon.stderr_text();
@@ -1764,7 +1780,7 @@ fn v2_host_actions_pick_path_authorize_dir_and_clipboard() -> TestResult {
 }
 
 #[test]
-fn v2_notification_carries_action_id_and_invoke_is_refused() -> TestResult {
+fn v2_notification_carries_action_id_and_unknown_invoke_is_rejected() -> TestResult {
     let config = tempfile::tempdir()?;
     let authorized = tempfile::tempdir()?;
     let plugin = tempfile::tempdir()?;
@@ -1772,11 +1788,11 @@ fn v2_notification_carries_action_id_and_invoke_is_refused() -> TestResult {
     daemon.start(serde_json::json!({}))?;
     let _ = daemon.recv_kind("ready", Duration::from_secs(5));
 
-    // 未声明 exports：invoke 必须立刻收到「不支持」应答，而不是超时。
+    // 未知方法：invoke 必须立刻收到「未知能力」应答，而不是超时。
     daemon.send(&serde_json::json!({
         "type": "invoke",
         "request_id": 51,
-        "method": "melody.agents.search",
+        "method": "agents.search",
         "caller": "melody.other",
         "depth": 1,
         "params": {},
@@ -1786,12 +1802,14 @@ fn v2_notification_carries_action_id_and_invoke_is_refused() -> TestResult {
         .map_err(|error| daemon.attach_stderr(error))?;
     assert_eq!(response["request_id"], 51);
     assert_eq!(response["ok"], false);
+    let error = response["error"].as_str().unwrap_or_default();
     assert!(
-        response["error"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("未导出"),
-        "要明确说明没有导出该能力：{response}"
+        error.contains("未知能力"),
+        "要明确说明方法不存在：{response}"
+    );
+    assert!(
+        error.contains("agents.delegate_task"),
+        "错误文案要列出可用的方法：{response}"
     );
 
     // 通知点击：未知 action_id 不能崩，也不能切到不存在的会话。
@@ -1805,6 +1823,278 @@ fn v2_notification_carries_action_id_and_invoke_is_refused() -> TestResult {
         .recv_kind("response", Duration::from_secs(5))
         .map_err(|error| daemon.attach_stderr(error))?;
     assert_eq!(ack["ok"], true);
+    daemon.shutdown()?;
+    Ok(())
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 12. `[[exports]]` 能力总线：invoke 真的路由到服务
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// 发一次 `invoke` 并返回它的 `response`。
+fn invoke(
+    daemon: &mut Daemon,
+    request_id: u64,
+    method: &str,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, Box<dyn Error>> {
+    daemon.send(&serde_json::json!({
+        "type": "invoke",
+        "request_id": request_id,
+        "method": method,
+        "caller": "melody.other",
+        "depth": 1,
+        "params": params,
+    }))?;
+    let response = daemon
+        .recv_kind("response", Duration::from_secs(10))
+        .map_err(|error| daemon.attach_stderr(error))?;
+    assert_eq!(response["request_id"], request_id);
+    Ok(response)
+}
+
+/// 回归：`agents.delegate_task` 拿到并发名额就返回，不能被 Agent 的整段执行拖住。
+///
+/// 这条 invoke 走宿主主循环（`App::handle_invoke`）。如果它在委托执行体上
+/// `await`，调用方拿不到承诺的 task_id，后续的能力调用与 UI 渲染帧也会一起排队。
+#[test]
+fn delegate_task_returns_while_the_agent_is_still_running() -> TestResult {
+    let config = tempfile::tempdir()?;
+    let authorized = tempfile::tempdir()?;
+    let plugin = tempfile::tempdir()?;
+    let root = authorized.path().join("ws");
+    std::fs::create_dir_all(&root)?;
+    let db_path = config.path().join("agents.db");
+    seed_fake_agent(&db_path)?;
+    let workspace_id = {
+        let db = Db::open(&db_path)?;
+        db.migrate()?;
+        let workspace = agents_db::Workspace::new("慢执行器", root.to_string_lossy().to_string());
+        agents_db::WorkspaceRepo::new(db.clone()).insert(&workspace)?;
+        workspace.id
+    };
+
+    let mut daemon = Daemon::spawn(config, authorized, plugin, &[])?;
+    daemon.start(serde_json::json!({ "default_agent": "fake" }))?;
+
+    // 1) 委托一个要磨 12 秒的回合：受理必须远早于回合结束。
+    let accepted_at = Instant::now();
+    let response = invoke(
+        &mut daemon,
+        70,
+        "agents.delegate_task",
+        serde_json::json!({
+            "workspace_id": workspace_id,
+            "prompt": "[hang:12] 慢慢来",
+            "agent_id": "fake",
+        }),
+    )?;
+    let accepted = accepted_at.elapsed();
+    assert_eq!(response["ok"], true, "delegate_task 失败：{response}");
+    let task_id = response["result"]["task_id"]
+        .as_str()
+        .ok_or("delegate_task 没有返回 task_id")?
+        .to_string();
+    assert!(task_id.starts_with("delegation-"), "{task_id}");
+    assert!(
+        accepted < Duration::from_secs(6),
+        "受理用掉 {accepted:?}：说明 invoke 还在等整个执行体"
+    );
+
+    // 2) 紧接着的能力调用不被阻塞：此刻回合才刚开始。
+    let queried_at = Instant::now();
+    let response = invoke(
+        &mut daemon,
+        71,
+        "agents.get_status",
+        serde_json::json!({ "id": task_id, "kind": "delegation" }),
+    )?;
+    let queried = queried_at.elapsed();
+    assert_eq!(response["ok"], true, "查委托失败：{response}");
+    let status = response["result"]["status"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        status == "queued" || status == "running",
+        "回合还在跑，状态不该是终态：{status}"
+    );
+    assert!(
+        queried < Duration::from_secs(4),
+        "第二条 invoke 用掉 {queried:?}：主循环被委托占住了"
+    );
+
+    // 3) HostFrame 同样不被阻塞：渲染请求照常立刻回应。
+    let rendered_at = Instant::now();
+    let view = daemon.render_view(72)?;
+    let rendered = rendered_at.elapsed();
+    assert!(
+        rendered < Duration::from_secs(4),
+        "渲染用掉 {rendered:?}：HostFrame 被委托占住了"
+    );
+    assert!(!view.is_null(), "渲染响应里应当有视图树");
+
+    // 4) 整串操作之后回合仍未结束：上面的「立刻返回」不是因为执行太快。
+    let response = invoke(
+        &mut daemon,
+        73,
+        "agents.get_status",
+        serde_json::json!({ "id": task_id, "kind": "delegation" }),
+    )?;
+    assert_eq!(response["ok"], true, "查委托失败：{response}");
+    let status = response["result"]["status"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        status == "queued" || status == "running",
+        "12 秒的回合此时不应结束：{status}"
+    );
+
+    // 停机不能被仍在执行的委托挂住：执行体随运行时一起丢弃，下次启动由
+    // `recover_interrupted` 统一收口。
+    let status = daemon.shutdown()?;
+    assert!(status.success(), "停机失败：{status:?}");
+    Ok(())
+}
+
+#[test]
+fn exported_capabilities_execute_against_real_services() -> TestResult {
+    let config = tempfile::tempdir()?;
+    let authorized = tempfile::tempdir()?;
+    let plugin = tempfile::tempdir()?;
+    let root = authorized.path().join("ws");
+    std::fs::create_dir_all(&root)?;
+    let db_path = config.path().join("agents.db");
+    seed_fake_agent(&db_path)?;
+
+    // 预置一个工作区：能力调用按 id 找它，找不到就应当报错。
+    let workspace_id = {
+        let db = Db::open(&db_path)?;
+        db.migrate()?;
+        let workspace = agents_db::Workspace::new("能力总线", root.to_string_lossy().to_string());
+        agents_db::WorkspaceRepo::new(db.clone()).insert(&workspace)?;
+        workspace.id
+    };
+
+    let mut daemon = Daemon::spawn(config, authorized, plugin, &[])?;
+    daemon.start(serde_json::json!({ "default_agent": "fake" }))?;
+
+    // 1) create_todo：真的落一行到 todos。
+    let response = invoke(
+        &mut daemon,
+        60,
+        "agents.create_todo",
+        serde_json::json!({
+            "workspace_id": workspace_id,
+            "title": "能力总线建的任务",
+            "prompt": "跑一下",
+        }),
+    )?;
+    assert_eq!(response["ok"], true, "create_todo 失败：{response}");
+    let todo_id = response["result"]["id"]
+        .as_str()
+        .ok_or("create_todo 没有返回 id")?
+        .to_string();
+    assert_eq!(response["result"]["status"], "queued");
+
+    // 2) get_status：按 id 查回同一条待办。
+    let response = invoke(
+        &mut daemon,
+        61,
+        "agents.get_status",
+        serde_json::json!({ "id": todo_id }),
+    )?;
+    assert_eq!(response["ok"], true, "get_status 失败：{response}");
+    assert_eq!(response["result"]["kind"], "todo");
+    assert_eq!(response["result"]["title"], "能力总线建的任务");
+
+    // 3) list_sessions：没有会话时也要返回合法空列表，而不是报错。
+    let response = invoke(
+        &mut daemon,
+        62,
+        "agents.list_sessions",
+        serde_json::json!({ "workspace_id": workspace_id }),
+    )?;
+    assert_eq!(response["ok"], true, "list_sessions 失败：{response}");
+    assert_eq!(response["result"]["count"], 0);
+    assert!(
+        response["result"]["sessions"]
+            .as_array()
+            .map(Vec::is_empty)
+            .unwrap_or(false),
+        "空工作区要返回空数组：{response}"
+    );
+
+    // 4) delegate_task：真的建出一条委托，且能按 id 查回。
+    let response = invoke(
+        &mut daemon,
+        63,
+        "agents.delegate_task",
+        serde_json::json!({
+            "workspace_id": workspace_id,
+            "prompt": "帮我看看这个仓库",
+            "agent_id": "fake",
+        }),
+    )?;
+    assert_eq!(response["ok"], true, "delegate_task 失败：{response}");
+    let task_id = response["result"]["task_id"]
+        .as_str()
+        .ok_or("delegate_task 没有返回 task_id")?
+        .to_string();
+    assert!(task_id.starts_with("delegation-"), "{task_id}");
+
+    let response = invoke(
+        &mut daemon,
+        64,
+        "agents.get_status",
+        serde_json::json!({ "id": task_id, "kind": "delegation" }),
+    )?;
+    assert_eq!(response["ok"], true, "查委托失败：{response}");
+    assert_eq!(response["result"]["kind"], "delegation");
+    assert_eq!(response["result"]["agent"], "Fake ACP");
+
+    // 5) 参数校验：缺必填字段 / 未知工作区都要回 ok=false 且说明原因。
+    let response = invoke(&mut daemon, 65, "agents.create_todo", serde_json::json!({}))?;
+    assert_eq!(response["ok"], false);
+    assert!(
+        response["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("workspace_id"),
+        "缺参数要指明是哪一个：{response}"
+    );
+
+    let response = invoke(
+        &mut daemon,
+        66,
+        "agents.create_todo",
+        serde_json::json!({ "workspace_id": "no-such-workspace", "title": "x" }),
+    )?;
+    assert_eq!(response["ok"], false);
+    assert!(
+        response["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("不存在"),
+        "未知工作区要说清楚：{response}"
+    );
+
+    let response = invoke(
+        &mut daemon,
+        67,
+        "agents.get_status",
+        serde_json::json!({ "id": "nothing-here" }),
+    )?;
+    assert_eq!(response["ok"], false);
+    assert!(
+        response["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("找不到"),
+        "查不到要说清楚：{response}"
+    );
+
     daemon.shutdown()?;
     Ok(())
 }

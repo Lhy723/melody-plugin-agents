@@ -1,0 +1,11 @@
+# 构建上下文只留源码与清单：target/ 是几 GB 的本机构建产物，
+# .git/ 与编辑器目录对镜像毫无用处。
+target/
+.git/
+.gitignore
+.idea/
+.vscode/
+**/*.rs.bk
+**/.DS_Store
+data/
+*.log

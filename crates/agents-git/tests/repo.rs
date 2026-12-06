@@ -5,6 +5,9 @@ mod common;
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
+// 超时测试只在 unix 跑（见 `real_runner_enforces_the_timeout` 的说明），
+// Windows 上这个导入会是未使用的。
+#[cfg(unix)]
 use std::time::Duration;
 
 use agents_git::{CommandInvocation, CommandRunner, GitErrorKind, GitRepo, RealCommandRunner};
