@@ -10,10 +10,14 @@ use agents_protocol::{
     ViewNode,
 };
 
+use super::delegations::delegation_tone;
 use super::*;
 
 /// 单条消息最多展开多少张工具卡（其余折叠成一行说明）。
 const MAX_TOOL_CARDS: usize = 6;
+
+/// 主对话流里最多挂几张委托进度卡（再多会挤掉消息区）。
+const MAX_CONVERSATION_DELEGATIONS: usize = 4;
 
 impl AgentsView {
     /// 对话页根节点。
@@ -36,6 +40,9 @@ impl AgentsView {
             children.push(hstack(bar));
         }
         children.push(self.build_message_area());
+        // 本会话派出去的子任务直接以进度卡形式挂在对话流里：用户不必切到
+        // 「委托」页才知道「我刚派出去的那个跑得怎么样」。
+        children.push(self.build_delegation_cards());
         children.push(self.build_approval_panel());
         children.push(self.build_delegation_bar());
         children.push(self.build_composer());
@@ -131,6 +138,138 @@ impl AgentsView {
         }
     }
 
+    /// 主对话流里的委托进度卡（只含本会话派出去的子任务）。
+    ///
+    /// 与「委托」页的分工：这里只放**本会话**的、且还在进行中或刚结束的
+    /// 那几条（最多 [`MAX_CONVERSATION_DELEGATIONS`] 条），全局总览仍在委托页。
+    /// 没有可展示的委托时返回 `Spacer`，不占垂直空间。
+    pub(crate) fn build_delegation_cards(&self) -> ViewNode {
+        let Some(session_id) = self.active_session.as_deref() else {
+            return ViewNode::Spacer;
+        };
+        let cards: Vec<ViewNode> = self
+            .delegations
+            .iter()
+            .filter(|delegation| delegation.parent_session_id.as_deref() == Some(session_id))
+            .take(MAX_CONVERSATION_DELEGATIONS)
+            .map(|delegation| self.build_conversation_delegation_card(delegation))
+            .collect();
+        if cards.is_empty() {
+            return ViewNode::Spacer;
+        }
+        let header = hstack(vec![
+            text("本会话的子任务"),
+            ViewNode::Spacer,
+            muted_text(format!("{} 个", cards.len())),
+        ]);
+        let mut children = vec![header];
+        children.extend(cards);
+        ViewNode::Box {
+            context_menu: Vec::new(),
+            id: Some(CONV_DELEGATION_CARDS.to_string()),
+            padding: Spacing::Sm,
+            radius: RadiusToken::Sm,
+            background: Some(ColorToken::Surface),
+            border: Some(ColorToken::Border),
+            max_width: None,
+            clickable: false,
+            child: Box::new(vstack_gap(Spacing::Xs, children)),
+        }
+    }
+
+    /// 一张嵌在对话流里的委托卡：状态徽章 + 目标 Agent + 摘要 + 操作按钮。
+    fn build_conversation_delegation_card(&self, delegation: &DelegationVm) -> ViewNode {
+        let queued = delegation.queue_position;
+        let percent = if queued.is_some() {
+            0
+        } else {
+            delegation.percent.min(100)
+        };
+        let status_text = match queued {
+            Some(position) => format!("排队中 #{position}"),
+            None => status_label(&delegation.status),
+        };
+        let steer = self
+            .delegation_steer
+            .get(&delegation.task_id)
+            .cloned()
+            .unwrap_or_default();
+        let mut head = vec![
+            badge(status_text, delegation_tone(&delegation.status)),
+            ViewNode::Text {
+                id: None,
+                content: crate::text::truncate_chars(&delegation.agent, 40),
+                style: TextStyle {
+                    size: TextSize::Sm,
+                    weight: TextWeight::Medium,
+                    ..TextStyle::default()
+                },
+            },
+        ];
+        if delegation.depth > 0 {
+            head.push(badge(
+                format!("深度 {}", delegation.depth),
+                ColorToken::Muted,
+            ));
+        }
+        head.push(ViewNode::Spacer);
+        head.push(muted_text(format!("{percent}%")));
+
+        let live = delegation.status.trim() != "done"
+            && delegation.status.trim() != "failed"
+            && delegation.status.trim() != "cancelled"
+            && delegation.status.trim() != "interrupted";
+        let mut actions = vec![ViewNode::Spacer];
+        if live {
+            actions.push(ViewNode::Input {
+                id: task_scoped(CONV_DELEGATION_CARD_STEER_PREFIX, &delegation.task_id),
+                value: steer,
+                label: None,
+                placeholder: Some("追加引导".to_string()),
+                secret: false,
+            });
+            actions.push(small_button(
+                &task_scoped(CONV_DELEGATION_CARD_STEER_SEND_PREFIX, &delegation.task_id),
+                "引导",
+                Some("hand"),
+            ));
+            actions.push(small_button(
+                &task_scoped(CONV_DELEGATION_CARD_CANCEL_PREFIX, &delegation.task_id),
+                "取消",
+                Some("x"),
+            ));
+        } else {
+            actions.push(muted_text("已结束"));
+        }
+
+        ViewNode::Box {
+            context_menu: Vec::new(),
+            id: Some(task_scoped(
+                CONV_DELEGATION_CARD_PREFIX,
+                &delegation.task_id,
+            )),
+            padding: Spacing::Xs,
+            radius: RadiusToken::Sm,
+            background: None,
+            border: Some(ColorToken::Border),
+            max_width: None,
+            clickable: false,
+            child: Box::new(vstack_gap(
+                Spacing::Xs,
+                vec![
+                    hstack_wrap(head),
+                    ViewNode::Progress {
+                        value: f32::from(percent) / 100.0,
+                        label: Some(crate::text::format_percent(f32::from(percent) / 100.0)),
+                    },
+                    muted_text(crate::text::truncate_chars(&delegation.prompt, 100)),
+                    muted_text(crate::text::truncate_chars(&delegation.message, 120)),
+                    hstack_wrap(actions),
+                ],
+            )),
+        }
+    }
+
     /// 当前会话是否还有更早的消息。
     pub(crate) fn active_session_has_more(&self) -> bool {
         self.active_session
@@ -184,11 +323,13 @@ impl AgentsView {
                         ColorToken::Warning
                     },
                 ));
+                // 导入会话的续接有两种：源 Agent 原生 id 还在 → 直接 `session/load`
+                // 原地接上；否则只能把库内历史压成种子（「装作还记得」）。
                 header.push(badge(
                     if session.resumable {
-                        "可续接"
+                        "可原地续接"
                     } else {
-                        "发送将开启新会话"
+                        "续接将用历史种子"
                     },
                     if session.resumable {
                         ColorToken::Success

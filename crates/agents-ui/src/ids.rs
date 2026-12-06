@@ -281,6 +281,16 @@ pub(crate) const CONV_DELEGATION_STEER: &str = "conv-delegation-steer";
 pub(crate) const CONV_DELEGATION_STEER_SEND: &str = "conv-delegation-steer-send";
 /// 对话页：委托条上的取消。
 pub(crate) const CONV_DELEGATION_CANCEL: &str = "conv-delegation-cancel";
+/// 对话页：嵌进主对话流的委托进度卡容器。
+pub(crate) const CONV_DELEGATION_CARDS: &str = "conv-delegation-cards";
+/// 对话页：进度卡容器前缀（`conv-delegation-card-<task_id>`）。
+pub(crate) const CONV_DELEGATION_CARD_PREFIX: &str = "conv-delegation-card-";
+/// 对话页：进度卡上的引导输入前缀。
+pub(crate) const CONV_DELEGATION_CARD_STEER_PREFIX: &str = "conv-delegation-card-steer-";
+/// 对话页：进度卡上的引导发送前缀。
+pub(crate) const CONV_DELEGATION_CARD_STEER_SEND_PREFIX: &str = "conv-delegation-card-steer-send-";
+/// 对话页：进度卡上的取消前缀。
+pub(crate) const CONV_DELEGATION_CARD_CANCEL_PREFIX: &str = "conv-delegation-card-cancel-";
 
 /// 底部终端：当前 pane 的运行状态容器。
 pub(crate) const TERMINAL_STATUS: &str = "terminal-status";
@@ -330,6 +340,8 @@ pub(crate) const AUTOMATIONS_PROMPT: &str = "automations-prompt";
 pub(crate) const AUTOMATIONS_WORKSPACE: &str = "automations-workspace";
 /// 模态：启用开关。
 pub(crate) const AUTOMATIONS_ENABLED: &str = "automations-enabled";
+/// 模态：离线漏跑补跑开关。
+pub(crate) const AUTOMATIONS_CATCH_UP: &str = "automations-catch-up";
 /// 模态：保存。
 pub(crate) const AUTOMATIONS_CONFIRM: &str = "automations-confirm";
 /// 模态：取消。
@@ -539,6 +551,18 @@ pub(crate) const TOKENS_BODY: &str = "tokens-body";
 pub(crate) const TOKENS_TREND: &str = "tokens-trend";
 /// 统计页：热力图。
 pub(crate) const TOKENS_HEATMAP: &str = "tokens-heatmap";
+/// 统计页：工作区筛选。
+pub(crate) const TOKENS_FILTER_WORKSPACE: &str = "tokens-filter-workspace";
+/// 统计页：Agent 筛选。
+pub(crate) const TOKENS_FILTER_AGENT: &str = "tokens-filter-agent";
+/// 统计页：模型筛选。
+pub(crate) const TOKENS_FILTER_MODEL: &str = "tokens-filter-model";
+/// 统计页：时间范围筛选。
+pub(crate) const TOKENS_FILTER_RANGE: &str = "tokens-filter-range";
+/// 统计页：明细上一页。
+pub(crate) const TOKENS_PREV: &str = "tokens-prev";
+/// 统计页：明细下一页。
+pub(crate) const TOKENS_NEXT: &str = "tokens-next";
 
 /// 设置：标签页。
 pub(crate) const SETTINGS_TABS: &str = "settings-tabs";
@@ -598,6 +622,8 @@ pub(crate) const MCP_ROLLBACK_CONFIRM: &str = "mcp-backup-rollback-confirm";
 pub(crate) const MCP_ROLLBACK_CANCEL: &str = "mcp-backup-rollback-cancel";
 /// 设置：本地服务开关。
 pub(crate) const SYNC_LOCAL_SERVER: &str = "sync-local-server";
+/// 设置：本地服务 token 复制按钮。
+pub(crate) const SYNC_LOCAL_SERVER_TOKEN: &str = "sync-local-server-token";
 /// 设置：备份目录。
 pub(crate) const SYNC_BACKUP_PATH: &str = "sync-backup-path";
 /// 设置：立即备份。
@@ -713,8 +739,40 @@ pub(crate) const BROWSER_SHOT_IMAGE: &str = "browser-shot-image";
 pub(crate) const SIDEBAR_PICK_WORKSPACE: &str = "sidebar-pick-workspace";
 /// 预览页：用宿主原生选择器挑文件。
 pub(crate) const OFFICE_PICK: &str = "office-pick";
+/// 预览页：打开「新建 Office 文档」模态。
+pub(crate) const OFFICE_NEW: &str = "office-new";
+/// 新建模态：容器。
+pub(crate) const MODAL_OFFICE_NEW: &str = "modal-office-new";
+/// 新建模态：保存路径。
+pub(crate) const OFFICE_NEW_PATH: &str = "office-new-path";
+/// 新建模态：文档类型（docx / xlsx / pptx）。
+pub(crate) const OFFICE_NEW_KIND: &str = "office-new-kind";
+/// 新建模态：标题。
+pub(crate) const OFFICE_NEW_TITLE: &str = "office-new-title";
+/// 新建模态：正文（段落 / CSV / 幻灯片）。
+pub(crate) const OFFICE_NEW_BODY: &str = "office-new-body";
+/// 新建模态：创建按钮。
+pub(crate) const OFFICE_NEW_CREATE: &str = "office-new-create";
+/// 新建模态：取消按钮。
+pub(crate) const OFFICE_NEW_CANCEL: &str = "office-new-cancel";
+/// 预览页：编辑区容器。
+pub(crate) const OFFICE_EDITOR: &str = "office-editor";
+/// 预览页：编辑模式（追加 / 替换 / 写单元格 / 改页）。
+pub(crate) const OFFICE_EDIT_MODE: &str = "office-edit-mode";
+/// 预览页：编辑正文。
+pub(crate) const OFFICE_EDIT_BODY: &str = "office-edit-body";
+/// 预览页：应用编辑。
+pub(crate) const OFFICE_EDIT_APPLY: &str = "office-edit-apply";
 /// 新建工作区模态：用宿主原生选择器挑根目录。
 pub(crate) const WORKSPACE_PICK: &str = "workspace-pick";
+
+/// 按任务 id 生成 id（`prefix` 自带结尾连字符）。
+///
+/// 委托卡按 **task_id** 而不是列表下标寻址：委托列表会随新任务插入而整体
+/// 前移，用下标会让「点了 A 的取消，取消了 B」。
+pub(crate) fn task_scoped(prefix: &str, task_id: &str) -> String {
+    format!("{prefix}{}", sanitize_segment(task_id))
+}
 
 /// 按序号生成 id（`prefix` 自带结尾连字符）。
 pub(crate) fn indexed(prefix: &str, index: usize) -> String {

@@ -651,6 +651,168 @@ pub struct ModelUsageVm {
     pub cost_usd: f64,
 }
 
+/// Token 筛选里「全部」的占位值。
+///
+/// 宿主拒绝空 `value` 的选项，所以下拉里不能用空串表示「不限」；查询条件里
+/// 仍然是空串，两者在视图层转换。
+pub const TOKEN_FILTER_ALL: &str = "__all__";
+
+/// Token 明细表每页条数。
+///
+/// daemon 的分页查询与 UI 的「共 N 页」都用它：两边各写一个数字迟早会不一致
+/// （界面显示 50 条、SQL 只取 20 条）。
+pub const TOKEN_PAGE_SIZE: u32 = 50;
+
+/// 一条用量明细（Token 页的表格行）。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TokenDetailVm {
+    /// 日期展示文案（`MM-DD`）。
+    #[serde(default)]
+    pub date_label: String,
+    /// Agent 展示名（未知时回落到 id）。
+    #[serde(default)]
+    pub agent: String,
+    /// 模型名。
+    #[serde(default)]
+    pub model: String,
+    /// 输入 token。
+    #[serde(default)]
+    pub input_tokens: u64,
+    /// 输出 token。
+    #[serde(default)]
+    pub output_tokens: u64,
+    /// 缓存 token。
+    #[serde(default)]
+    pub cache_tokens: u64,
+    /// 成本（美元）。
+    #[serde(default)]
+    pub cost_usd: f64,
+}
+
+/// Token 页当前的查询条件（筛选 + 页码）。
+///
+/// UI 保存它、daemon 读它：两边用同一个类型，避免「界面选了 30 天、SQL 还在按
+/// 全部时间算」这种口径漂移。空串一律表示「不限」。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenQuery {
+    /// 工作区 id（空 = 全部）。
+    pub workspace_id: String,
+    /// Agent id（空 = 全部）。
+    pub agent_id: String,
+    /// 模型名（空 = 全部）。
+    pub model: String,
+    /// 时间范围（`7d` / `30d` / `90d` / `all`）。
+    pub range: String,
+    /// 当前页（1 起）。
+    pub page: u32,
+}
+
+impl Default for TokenQuery {
+    fn default() -> Self {
+        Self {
+            workspace_id: String::new(),
+            agent_id: String::new(),
+            model: String::new(),
+            range: "30d".to_string(),
+            page: 1,
+        }
+    }
+}
+
+impl TokenQuery {
+    /// 时间范围对应的天数（`all` 返回 `None` = 不限）。
+    pub fn range_days(&self) -> Option<i64> {
+        match self.range.trim() {
+            "7d" => Some(7),
+            "30d" => Some(30),
+            "90d" => Some(90),
+            _ => None,
+        }
+    }
+
+    /// 时间范围的中文标签。
+    pub fn range_label(&self) -> &'static str {
+        match self.range.trim() {
+            "7d" => "近 7 天",
+            "90d" => "近 90 天",
+            "all" => "全部",
+            _ => "近 30 天",
+        }
+    }
+
+    /// 改筛选条件时把页码拉回第 1 页（否则会停在一个已经不存在的页上）。
+    pub fn with_page(&self, page: u32) -> Self {
+        Self {
+            page: page.max(1),
+            ..self.clone()
+        }
+    }
+
+    /// 把下拉里选到的原始值转成查询条件值（`__all__` → 空串）。
+    pub fn normalize_selection(value: &str) -> String {
+        if value == TOKEN_FILTER_ALL {
+            String::new()
+        } else {
+            value.to_string()
+        }
+    }
+
+    /// 把查询条件值转成下拉能显示的值（空串 → `__all__`）。
+    pub fn selection_value(value: &str) -> &str {
+        if value.is_empty() {
+            TOKEN_FILTER_ALL
+        } else {
+            value
+        }
+    }
+}
+
+/// 明细表的分页状态（1 起）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenPageVm {
+    /// 当前页（1 起）。
+    #[serde(default)]
+    pub page: u32,
+    /// 每页条数。
+    #[serde(default)]
+    pub page_size: u32,
+    /// 命中总条数。
+    #[serde(default)]
+    pub total_rows: i64,
+    /// 总页数（`total_rows == 0` 时为 1，界面显示「第 1 / 1 页」）。
+    #[serde(default)]
+    pub total_pages: u32,
+}
+
+/// Token 页的筛选候选值与当前选中值。
+///
+/// 候选值由 daemon 从真实数据里 `DISTINCT` 出来：写死一份 Agent / 模型清单
+/// 会在用户装了自定义 Agent 后立刻对不上。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenFilterVm {
+    /// 工作区候选。
+    #[serde(default)]
+    pub workspaces: Vec<ViewSelectOption>,
+    /// Agent 候选。
+    #[serde(default)]
+    pub agents: Vec<ViewSelectOption>,
+    /// 模型候选。
+    #[serde(default)]
+    pub models: Vec<ViewSelectOption>,
+    /// 当前选中的工作区（空串 = 全部）。
+    #[serde(default)]
+    pub workspace_id: String,
+    /// 当前选中的 Agent（空串 = 全部）。
+    #[serde(default)]
+    pub agent_id: String,
+    /// 当前选中的模型（空串 = 全部）。
+    #[serde(default)]
+    pub model: String,
+    /// 当前选中的时间范围（`7d` / `30d` / `90d` / `all`）。
+    #[serde(default)]
+    pub range: String,
+}
+
 /// Token 统计快照。
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TokenSummaryVm {
@@ -678,6 +840,15 @@ pub struct TokenSummaryVm {
     /// 那既可能是真的用了免费模型，也可能是压根没有价格表。
     #[serde(default)]
     pub note: String,
+    /// 明细行（当前筛选 + 当前页）。
+    #[serde(default)]
+    pub details: Vec<TokenDetailVm>,
+    /// 明细分页状态。
+    #[serde(default)]
+    pub page: TokenPageVm,
+    /// 筛选候选值与当前选中值。
+    #[serde(default)]
+    pub filter: TokenFilterVm,
 }
 
 /// 今日用量（侧栏卡片）。
@@ -724,7 +895,7 @@ pub struct McpServerVm {
     /// 是否启用。
     #[serde(default)]
     pub enabled: bool,
-    /// 注入说明（非 stdio 时明确标注「当前 ACP 仅支持 stdio，暂不注入」）。
+    /// 注入说明（空串 = 配置完整可注入；否则说明缺了什么字段）。
     #[serde(default)]
     pub note: String,
 }
@@ -758,6 +929,9 @@ pub struct AutomationVm {
     /// 同一段提示词，产物会互相覆盖。
     #[serde(default)]
     pub running: bool,
+    /// 离线漏跑时是否在启动后补跑一次（默认 false：只写 `skipped` 审计记录）。
+    #[serde(default)]
+    pub catch_up_missed: bool,
 }
 
 /// 一个打开的文件标签。
@@ -1091,6 +1265,11 @@ pub struct DelegationVm {
     /// 超出并发上限时的排队位次（1 起步；`None` 表示没在排队）。
     #[serde(default)]
     pub queue_position: Option<u32>,
+    /// 发起委托的会话（`None` = 桥接入口直发或历史记录缺父会话）。
+    ///
+    /// 对话页按它筛出「本会话派出去的子任务」，把进度卡嵌进主对话流。
+    #[serde(default)]
+    pub parent_session_id: Option<String>,
 }
 
 /// 把 daemon 送来的英文状态词翻成中文。

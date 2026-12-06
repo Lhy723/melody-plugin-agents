@@ -22,7 +22,7 @@ use agents_acp::{
     AcpClient, AgentPreset, AuthorizedDirs, PermissionPolicy, PromptPart, SessionConfig,
     SessionEvent, SteerOutcome,
 };
-use agents_db::{Message, MessageRole, Session};
+use agents_db::{Delegation, DelegationRepo, Message, MessageRole, Session};
 use agents_ui::DelegationVm;
 
 use crate::bus::{Msg, ReloadWhat, Services};
@@ -51,6 +51,10 @@ pub struct Record {
     pub status: String,
     /// 嵌套深度（UI 直发的委托恒为 0；桥接入口的深度由 `TaskService` 计算）。
     pub depth: u8,
+    /// 发起委托的会话（UI 直发时有值；桥接入口直发时为 `None`）。
+    pub parent_session_id: Option<String>,
+    /// 目标工作区（落库用；执行体本身用 `QueuedTask` 里那份）。
+    pub workspace_id: Option<String>,
     /// 取消标记（与 `TaskService` 共享）。
     pub cancel: Arc<AtomicBool>,
     /// ACP 客户端槽位（与 `TaskService` 共享）。
@@ -70,11 +74,41 @@ impl Record {
             status: self.status.clone(),
             depth: self.depth,
             queue_position,
+            parent_session_id: self.parent_session_id.clone(),
         }
     }
 
     fn terminal(&self) -> bool {
-        matches!(self.status.as_str(), "done" | "failed" | "cancelled")
+        matches!(
+            self.status.as_str(),
+            "done" | "failed" | "cancelled" | "interrupted"
+        )
+    }
+
+    /// 内存记录 → 落库行。
+    ///
+    /// 成功时 `message` 同时是结果摘要；失败 / 取消时它同时是错误原因。两个
+    /// 列分开存，是因为 UI 的进度卡要把「它说了什么」与「为什么没跑成」分开
+    /// 展示，而内存表只留得下一条最新回执。
+    fn to_row(&self) -> Delegation {
+        let done = self.status == "done";
+        Delegation {
+            id: self.task_id.clone(),
+            parent_session_id: self.parent_session_id.clone(),
+            workspace_id: self.workspace_id.clone(),
+            target_agent: self.agent_id.clone(),
+            agent_name: self.agent.clone(),
+            prompt: self.prompt.clone(),
+            status: self.status.clone(),
+            depth: i64::from(self.depth),
+            percent: i64::from(self.percent),
+            message: Some(self.message.clone()).filter(|text| !text.is_empty()),
+            result_summary: Some(self.message.clone()).filter(|text| done && !text.is_empty()),
+            error: Some(self.message.clone())
+                .filter(|text| !done && !text.is_empty() && self.terminal()),
+            created_at: self.created_at,
+            updated_at: agents_db::now_ms(),
+        }
     }
 }
 
@@ -204,6 +238,10 @@ pub struct Delegations {
     inner: Arc<Mutex<Vec<Record>>>,
     next: Arc<AtomicU64>,
     scheduler: DelegationScheduler,
+    /// 持久化仓储（未注入时只活在内存里，单测与桥接直发路径即此形态）。
+    repo: Arc<Mutex<Option<DelegationRepo>>>,
+    /// 自上次落库以来变过的任务 id（`push` 时统一 flush）。
+    dirty: Arc<Mutex<BTreeSet<String>>>,
 }
 
 impl Default for Delegations {
@@ -219,7 +257,105 @@ impl Delegations {
             inner: Arc::new(Mutex::new(Vec::new())),
             next: Arc::new(AtomicU64::new(1)),
             scheduler: DelegationScheduler::new(),
+            repo: Arc::new(Mutex::new(None)),
+            dirty: Arc::new(Mutex::new(BTreeSet::new())),
         }
+    }
+
+    /// 注入持久化仓储（`main.rs` 装配时调用一次）。
+    pub fn attach_repo(&self, repo: DelegationRepo) {
+        if let Ok(mut slot) = self.repo.lock() {
+            *slot = Some(repo);
+        }
+    }
+
+    /// 把一条记录标成待落库。
+    fn mark_dirty(&self, task_id: &str) {
+        if let Ok(mut dirty) = self.dirty.lock() {
+            dirty.insert(task_id.to_string());
+        }
+    }
+
+    /// 启动恢复：把库里的历史委托读回内存表。
+    ///
+    /// 只恢复**终态**记录：活体记录在恢复前已被 `recover_interrupted` 改写成
+    /// `interrupted`，但调用方仍可能传进来一条 `running`（比如恢复流程失败），
+    /// 这里统一按中断处理，绝不让一个没有执行者的任务在 UI 上显示「运行中」。
+    pub fn restore_history(&self, rows: Vec<Delegation>) {
+        if rows.is_empty() {
+            return;
+        }
+        let Ok(mut records) = self.inner.lock() else {
+            return;
+        };
+        for row in rows {
+            if records.iter().any(|record| record.task_id == row.id) {
+                continue;
+            }
+            let status = if row.terminal() {
+                row.status.clone()
+            } else {
+                "interrupted".to_string()
+            };
+            records.push(Record {
+                task_id: row.id.clone(),
+                agent: row.agent_name,
+                agent_id: row.target_agent,
+                prompt: row.prompt,
+                percent: u8::try_from(row.percent.clamp(0, 100)).unwrap_or(0),
+                message: row
+                    .message
+                    .or(row.result_summary)
+                    .or(row.error)
+                    .unwrap_or_default(),
+                status,
+                depth: u8::try_from(row.depth.clamp(0, u8::MAX as i64)).unwrap_or(0),
+                parent_session_id: row.parent_session_id,
+                workspace_id: row.workspace_id,
+                cancel: Arc::new(AtomicBool::new(false)),
+                client: Arc::new(Mutex::new(None)),
+                created_at: row.created_at,
+            });
+            // 恢复出来的 id 不能再被 `allocate_id` 发出去。
+            if let Some(suffix) = row.id.strip_prefix("delegation-") {
+                if let Ok(value) = suffix.parse::<u64>() {
+                    let _ = self.next.fetch_max(value + 1, Ordering::SeqCst);
+                }
+            }
+        }
+    }
+
+    /// 把变过的记录写回库（无仓储时是 no-op）。
+    ///
+    /// 返回失败原因供调用方记 stderr：持久化失败不该阻断 UI 刷新，但也不该
+    /// 静默 —— 用户以为「历史都在」，重启后才发现少了一条。
+    pub fn flush(&self) -> Option<String> {
+        let repo = match self.repo.lock() {
+            Ok(slot) => slot.clone(),
+            Err(_) => return Some("委托仓储句柄锁已损坏".to_string()),
+        }?;
+        let ids: Vec<String> = match self.dirty.lock() {
+            Ok(mut dirty) => std::mem::take(&mut *dirty).into_iter().collect(),
+            Err(_) => return Some("委托待落库集合锁已损坏".to_string()),
+        };
+        if ids.is_empty() {
+            return None;
+        }
+        let rows: Vec<Delegation> = match self.inner.lock() {
+            Ok(records) => records
+                .iter()
+                .filter(|record| ids.iter().any(|id| id == &record.task_id))
+                .map(Record::to_row)
+                .collect(),
+            Err(_) => return Some("委托任务表锁已损坏".to_string()),
+        };
+        let mut failure = None;
+        for row in rows {
+            if let Err(error) = repo.upsert(&row) {
+                failure = Some(format!("委托 `{}` 落库失败：{error}", row.id));
+            }
+        }
+        failure
     }
 
     /// 分配任务 id。
@@ -272,6 +408,7 @@ impl Delegations {
         max_parallel: usize,
     ) -> Result<Admission, String> {
         let mut record = record;
+        let task_id = record.task_id.clone();
         // 先做表容量检查（与 `register` 共用同一套淘汰规则），再做名额判断；
         // 两个锁的获取顺序固定为「表 → 队列」，避免与 snapshot 交叉死锁。
         let mut rows = self
@@ -285,6 +422,8 @@ impl Delegations {
             record.message = format!("排队中（第 {position} 位）");
         }
         rows.push(record);
+        drop(rows);
+        self.mark_dirty(&task_id);
         Ok(admission)
     }
 
@@ -301,6 +440,7 @@ impl Delegations {
                 record.message = "正在启动".to_string();
             }
         }
+        self.mark_dirty(&next.task_id);
         Some(next)
     }
 
@@ -330,12 +470,15 @@ impl Delegations {
 
     /// 只入表，不碰并发名额。
     fn insert(&self, record: Record) -> Result<(), String> {
+        let task_id = record.task_id.clone();
         let mut rows = self
             .inner
             .lock()
             .map_err(|_| "委托任务表锁已损坏".to_string())?;
         Self::reserve_capacity(&mut rows)?;
         rows.push(record);
+        drop(rows);
+        self.mark_dirty(&task_id);
         Ok(())
     }
 
@@ -351,6 +494,7 @@ impl Delegations {
                 record.status = "running".to_string();
             }
         }
+        self.mark_dirty(task_id);
     }
 
     /// 写终态（幂等：已经终态就不覆盖）。
@@ -367,6 +511,7 @@ impl Delegations {
                 }
             }
         }
+        self.mark_dirty(task_id);
     }
 
     /// 挂上 ACP 客户端（任务真正启动后）。
@@ -405,6 +550,7 @@ impl Delegations {
                 record.message = message.into();
             }
         }
+        self.mark_dirty(task_id);
     }
 
     /// 当前状态（未知任务返回 `None`）。
@@ -413,6 +559,15 @@ impl Delegations {
             rows.iter()
                 .find(|row| row.task_id == task_id)
                 .map(|row| row.status.clone())
+        })
+    }
+
+    /// 发起委托的会话 id（桥接直发 / 未知任务返回 `None`）。
+    pub fn parent_of(&self, task_id: &str) -> Option<String> {
+        self.inner.lock().ok().and_then(|rows| {
+            rows.iter()
+                .find(|row| row.task_id == task_id)
+                .and_then(|row| row.parent_session_id.clone())
         })
     }
 
@@ -451,11 +606,45 @@ impl Delegations {
 
 /// 推送整个委托列表。
 async fn push(services: &Services, delegations: &Delegations) {
+    // 先落库再推 UI：UI 看到的状态一定是「重启后也还在」的那份。落库失败只
+    // 记 stderr，不挡刷新 —— 内存里的进度仍然对用户有价值。
+    if let Some(error) = delegations.flush() {
+        eprintln!("melody.agents：{error}");
+    }
     services
         .update(agents_ui::ViewUpdate::Delegations {
             items: delegations.snapshot(),
         })
         .await;
+}
+
+/// 启动时把库里的委托历史读回内存表，并把中断的运行态标成 `interrupted`。
+///
+/// 返回 (恢复条数, 中断条数)。库不可用只记 stderr：历史丢了不该让整个插件
+/// 起不来。
+pub fn restore(services: &Services) -> (usize, usize) {
+    let repo = services.repos.delegations.clone();
+    services.delegations.attach_repo(repo.clone());
+    let recovered = (|| -> Result<(Vec<Delegation>, usize), String> {
+        let interrupted = repo
+            .recover_interrupted()
+            .map_err(|error| format!("标记中断委托失败：{error}"))?;
+        let rows = repo
+            .list_page(0, 200)
+            .map_err(|error| format!("读取委托历史失败：{error}"))?;
+        Ok((rows, interrupted))
+    })();
+    match recovered {
+        Ok((rows, interrupted)) => {
+            let count = rows.len();
+            services.delegations.restore_history(rows);
+            (count, interrupted)
+        }
+        Err(error) => {
+            eprintln!("melody.agents：{error}");
+            (0, 0)
+        }
+    }
 }
 
 /// 起一个一次性委托。
@@ -470,6 +659,32 @@ pub async fn start(
     agent_id: String,
     workspace_id: String,
     max_parallel: usize,
+) {
+    start_with_parent(
+        services,
+        delegations,
+        prompt,
+        agent_id,
+        workspace_id,
+        max_parallel,
+        None,
+    )
+    .await;
+}
+
+/// 同 [`start`]，但把委托挂到发起它的会话下。
+///
+/// `parent_session_id` 会落进 `delegations.parent_session_id`：对话页据此把
+/// 这条委托的进度卡嵌进主对话流，而不是只在「委托」页里出现。
+#[allow(clippy::too_many_arguments)]
+pub async fn start_with_parent(
+    services: &Services,
+    delegations: &Delegations,
+    prompt: String,
+    agent_id: String,
+    workspace_id: String,
+    max_parallel: usize,
+    parent_session_id: Option<String>,
 ) {
     let prompt = prompt.trim().to_string();
     if prompt.is_empty() {
@@ -511,6 +726,8 @@ pub async fn start(
         message: "已受理".to_string(),
         status: "queued".to_string(),
         depth: 0,
+        parent_session_id: parent_session_id.clone(),
+        workspace_id: Some(workspace.id.clone()),
         cancel: Arc::new(AtomicBool::new(false)),
         client: Arc::new(Mutex::new(None)),
         created_at: agents_db::now_ms(),
@@ -615,12 +832,14 @@ async fn execute(services: &Services, delegations: &Delegations, task: QueuedTas
         return;
     }
 
-    // 会话行让委托在会话列表里可见，也让消息有归属。
-    let session = Session::new(
+    // 会话行让委托在会话列表里可见，也让消息有归属。挂到父会话下：会话树里
+    // 它就是「这个会话派出去的那一支」，而不是一条来历不明的孤立会话。
+    let mut session = Session::new(
         workspace_id,
         &agent_id,
         format!("委托：{}", convert::truncate_chars(&prompt, 40)),
     );
+    session.parent_session_id = delegations.parent_of(&task_id);
     let session_row = session.clone();
     let repos = services.repos.clone();
     let inserted = crate::blocking(move || {
@@ -894,6 +1113,8 @@ mod tests {
             message: "已受理".to_string(),
             status: "queued".to_string(),
             depth: 0,
+            parent_session_id: None,
+            workspace_id: None,
             cancel: Arc::new(AtomicBool::new(false)),
             client: Arc::new(Mutex::new(None)),
             created_at: agents_db::now_ms(),

@@ -282,20 +282,47 @@ pub async fn execute(services: &Services, context: &EffectContext, effect: Effec
             name,
             cron_expr,
             prompt,
-        } => create_automation(services, &workspace_id, &name, &cron_expr, &prompt).await,
+            catch_up_missed,
+        } => {
+            create_automation(
+                services,
+                &workspace_id,
+                &name,
+                &cron_expr,
+                &prompt,
+                catch_up_missed,
+            )
+            .await
+        }
         Effect::AutomationUpdate {
             id,
             name,
             cron_expr,
             prompt,
             enabled,
-        } => update_automation(services, &id, &name, &cron_expr, &prompt, enabled).await,
+            catch_up_missed,
+        } => {
+            update_automation(
+                services,
+                &id,
+                &name,
+                &cron_expr,
+                &prompt,
+                enabled,
+                catch_up_missed,
+            )
+            .await
+        }
         Effect::AutomationDelete { id } => delete_automation(services, &id).await,
         Effect::AutomationRunNow { id } => run_automation_now(services, &id).await,
         Effect::RefreshAutomationHistory { id } => {
             refresh_automation_history(services, &id).await;
         }
         Effect::SetBoardColumns { columns } => set_board_columns(services, columns).await,
+        Effect::LoadTokens { query } => {
+            // Token 统计要重算聚合，交给主循环（它持有 `App` 里的筛选状态）。
+            services.send(Msg::LoadTokens { query }).await;
+        }
 
         // ── 历史导入 / 脚手架 / Office 预览 ────────────────────────────
         Effect::ImportHistory { agent_id } => {
@@ -322,6 +349,22 @@ pub async fn execute(services: &Services, context: &EffectContext, effect: Effec
             preview_office_sheet(services, context, &path, &sheet).await;
         }
         Effect::OpenWithSystem { path } => open_with_system(services, context, &path).await,
+        Effect::CreateOfficeDocument {
+            path,
+            kind,
+            title,
+            body,
+        } => {
+            create_office_document(services, context, &path, &kind, &title, &body).await;
+        }
+        Effect::EditOfficeDocument {
+            path,
+            kind,
+            mode,
+            body,
+        } => {
+            edit_office_document(services, context, &path, &kind, &mode, &body).await;
+        }
 
         // ── 浏览器 ────────────────────────────────────────────────────
         Effect::BrowserRefresh => browser_refresh(services).await,
@@ -385,13 +428,14 @@ pub async fn execute(services: &Services, context: &EffectContext, effect: Effec
             agent_id,
             workspace_id,
         } => {
-            crate::delegations::start(
+            crate::delegations::start_with_parent(
                 services,
                 &services.delegations,
                 prompt,
                 agent_id,
                 workspace_id,
                 context.settings.max_parallel(),
+                context.active_session.clone(),
             )
             .await;
         }
@@ -1564,7 +1608,7 @@ async fn send_prompt(
         })
         .await;
         if saved.is_ok() {
-            // 让会话徽章从「发送将开启新会话」变成「可续接」。
+            // 让会话徽章从「续接将用历史种子」变成「可原地续接」。
             services.reload(ReloadWhat::Sessions).await;
         }
     }
@@ -1779,39 +1823,58 @@ async fn load_mcp_for_agent(services: &Services, agent_id: &str) -> Vec<McpServe
     .await
     .unwrap_or_default();
     rows.iter()
-        .filter(|row| row.enabled && row.transport == "stdio")
+        .filter(|row| row.enabled)
         .filter_map(mcp_row_to_acp)
         .collect()
 }
 
+/// 解析 `{"KEY":"VALUE"}` 形式的 JSON 对象（env / headers 共用）。
+fn string_map(json: Option<&str>) -> std::collections::BTreeMap<String, String> {
+    json.and_then(|text| serde_json::from_str(text).ok())
+        .unwrap_or_default()
+}
+
+/// 一行 MCP 配置 → ACP `mcpServers` 条目。
+///
+/// stdio / http / sse 三种形态都注入：远程条目的地址与请求头（`env_json` 里
+/// 存的键值对在这里当 headers 用）原样带给 Agent，由它自己去连。配置不合法
+/// （stdio 缺 command、远程缺 url）时返回 `None`：宁可不注入，也不要把一条
+/// 必然失败的 server 塞给 Agent 拖慢启动。
 fn mcp_row_to_acp(row: &McpServer) -> Option<McpServerConfig> {
-    let command = row
-        .command
-        .clone()
-        .filter(|value| !value.trim().is_empty())?;
-    let args: Vec<String> = row
-        .args_json
-        .as_deref()
-        .and_then(|text| serde_json::from_str::<Vec<String>>(text).ok())
-        .unwrap_or_default();
-    let env: Vec<agents_acp::protocol::EnvVar> = row
-        .env_json
-        .as_deref()
-        .and_then(|text| {
-            serde_json::from_str::<std::collections::BTreeMap<String, String>>(text).ok()
-        })
-        .map(|map| {
-            map.into_iter()
-                .map(|(name, value)| agents_acp::protocol::EnvVar { name, value })
-                .collect()
-        })
-        .unwrap_or_default();
-    Some(McpServerConfig {
-        name: row.name.clone(),
-        command,
-        args,
-        env,
-    })
+    let transport = agents_acp::McpTransport::parse(&row.transport)?;
+    let config = if transport.is_remote() {
+        let url = row.url.clone().filter(|value| !value.trim().is_empty())?;
+        let mut config = McpServerConfig::remote(row.name.clone(), transport, url)?;
+        config.headers = string_map(row.env_json.as_deref())
+            .into_iter()
+            .map(|(name, value)| agents_acp::protocol::EnvVar { name, value })
+            .collect();
+        config
+    } else {
+        let command = row
+            .command
+            .clone()
+            .filter(|value| !value.trim().is_empty())?;
+        let args: Vec<String> = row
+            .args_json
+            .as_deref()
+            .and_then(|text| serde_json::from_str::<Vec<String>>(text).ok())
+            .unwrap_or_default();
+        let env: Vec<agents_acp::protocol::EnvVar> = string_map(row.env_json.as_deref())
+            .into_iter()
+            .map(|(name, value)| agents_acp::protocol::EnvVar { name, value })
+            .collect();
+        McpServerConfig {
+            name: row.name.clone(),
+            transport,
+            command: Some(command),
+            args,
+            env,
+            url: None,
+            headers: Vec::new(),
+        }
+    };
+    config.validate().ok().map(|()| config)
 }
 
 async fn steer(services: &Services, session_id: &str, text: &str) {
@@ -4003,6 +4066,7 @@ async fn create_automation(
     name: &str,
     cron_expr: &str,
     prompt: &str,
+    catch_up_missed: bool,
 ) {
     let name = name.trim();
     let cron_expr = cron_expr.trim();
@@ -4024,6 +4088,7 @@ async fn create_automation(
         &services.default_agent(),
     ));
     automation.enabled = true;
+    automation.catch_up_missed = catch_up_missed;
     let row = automation.clone();
     let repos = services.repos.clone();
     let inserted = crate::blocking(move || {
@@ -4052,6 +4117,7 @@ async fn update_automation(
     cron_expr: &str,
     prompt: &str,
     enabled: bool,
+    catch_up_missed: bool,
 ) {
     let name = name.trim().to_string();
     let cron_expr = cron_expr.trim().to_string();
@@ -4082,6 +4148,7 @@ async fn update_automation(
             row.composer_json = Some(automation_composer(&prompt, &agent));
         }
         row.enabled = enabled;
+        row.catch_up_missed = catch_up_missed;
         repos
             .automations
             .update(&row)
@@ -4397,6 +4464,9 @@ async fn import_history_from_home(
                     let mut row =
                         Session::new(&workspace, &transcript.agent_id, transcript.title.clone());
                     row.external_path = Some(source_path);
+                    // 源 Agent 自己的会话 id：导入后第一次发送就能尝试 `session/load`
+                    // 原地续接，而不是只能靠历史种子「装作还记得」。
+                    row.acp_session_id = transcript.native_session_id.clone();
                     row.status = agents_db::SessionStatus::Idle;
                     row.created_at = updated_at;
                     row.updated_at = updated_at;
@@ -4773,6 +4843,301 @@ async fn preview_office_sheet(
                 .await;
         }
     }
+}
+
+/// 新建 Office 文档：授权校验 → 解析正文 → 原子写入 → 立刻预览。
+///
+/// 正文格式按类型解释（都不需要用户写 JSON）：
+/// - `docx`：每行一段；
+/// - `xlsx`：CSV 行，`#sheet=表名` 另起一张表；
+/// - `pptx`：`---` 分页，每页第一行是标题。
+async fn create_office_document(
+    services: &Services,
+    context: &EffectContext,
+    path: &str,
+    kind: &str,
+    title: &str,
+    body: &str,
+) {
+    let guard = Guard::new(&context.authorized_dirs);
+    let target = match guard.write_file(path) {
+        Ok(target) => target,
+        Err(error) => {
+            services.error(format!("无法写入该路径：{error}")).await;
+            return;
+        }
+    };
+    let document = match parse_office_document(kind, title, body) {
+        Ok(document) => document,
+        Err(error) => {
+            services.error(error).await;
+            return;
+        }
+    };
+    let written = crate::blocking(move || {
+        agents_runtime::office::create_document(&target, &document)
+            .map_err(|error| error.to_string())
+    })
+    .await;
+    match written {
+        Ok(()) => {
+            services
+                .notice(
+                    "success",
+                    "Office 文档已创建",
+                    format!("{path}（已自动预览）"),
+                )
+                .await;
+            preview_office(services, context, path).await;
+        }
+        Err(error) => {
+            services
+                .error(format!("创建 Office 文档失败：{error}"))
+                .await
+        }
+    }
+}
+
+/// 把 UI 的「类型 + 标题 + 正文」解析成 [`OfficeDocument`]。
+fn parse_office_document(
+    kind: &str,
+    title: &str,
+    body: &str,
+) -> Result<agents_runtime::office::OfficeDocument, String> {
+    use agents_runtime::office::{OfficeDocument, OfficeSheet, OfficeSlide};
+    match kind.trim().to_ascii_lowercase().as_str() {
+        "docx" => Ok(OfficeDocument::Docx {
+            title: title.trim().to_string(),
+            paragraphs: body
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(str::to_string)
+                .collect(),
+        }),
+        "xlsx" => {
+            let mut sheets: Vec<OfficeSheet> = Vec::new();
+            let mut current = OfficeSheet {
+                name: "Sheet1".to_string(),
+                rows: Vec::new(),
+            };
+            for line in body.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Some(name) = trimmed.strip_prefix("#sheet=") {
+                    if !current.rows.is_empty() || !sheets.is_empty() {
+                        sheets.push(std::mem::replace(
+                            &mut current,
+                            OfficeSheet {
+                                name: name.trim().to_string(),
+                                rows: Vec::new(),
+                            },
+                        ));
+                    } else {
+                        current.name = name.trim().to_string();
+                    }
+                    continue;
+                }
+                current.rows.push(
+                    trimmed
+                        .split(',')
+                        .map(|cell| cell.trim().to_string())
+                        .collect(),
+                );
+            }
+            sheets.push(current);
+            Ok(OfficeDocument::Xlsx { sheets })
+        }
+        "pptx" => {
+            let mut slides: Vec<OfficeSlide> = Vec::new();
+            for page in body.split("\n---") {
+                let mut lines = page
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty())
+                    .map(str::to_string);
+                let Some(first) = lines.next() else {
+                    continue;
+                };
+                slides.push(OfficeSlide {
+                    title: first,
+                    lines: lines.collect(),
+                });
+            }
+            if slides.is_empty() && !title.trim().is_empty() {
+                slides.push(OfficeSlide {
+                    title: title.trim().to_string(),
+                    lines: Vec::new(),
+                });
+            }
+            Ok(OfficeDocument::Pptx { slides })
+        }
+        other => Err(format!("不支持新建 `.{other}`：只支持 docx / xlsx / pptx")),
+    }
+}
+
+/// 基础编辑：解析模式 → 交给 runtime 读写 → 重新预览。
+async fn edit_office_document(
+    services: &Services,
+    context: &EffectContext,
+    path: &str,
+    kind: &str,
+    mode: &str,
+    body: &str,
+) {
+    let guard = Guard::new(&context.authorized_dirs);
+    // 编辑必须落在已授权的**已存在**文件上：`read_file` 已经校验过白名单与可读性。
+    let target = match guard.read_file(path) {
+        Ok(target) => target,
+        Err(error) => {
+            services.error(format!("无法编辑该文件：{error}")).await;
+            return;
+        }
+    };
+    let edit = match parse_office_edit(kind, mode, body) {
+        Ok(edit) => edit,
+        Err(error) => {
+            services.error(error).await;
+            return;
+        }
+    };
+    let written = crate::blocking(move || {
+        agents_runtime::office::edit_document(&target, &edit).map_err(|error| error.to_string())
+    })
+    .await;
+    match written {
+        Ok(()) => {
+            services
+                .notice("success", "Office 文档已保存", path.to_string())
+                .await;
+            preview_office(services, context, path).await;
+        }
+        Err(error) => {
+            services
+                .error(format!("保存 Office 文档失败：{error}"))
+                .await
+        }
+    }
+}
+
+/// 把 UI 的编辑正文解析成 [`OfficeEdit`]。
+///
+/// 单元格编辑用一行可选的定位注释：`#sheet=1 row=2 col=1`（都 1 基，与用户在
+/// Excel 里看到的一致），后面是 CSV 数据。缺省从 A1 起写。
+fn parse_office_edit(
+    kind: &str,
+    mode: &str,
+    body: &str,
+) -> Result<agents_runtime::office::OfficeEdit, String> {
+    use agents_runtime::office::OfficeEdit;
+    let lines: Vec<&str> = body.lines().collect();
+    let paragraphs: Vec<String> = lines
+        .iter()
+        .map(|line| line.trim())
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect();
+    match (kind.trim().to_ascii_lowercase().as_str(), mode.trim()) {
+        ("docx", "append") => Ok(OfficeEdit::AppendParagraphs { paragraphs }),
+        ("docx", _) => Ok(OfficeEdit::ReplaceParagraphs { paragraphs }),
+        ("xlsx", "cells") => {
+            let (sheet, row, column, start) = parse_cell_header(&lines);
+            let rows: Vec<Vec<String>> = lines[start..]
+                .iter()
+                .map(|line| line.trim())
+                .filter(|line| !line.is_empty())
+                .map(|line| {
+                    line.split(',')
+                        .map(|cell| cell.trim().to_string())
+                        .collect()
+                })
+                .collect();
+            Ok(OfficeEdit::SetCells {
+                sheet,
+                start_row: row,
+                start_column: column,
+                rows,
+            })
+        }
+        ("xlsx", _) => {
+            let rows: Vec<Vec<String>> = lines
+                .iter()
+                .map(|line| line.trim())
+                .filter(|line| !line.is_empty())
+                .map(|line| {
+                    line.split(',')
+                        .map(|cell| cell.trim().to_string())
+                        .collect()
+                })
+                .collect();
+            Ok(OfficeEdit::ReplaceSheet { sheet: 0, rows })
+        }
+        ("pptx", _) => {
+            let (slide, start) = parse_slide_header(&lines);
+            let mut content = lines[start..]
+                .iter()
+                .map(|line| line.trim())
+                .filter(|line| !line.is_empty())
+                .map(str::to_string);
+            let title = content.next().unwrap_or_default();
+            Ok(OfficeEdit::SetSlide {
+                slide,
+                title,
+                lines: content.collect(),
+            })
+        }
+        (other, _) => Err(format!("不支持编辑 `.{other}`")),
+    }
+}
+
+/// 解析 `#sheet=N row=N col=N`（1 基），返回 0 基的 `(sheet, row, column)` 与正文起点。
+fn parse_cell_header(lines: &[&str]) -> (usize, usize, usize, usize) {
+    let mut sheet = 0usize;
+    let mut row = 0usize;
+    let mut column = 0usize;
+    let mut start = 0usize;
+    if let Some(first) = lines.first() {
+        let trimmed = first.trim();
+        if trimmed.starts_with('#') {
+            start = 1;
+            for token in trimmed.trim_start_matches('#').split_whitespace() {
+                let (key, value) = match token.split_once('=') {
+                    Some(pair) => pair,
+                    None => continue,
+                };
+                let parsed = value.trim().parse::<usize>().unwrap_or(1).max(1);
+                match key {
+                    "sheet" => sheet = parsed - 1,
+                    "row" => row = parsed - 1,
+                    "col" => column = parsed - 1,
+                    _ => {}
+                }
+            }
+        }
+    }
+    (sheet, row, column, start)
+}
+
+/// 解析 `#slide=N`（1 基），返回 0 基页码与正文起点。
+fn parse_slide_header(lines: &[&str]) -> (usize, usize) {
+    let mut slide = 0usize;
+    let mut start = 0usize;
+    if let Some(first) = lines.first() {
+        let trimmed = first.trim();
+        if trimmed.starts_with('#') {
+            start = 1;
+            for token in trimmed.trim_start_matches('#').split_whitespace() {
+                if let Some((key, value)) = token.split_once('=') {
+                    if key == "slide" {
+                        slide = value.trim().parse::<usize>().unwrap_or(1).max(1) - 1;
+                    }
+                }
+            }
+        }
+    }
+    (slide, start)
 }
 
 /// 用系统默认应用打开文件（绕开插件自己的解析器）。
@@ -5931,22 +6296,18 @@ async fn add_mcp_server(services: &Services, spec: &str) {
     match result {
         Ok(()) => {
             services.reload(ReloadWhat::Mcp).await;
-            if row.transport == "stdio" {
-                services
-                    .notice("success", "MCP Server 已添加", row.name)
-                    .await;
+            // 三种形态都会注入；这里只说清楚「什么时候生效」（新会话）。
+            let detail = if row.transport == "stdio" {
+                row.name.clone()
             } else {
-                services
-                    .notice(
-                        "warning",
-                        "远程 MCP Server 已保存",
-                        format!(
-                            "{}：当前 ACP 仅支持 stdio，暂不注入 Agent 会话（配置已写入 mcp.json）",
-                            row.name
-                        ),
-                    )
-                    .await;
-            }
+                format!(
+                    "{}：远程（{}）已写入配置，新会话会把地址与请求头带给 Agent",
+                    row.name, row.transport
+                )
+            };
+            services
+                .notice("success", "MCP Server 已添加", detail)
+                .await;
         }
         Err(error) => {
             services
@@ -7662,6 +8023,7 @@ pub fn effect_inventory() -> Vec<Effect> {
             name: "每日构建".to_string(),
             cron_expr: "0 9 * * *".to_string(),
             prompt: "跑一遍测试".to_string(),
+            catch_up_missed: true,
         },
         Effect::AutomationUpdate {
             id: "a".to_string(),
@@ -7669,6 +8031,7 @@ pub fn effect_inventory() -> Vec<Effect> {
             cron_expr: String::new(),
             prompt: String::new(),
             enabled: false,
+            catch_up_missed: false,
         },
         Effect::AutomationDelete {
             id: "a".to_string(),
@@ -7967,11 +8330,14 @@ mod v2_tests {
     /// 写一个 Claude Code 格式的会话文件。
     fn write_claude_transcript(dir: &Path, name: &str, text: &str) -> TestResult {
         std::fs::create_dir_all(dir)?;
+        // `sessionId` 是源 Agent 自己的会话 id：导入时应当写进
+        // `sessions.acp_session_id`，供原地续接使用。
         let lines = [
             serde_json::json!({
                 "type": "user",
                 "message": { "role": "user", "content": text },
-                "timestamp": "2025-01-01T00:00:00Z"
+                "timestamp": "2025-01-01T00:00:00Z",
+                "sessionId": format!("native-{name}")
             })
             .to_string(),
             serde_json::json!({
@@ -8013,6 +8379,17 @@ mod v2_tests {
         let rows = rig.services.repos.sessions.list(0, 10)?;
         assert_eq!(rows.len(), 2);
         assert!(rows.iter().all(|row| row.external_path.is_some()));
+        // 导入时把源 Agent 的原生会话 id 写进 `acp_session_id`：这是「原地续接」
+        // 的凭据，丢了就只能退回历史种子。
+        assert!(
+            rows.iter().all(|row| row.acp_session_id.is_some()),
+            "导入会话要带上原生会话 id：{rows:?}"
+        );
+        assert!(
+            rows.iter()
+                .any(|row| row.acp_session_id.as_deref() == Some("native-s1.jsonl")),
+            "原生会话 id 要与源文件一一对应：{rows:?}"
+        );
 
         // 第二次导入：源文件没变，应当 0 新增。
         import_history_from_home(&rig.services, &ctx, None, home.path().to_path_buf()).await;
@@ -8148,6 +8525,95 @@ mod v2_tests {
             "Markdown 里应有正文：{markdown}"
         );
         assert!(!note.is_empty(), "note 应说明提取结果");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn create_office_document_writes_and_previews() -> TestResult {
+        let mut rig = TestRig::new()?;
+        let ctx = context(&rig);
+        let path = rig.authorized.path().join("周报.docx");
+        create_office_document(
+            &rig.services,
+            &ctx,
+            &path.to_string_lossy(),
+            "docx",
+            "周报",
+            "第一段\n第二段",
+        )
+        .await;
+        let updates = rig.updates();
+        assert!(errors(&updates).is_empty(), "{}", errors(&updates));
+        let (kind, markdown, _note) = match office(&updates) {
+            Some(values) => values,
+            None => return Err("创建后应当自动预览".into()),
+        };
+        assert_eq!(kind, "word");
+        let markdown = markdown.unwrap_or_default();
+        assert!(markdown.contains("周报"), "{markdown}");
+        assert!(markdown.contains("第二段"), "{markdown}");
+        assert!(path.is_file(), "文件必须真的写出来");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn create_office_document_rejects_unwritable_paths() -> TestResult {
+        let mut rig = TestRig::new()?;
+        let ctx = context(&rig);
+        // 授权目录之外：必须拒绝，且不留下文件。
+        let outside = std::env::temp_dir().join(format!(
+            "melody-office-outside-{}-{}.docx",
+            std::process::id(),
+            agents_db::now_ms()
+        ));
+        create_office_document(
+            &rig.services,
+            &ctx,
+            &outside.to_string_lossy(),
+            "docx",
+            "标题",
+            "正文",
+        )
+        .await;
+        let updates = rig.updates();
+        assert!(
+            errors(&updates).contains("无法写入"),
+            "越权路径必须报错：{}",
+            errors(&updates)
+        );
+        assert!(!outside.exists(), "拒绝时不能留下文件");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn edit_office_document_round_trips_through_the_extractor() -> TestResult {
+        let mut rig = TestRig::new()?;
+        let ctx = context(&rig);
+        let path = rig.authorized.path().join("台账.xlsx");
+        create_office_document(
+            &rig.services,
+            &ctx,
+            &path.to_string_lossy(),
+            "xlsx",
+            "",
+            "姓名,工时\n张三,8",
+        )
+        .await;
+        let _ = rig.updates();
+
+        edit_office_document(
+            &rig.services,
+            &ctx,
+            &path.to_string_lossy(),
+            "xlsx",
+            "cells",
+            "#sheet=1 row=2 col=2\n10",
+        )
+        .await;
+        let updates = rig.updates();
+        assert!(errors(&updates).is_empty(), "{}", errors(&updates));
+        let workbook = agents_runtime::office::extract_workbook(&path)?;
+        assert_eq!(workbook.sheets[0].rows[1], vec!["张三", "10"]);
         Ok(())
     }
 
@@ -8376,6 +8842,7 @@ mod v2_tests {
             "每日构建",
             "不是 cron",
             "跑测试",
+            false,
         )
         .await;
         let updates = rig.updates();
@@ -8403,6 +8870,7 @@ mod v2_tests {
             "每日构建",
             "0 9 * * *",
             "跑一遍测试",
+            true,
         )
         .await;
         let rows = rig
@@ -8427,6 +8895,7 @@ mod v2_tests {
             "*/30 * * * *",
             "",
             false,
+            true,
         )
         .await;
         let updated = rig.services.repos.automations.get(&created.id)?;
@@ -8437,6 +8906,7 @@ mod v2_tests {
         assert_eq!(updated.name, "改名了");
         assert_eq!(updated.cron_expr, "*/30 * * * *");
         assert!(!updated.enabled);
+        assert!(updated.catch_up_missed, "漏跑补跑开关要跟着更新");
         assert_eq!(
             updated.composer_json, created.composer_json,
             "空 prompt 不应覆盖"
@@ -8458,6 +8928,7 @@ mod v2_tests {
             "立即运行",
             "0 9 * * *",
             "跑一遍测试",
+            false,
         )
         .await;
         let rows = rig
@@ -10608,6 +11079,8 @@ mod p1_tests {
                 message: "运行中".to_string(),
                 status: "running".to_string(),
                 depth: 0,
+                parent_session_id: None,
+                workspace_id: Some(workspace.id.clone()),
                 cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 client: std::sync::Arc::new(std::sync::Mutex::new(None)),
                 created_at: agents_db::now_ms(),
@@ -10660,6 +11133,8 @@ mod p1_tests {
             message: "运行中".to_string(),
             status: "running".to_string(),
             depth: 0,
+            parent_session_id: None,
+            workspace_id: Some(workspace.id.clone()),
             cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             client: std::sync::Arc::new(std::sync::Mutex::new(None)),
             created_at: agents_db::now_ms(),
@@ -10978,16 +11453,19 @@ mod p1_tests {
         assert_eq!(row.transport, "http");
         assert_eq!(row.url.as_deref(), Some("https://example.com/mcp"));
         assert!(row.command.is_none());
-        assert_eq!(
-            convert::mcp_vm(&row).note,
-            "当前 ACP 仅支持 stdio，暂不注入"
-        );
         assert!(
-            load_mcp_for_agent(&rig.services, "builtin")
-                .await
-                .is_empty(),
-            "远程 MCP 不能静默进入 ACP 配置"
+            convert::mcp_vm(&row).note.is_empty(),
+            "配置完整的远程 MCP 不该被标成不可注入"
         );
+        let injected = load_mcp_for_agent(&rig.services, "builtin").await;
+        assert_eq!(injected.len(), 1, "远程 MCP 必须进入 ACP 配置");
+        assert_eq!(injected[0].transport, agents_acp::McpTransport::Http);
+        assert_eq!(
+            injected[0].url.as_deref(),
+            Some("https://example.com/mcp"),
+            "远程条目要带上地址"
+        );
+        assert!(injected[0].command.is_none(), "远程条目不该带 command");
         Ok(())
     }
 }
@@ -12979,6 +13457,67 @@ mod p0_resume_tests {
             prompts.last().map(String::as_str),
             Some("第二条"),
             "续接成功时不该再拼历史种子：{prompts:?}"
+        );
+        Ok(())
+    }
+
+    /// 导入的历史带着源 Agent 的原生会话 id 时，第一次发送就应该走 `session/load`
+    /// 原地续接，而不是拼历史种子。
+    #[tokio::test]
+    async fn imported_history_resumes_in_place_when_the_native_id_is_known() -> TestResult {
+        let log = std::env::temp_dir().join(format!(
+            "melody-import-resume-{}-{}.jsonl",
+            std::process::id(),
+            agents_db::now_ms()
+        ));
+        let _ = std::fs::remove_file(&log);
+        let mut rig =
+            TestRig::with_custom_agent(fake_agent(&[("FAKE_ACP_LOAD_SESSION", "1")], &log))?;
+        let workspace = rig.add_workspace_blocking("w", rig.authorized.path())?;
+        let mut session = Session::new(&workspace.id, "fake", "导入的历史");
+        // 导入路径写进去的两样东西：源文件路径 + 源 Agent 的会话 id。
+        session.external_path = Some("/tmp/imported/session.jsonl".to_string());
+        session.acp_session_id = Some("native-42".to_string());
+        rig.services.repos.sessions.insert(&session)?;
+        let repos = rig.services.repos.clone();
+        let sid = session.id.clone();
+        crate::blocking(move || {
+            let rows = vec![
+                Message::new(&sid, MessageRole::User, "导入的第一条"),
+                Message::new(&sid, MessageRole::Assistant, "导入的回复"),
+            ];
+            repos
+                .messages
+                .insert_many(&rows)
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        })
+        .await
+        .map_err(|error| format!("写入历史消息失败：{error}"))?;
+        let ctx = context(&rig, &workspace);
+
+        assert!(send_prompt(&rig.services, &ctx, &session.id, "接着聊", &[], "", "", "").await);
+        wait_turn(&mut rig).await?;
+
+        let log = request_log(&log)?;
+        let loads: Vec<&serde_json::Value> = log
+            .iter()
+            .filter(|entry| entry["method"] == "session/load")
+            .collect();
+        assert_eq!(loads.len(), 1, "导入会话必须尝试原地续接：{log:?}");
+        assert_eq!(loads[0]["params"]["sessionId"], "native-42");
+        assert_eq!(
+            log.iter()
+                .filter(|entry| entry["method"] == "session/new")
+                .count(),
+            0,
+            "续接成功时不该再开新会话"
+        );
+        let prompts = prompt_texts(&log);
+        assert_eq!(
+            prompts.last().map(String::as_str),
+            Some("接着聊"),
+            "原地续接成功时不该拼历史种子：{prompts:?}"
         );
         Ok(())
     }

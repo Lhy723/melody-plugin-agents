@@ -6,9 +6,9 @@
 //! 在每次使用时临时构造。
 
 use agents_db::{
-    AutomationRepo, AutomationRunRepo, CustomAgentRepo, Db, McpServerRepo, MessageRepo,
-    RepoConnectionRepo, SessionRepo, SkillRepo, SyncConfigRepo, TagRepo, TodoRepo, TokenUsageRepo,
-    WorkspaceRepo,
+    AutomationRepo, AutomationRunRepo, CustomAgentRepo, Db, DelegationRepo, McpServerRepo,
+    MessageRepo, RepoConnectionRepo, SessionRepo, SkillRepo, SyncConfigRepo, TagRepo, TodoRepo,
+    TokenUsageRepo, WorkspaceRepo,
 };
 
 /// 全部仓储的集合。
@@ -41,6 +41,8 @@ pub struct Repos {
     pub tags: TagRepo,
     /// 自定义 Agent。
     pub custom_agents: CustomAgentRepo,
+    /// 委托任务（重启后仍可查的持久化历史）。
+    pub delegations: DelegationRepo,
 }
 
 impl Clone for Repos {
@@ -66,6 +68,7 @@ impl Repos {
             sync: SyncConfigRepo::new(db.clone()),
             tags: TagRepo::new(db.clone()),
             custom_agents: CustomAgentRepo::new(db.clone()),
+            delegations: DelegationRepo::new(db.clone()),
             db,
         }
     }

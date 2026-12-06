@@ -342,3 +342,25 @@ fn timestamps_accept_seconds_millis_and_rfc3339() -> TestResult {
     assert_eq!(format_epoch_ms(millis), "2026-01-01 10:00:00 UTC");
     Ok(())
 }
+
+/// 导入时要把源 Agent 的原生会话 id 读出来：这是「原地续接」的唯一凭据。
+#[test]
+fn parsers_capture_the_native_session_id() -> Result<(), Box<dyn std::error::Error>> {
+    let cases = [
+        ("claude-code", "projects/-tmp-demo/session.jsonl", "sess-1"),
+        ("gemini", "tmp/proj/chats/session-1.json", "gemini-1"),
+        ("qwen", "tmp/proj/chats/session-1.json", "qwen-1"),
+    ];
+    for (agent, relative, expected) in cases {
+        let path = fixture(agent, relative);
+        let parser =
+            agents_acp::parser_for(agent).ok_or_else(|| format!("找不到 `{agent}` 的解析器"))?;
+        let transcript = parser.parse_file(&path)?;
+        assert_eq!(
+            transcript.native_session_id.as_deref(),
+            Some(expected),
+            "`{agent}` 必须从文件里读出原生会话 id"
+        );
+    }
+    Ok(())
+}

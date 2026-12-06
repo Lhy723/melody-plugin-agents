@@ -77,9 +77,9 @@ pub use paths::{AuthorizedDirs, AUTHORIZED_DIRS_ENV};
 pub use process::{kill_process_group, AgentProcess, LaunchCommand};
 pub use protocol::{
     AgentCapabilities, AgentInfo, AvailableCommand, ClientCapabilities, ContentBlock,
-    InitializeParams, InitializeResult, McpServerConfig, ModeInfo, ModelInfo, PermissionOption,
-    PermissionOptionKind, PermissionOutcome, PermissionRequest, PlanEntry, PlanPriority,
-    PlanStatus, PromptPart, PromptResponse, SessionInfo, SessionModels, SessionModes,
+    InitializeParams, InitializeResult, McpServerConfig, McpTransport, ModeInfo, ModelInfo,
+    PermissionOption, PermissionOptionKind, PermissionOutcome, PermissionRequest, PlanEntry,
+    PlanPriority, PlanStatus, PromptPart, PromptResponse, SessionInfo, SessionModels, SessionModes,
     SessionUpdate, StopReason, ToolCall, ToolCallContent, ToolCallLocation, ToolCallStatus,
     ToolCallUpdate, ToolKind, Usage, ACP_PROTOCOL_VERSION,
 };

@@ -49,11 +49,25 @@ fn main() -> std::process::ExitCode {
 
 async fn run() -> i32 {
     // 1. 环境校验。任何一项不合法都直接退出：继续跑只会用错协议或越权访问。
-    let env = match DaemonEnv::from_process() {
-        Ok(env) => env,
-        Err(error) => {
-            eprintln!("melody.agents：{error}");
-            return 2;
+    //
+    // headless（Docker / 无宿主）模式下没有 `start` 帧，身份字段用内置常量，
+    // 目录仍从环境读（`MELODY_CONFIG_DIR` 缺省 `/data`）。
+    let headless = agents_daemon::env::headless_requested();
+    let env = if headless {
+        match DaemonEnv::from_headless() {
+            Ok(env) => env,
+            Err(error) => {
+                eprintln!("melody.agents：{error}");
+                return 2;
+            }
+        }
+    } else {
+        match DaemonEnv::from_process() {
+            Ok(env) => env,
+            Err(error) => {
+                eprintln!("melody.agents：{error}");
+                return 2;
+            }
         }
     };
 
@@ -123,6 +137,14 @@ async fn run() -> i32 {
     // 恢复 daemon 私有状态（会话 → worktree 映射）。
     services.load_persisted_state();
 
+    // 委托历史：先注入仓储、把上次进程留下的运行态标成中断，再读回内存表。
+    // 必须在第一帧 `start` 之前完成，否则 UI 第一次渲染看到的是空列表，
+    // 用户会以为历史委托丢了。
+    let (restored, interrupted) = agents_daemon::delegations::restore(&services);
+    if restored > 0 || interrupted > 0 {
+        eprintln!("melody.agents：恢复 {restored} 条委托历史（其中 {interrupted} 条标为中断）");
+    }
+
     // 5. 本地桥接（启动即监听，端口文件随进程生命周期）。
     let tasks = match bridge_server::install(&services) {
         Ok(tasks) => tasks,
@@ -145,11 +167,19 @@ async fn run() -> i32 {
     // 6. Cron 调度器（无自动化时只等唤醒信号，不轮询）。
     let cron = Some(cron::spawn(services.clone()));
 
-    // 7. stdin 读线程：协议帧唯一入口。
-    spawn_stdin_reader(tx.clone());
+    // 7. 入口：headless 自己合成一次 start 并等信号；sidecar 读 stdin。
+    let mut app = App::new(services.clone(), publisher);
+    if headless {
+        if let Err(error) = headless_start(&mut app, &services).await {
+            eprintln!("melody.agents：{error}");
+            return 2;
+        }
+        spawn_signal_stop(tx.clone());
+    } else {
+        spawn_stdin_reader(tx.clone());
+    }
 
     // 8. 主循环。
-    let mut app = App::new(services.clone(), publisher);
     while let Some(message) = rx.recv().await {
         app.handle(message).await;
         if app.exit_requested {
@@ -168,6 +198,58 @@ async fn run() -> i32 {
         eprintln!("melody.agents：stdout 写线程异常退出");
     }
     code
+}
+
+/// headless 模式的启动：合成一次 `start` 帧（协议版本用插件支持的最高版本）。
+///
+/// 走的是与宿主完全相同的 `App::start` 路径 —— 设置合并、默认工作区、技能同步、
+/// 数据注入全部一致，不存在「headless 少做了什么」的分叉。
+async fn headless_start(app: &mut App, services: &Services) -> Result<(), String> {
+    let env = &services.env;
+    let settings = agents_daemon::settings::headless_settings();
+    app.start(
+        1,
+        agents_protocol::SIDECAR_PROTOCOL_VERSION,
+        agents_protocol::PLUGIN_ID,
+        &[],
+        settings,
+    )
+    .await;
+    if app.exit_requested {
+        return Err("headless 启动失败（见上一条错误）".to_string());
+    }
+    services.set_host_protocol(agents_protocol::SIDECAR_PROTOCOL_VERSION);
+    eprintln!(
+        "melody.agents：headless 模式已启动（配置目录 {}）",
+        env.config_dir().display()
+    );
+    Ok(())
+}
+
+/// headless 模式：SIGINT / SIGTERM 各触发一次优雅停机。
+fn spawn_signal_stop(tx: mpsc::Sender<Msg>) {
+    tokio::spawn(async move {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{signal, SignalKind};
+            let mut term = match signal(SignalKind::terminate()) {
+                Ok(stream) => stream,
+                Err(error) => {
+                    eprintln!("melody.agents：无法监听 SIGTERM：{error}");
+                    return;
+                }
+            };
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = term.recv() => {}
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+        let _ = tx.send(Msg::Shutdown).await;
+    });
 }
 
 /// stdin 读线程。

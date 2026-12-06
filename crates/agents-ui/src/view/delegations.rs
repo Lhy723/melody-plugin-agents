@@ -211,7 +211,7 @@ impl AgentsView {
     }
 }
 
-fn delegation_tone(status: &str) -> ColorToken {
+pub(super) fn delegation_tone(status: &str) -> ColorToken {
     match status.trim().to_ascii_lowercase().as_str() {
         "done" | "success" => ColorToken::Success,
         "failed" | "error" => ColorToken::Danger,

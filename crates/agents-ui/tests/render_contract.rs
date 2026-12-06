@@ -436,3 +436,183 @@ fn alert_tones_come_from_the_semantic_palette() {
     });
     assert!(tones.contains(&ColorToken::Danger));
 }
+
+// ───────────────────── Token 页筛选与分页 ─────────────────────
+
+fn open_tokens(view: &mut AgentsView) {
+    view.handle(agents_ui::UiEvent::TabSelected {
+        id: "center-tabs".to_string(),
+        tab_id: "center-tab-tokens".to_string(),
+    });
+}
+
+#[test]
+fn token_filters_emit_a_load_with_the_selected_dimension() {
+    let mut view = fixture();
+    view.apply(ViewUpdate::TokenSummary { summary: tokens() });
+    open_tokens(&mut view);
+    let tree = view.render();
+    must(tree.validate());
+
+    for id in [
+        "tokens-filter-workspace",
+        "tokens-filter-agent",
+        "tokens-filter-model",
+        "tokens-filter-range",
+    ] {
+        assert!(find(&tree, id).is_some(), "{id} 必须渲染出来");
+    }
+
+    // 选工作区：发出带该工作区、页码回到 1 的查询。
+    let effects = view.handle(agents_ui::UiEvent::SelectChanged {
+        id: "tokens-filter-workspace".to_string(),
+        value: "w1".to_string(),
+    });
+    assert_eq!(
+        effects,
+        vec![agents_ui::Effect::LoadTokens {
+            query: agents_ui::TokenQuery {
+                workspace_id: "w1".to_string(),
+                page: 1,
+                ..agents_ui::TokenQuery::default()
+            }
+        }]
+    );
+
+    // 「全部」占位值翻译回空串（宿主不接受空 value）。
+    let effects = view.handle(agents_ui::UiEvent::SelectChanged {
+        id: "tokens-filter-workspace".to_string(),
+        value: agents_ui::TOKEN_FILTER_ALL.to_string(),
+    });
+    assert_eq!(
+        effects,
+        vec![agents_ui::Effect::LoadTokens {
+            query: agents_ui::TokenQuery {
+                workspace_id: String::new(),
+                page: 1,
+                ..agents_ui::TokenQuery::default()
+            }
+        }]
+    );
+}
+
+#[test]
+fn token_pagination_clamps_to_the_real_page_count() {
+    let mut view = fixture();
+    let mut summary = tokens();
+    summary.page = agents_ui::TokenPageVm {
+        page: 2,
+        page_size: agents_ui::TOKEN_PAGE_SIZE,
+        total_rows: 120,
+        total_pages: 3,
+    };
+    summary.filter.workspace_id = "w1".to_string();
+    view.apply(ViewUpdate::TokenSummary { summary });
+    open_tokens(&mut view);
+    let tree = view.render();
+    must(tree.validate());
+    let text = flat_text(&tree);
+    assert!(text.contains("第 2 / 3 页"), "{text}");
+    assert!(text.contains("共 120 条"), "{text}");
+
+    let effects = view.handle(agents_ui::UiEvent::ButtonClick {
+        id: "tokens-next".to_string(),
+    });
+    assert_eq!(
+        effects,
+        vec![agents_ui::Effect::LoadTokens {
+            query: agents_ui::TokenQuery {
+                workspace_id: "w1".to_string(),
+                page: 3,
+                ..agents_ui::TokenQuery::default()
+            }
+        }]
+    );
+
+    // 上一页从刚翻到的第 3 页回到第 2 页（不是直接跳回第 1 页）。
+    let effects = view.handle(agents_ui::UiEvent::ButtonClick {
+        id: "tokens-prev".to_string(),
+    });
+    assert_eq!(
+        effects,
+        vec![agents_ui::Effect::LoadTokens {
+            query: agents_ui::TokenQuery {
+                workspace_id: "w1".to_string(),
+                page: 2,
+                ..agents_ui::TokenQuery::default()
+            }
+        }]
+    );
+}
+
+#[test]
+fn token_page_buttons_are_disabled_at_the_edges() {
+    let mut view = fixture();
+    let mut summary = tokens();
+    summary.page = agents_ui::TokenPageVm {
+        page: 1,
+        page_size: agents_ui::TOKEN_PAGE_SIZE,
+        total_rows: 10,
+        total_pages: 1,
+    };
+    view.apply(ViewUpdate::TokenSummary { summary });
+    open_tokens(&mut view);
+    let tree = view.render();
+    must(tree.validate());
+    for id in ["tokens-prev", "tokens-next"] {
+        match some(find(&tree, id), id) {
+            ViewNode::Button { disabled, .. } => assert!(*disabled, "{id} 在边界上要禁用"),
+            _ => panic!("{id} 必须是 Button"),
+        }
+    }
+    // 禁用状态下点击不产生查询（页面不会因为一次无效点击重新聚合）。
+    let effects = view.handle(agents_ui::UiEvent::ButtonClick {
+        id: "tokens-next".to_string(),
+    });
+    assert!(effects.is_empty(), "{effects:?}");
+}
+
+// ───────────────────── 本地服务 token 展示 ─────────────────────
+
+#[test]
+fn local_server_token_is_shown_only_while_the_service_runs() {
+    let mut view = fixture();
+    // 设置页默认停在「通用」；切到「同步」分区才看得到本地服务那一段。
+    view.handle(agents_ui::UiEvent::TabSelected {
+        id: "settings-tabs".to_string(),
+        tab_id: "settings-tab-sync".to_string(),
+    });
+    let tree = view.render_page(PageId::Settings);
+    must(tree.validate());
+    match some(find(&tree, "sync-local-server-token"), "token 输入框") {
+        ViewNode::Input { value, .. } => {
+            assert!(value.is_empty(), "服务未启动时不该显示 token：{value}")
+        }
+        _ => panic!("token 必须是 Input"),
+    }
+
+    view.apply(ViewUpdate::LocalServerToken {
+        port: 8790,
+        token: "abc123".to_string(),
+    });
+    let tree = view.render_page(PageId::Settings);
+    must(tree.validate());
+    match some(find(&tree, "sync-local-server-token"), "token 输入框") {
+        ViewNode::Input { value, .. } => {
+            assert!(value.contains("8790"), "{value}");
+            assert!(value.contains("abc123"), "{value}");
+        }
+        _ => panic!("token 必须是 Input"),
+    }
+
+    view.apply(ViewUpdate::LocalServerToken {
+        port: 0,
+        token: String::new(),
+    });
+    let tree = view.render_page(PageId::Settings);
+    must(tree.validate());
+    match some(find(&tree, "sync-local-server-token"), "token 输入框") {
+        ViewNode::Input { value, .. } => assert!(value.is_empty(), "关掉后要清空：{value}"),
+        _ => panic!("token 必须是 Input"),
+    }
+}

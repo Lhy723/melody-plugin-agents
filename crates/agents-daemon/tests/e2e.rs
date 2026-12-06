@@ -1764,7 +1764,7 @@ fn v2_host_actions_pick_path_authorize_dir_and_clipboard() -> TestResult {
 }
 
 #[test]
-fn v2_notification_carries_action_id_and_invoke_is_refused() -> TestResult {
+fn v2_notification_carries_action_id_and_unknown_invoke_is_rejected() -> TestResult {
     let config = tempfile::tempdir()?;
     let authorized = tempfile::tempdir()?;
     let plugin = tempfile::tempdir()?;
@@ -1772,11 +1772,11 @@ fn v2_notification_carries_action_id_and_invoke_is_refused() -> TestResult {
     daemon.start(serde_json::json!({}))?;
     let _ = daemon.recv_kind("ready", Duration::from_secs(5));
 
-    // 未声明 exports：invoke 必须立刻收到「不支持」应答，而不是超时。
+    // 未知方法：invoke 必须立刻收到「未知能力」应答，而不是超时。
     daemon.send(&serde_json::json!({
         "type": "invoke",
         "request_id": 51,
-        "method": "melody.agents.search",
+        "method": "agents.search",
         "caller": "melody.other",
         "depth": 1,
         "params": {},
@@ -1786,12 +1786,14 @@ fn v2_notification_carries_action_id_and_invoke_is_refused() -> TestResult {
         .map_err(|error| daemon.attach_stderr(error))?;
     assert_eq!(response["request_id"], 51);
     assert_eq!(response["ok"], false);
+    let error = response["error"].as_str().unwrap_or_default();
     assert!(
-        response["error"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("未导出"),
-        "要明确说明没有导出该能力：{response}"
+        error.contains("未知能力"),
+        "要明确说明方法不存在：{response}"
+    );
+    assert!(
+        error.contains("agents.delegate_task"),
+        "错误文案要列出可用的方法：{response}"
     );
 
     // 通知点击：未知 action_id 不能崩，也不能切到不存在的会话。
@@ -1805,6 +1807,173 @@ fn v2_notification_carries_action_id_and_invoke_is_refused() -> TestResult {
         .recv_kind("response", Duration::from_secs(5))
         .map_err(|error| daemon.attach_stderr(error))?;
     assert_eq!(ack["ok"], true);
+    daemon.shutdown()?;
+    Ok(())
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 12. `[[exports]]` 能力总线：invoke 真的路由到服务
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// 发一次 `invoke` 并返回它的 `response`。
+fn invoke(
+    daemon: &mut Daemon,
+    request_id: u64,
+    method: &str,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, Box<dyn Error>> {
+    daemon.send(&serde_json::json!({
+        "type": "invoke",
+        "request_id": request_id,
+        "method": method,
+        "caller": "melody.other",
+        "depth": 1,
+        "params": params,
+    }))?;
+    let response = daemon
+        .recv_kind("response", Duration::from_secs(10))
+        .map_err(|error| daemon.attach_stderr(error))?;
+    assert_eq!(response["request_id"], request_id);
+    Ok(response)
+}
+
+#[test]
+fn exported_capabilities_execute_against_real_services() -> TestResult {
+    let config = tempfile::tempdir()?;
+    let authorized = tempfile::tempdir()?;
+    let plugin = tempfile::tempdir()?;
+    let root = authorized.path().join("ws");
+    std::fs::create_dir_all(&root)?;
+    let db_path = config.path().join("agents.db");
+    seed_fake_agent(&db_path)?;
+
+    // 预置一个工作区：能力调用按 id 找它，找不到就应当报错。
+    let workspace_id = {
+        let db = Db::open(&db_path)?;
+        db.migrate()?;
+        let workspace = agents_db::Workspace::new("能力总线", root.to_string_lossy().to_string());
+        agents_db::WorkspaceRepo::new(db.clone()).insert(&workspace)?;
+        workspace.id
+    };
+
+    let mut daemon = Daemon::spawn(config, authorized, plugin, &[])?;
+    daemon.start(serde_json::json!({ "default_agent": "fake" }))?;
+
+    // 1) create_todo：真的落一行到 todos。
+    let response = invoke(
+        &mut daemon,
+        60,
+        "agents.create_todo",
+        serde_json::json!({
+            "workspace_id": workspace_id,
+            "title": "能力总线建的任务",
+            "prompt": "跑一下",
+        }),
+    )?;
+    assert_eq!(response["ok"], true, "create_todo 失败：{response}");
+    let todo_id = response["result"]["id"]
+        .as_str()
+        .ok_or("create_todo 没有返回 id")?
+        .to_string();
+    assert_eq!(response["result"]["status"], "queued");
+
+    // 2) get_status：按 id 查回同一条待办。
+    let response = invoke(
+        &mut daemon,
+        61,
+        "agents.get_status",
+        serde_json::json!({ "id": todo_id }),
+    )?;
+    assert_eq!(response["ok"], true, "get_status 失败：{response}");
+    assert_eq!(response["result"]["kind"], "todo");
+    assert_eq!(response["result"]["title"], "能力总线建的任务");
+
+    // 3) list_sessions：没有会话时也要返回合法空列表，而不是报错。
+    let response = invoke(
+        &mut daemon,
+        62,
+        "agents.list_sessions",
+        serde_json::json!({ "workspace_id": workspace_id }),
+    )?;
+    assert_eq!(response["ok"], true, "list_sessions 失败：{response}");
+    assert_eq!(response["result"]["count"], 0);
+    assert!(
+        response["result"]["sessions"]
+            .as_array()
+            .map(Vec::is_empty)
+            .unwrap_or(false),
+        "空工作区要返回空数组：{response}"
+    );
+
+    // 4) delegate_task：真的建出一条委托，且能按 id 查回。
+    let response = invoke(
+        &mut daemon,
+        63,
+        "agents.delegate_task",
+        serde_json::json!({
+            "workspace_id": workspace_id,
+            "prompt": "帮我看看这个仓库",
+            "agent_id": "fake",
+        }),
+    )?;
+    assert_eq!(response["ok"], true, "delegate_task 失败：{response}");
+    let task_id = response["result"]["task_id"]
+        .as_str()
+        .ok_or("delegate_task 没有返回 task_id")?
+        .to_string();
+    assert!(task_id.starts_with("delegation-"), "{task_id}");
+
+    let response = invoke(
+        &mut daemon,
+        64,
+        "agents.get_status",
+        serde_json::json!({ "id": task_id, "kind": "delegation" }),
+    )?;
+    assert_eq!(response["ok"], true, "查委托失败：{response}");
+    assert_eq!(response["result"]["kind"], "delegation");
+    assert_eq!(response["result"]["agent"], "Fake ACP");
+
+    // 5) 参数校验：缺必填字段 / 未知工作区都要回 ok=false 且说明原因。
+    let response = invoke(&mut daemon, 65, "agents.create_todo", serde_json::json!({}))?;
+    assert_eq!(response["ok"], false);
+    assert!(
+        response["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("workspace_id"),
+        "缺参数要指明是哪一个：{response}"
+    );
+
+    let response = invoke(
+        &mut daemon,
+        66,
+        "agents.create_todo",
+        serde_json::json!({ "workspace_id": "no-such-workspace", "title": "x" }),
+    )?;
+    assert_eq!(response["ok"], false);
+    assert!(
+        response["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("不存在"),
+        "未知工作区要说清楚：{response}"
+    );
+
+    let response = invoke(
+        &mut daemon,
+        67,
+        "agents.get_status",
+        serde_json::json!({ "id": "nothing-here" }),
+    )?;
+    assert_eq!(response["ok"], false);
+    assert!(
+        response["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("找不到"),
+        "查不到要说清楚：{response}"
+    );
+
     daemon.shutdown()?;
     Ok(())
 }

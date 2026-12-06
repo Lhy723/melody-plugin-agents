@@ -259,7 +259,7 @@ fn imported_session_shows_source_state_and_continue_semantics() {
     let tree = view.render();
     let text = flat_text(&tree);
     assert!(text.contains("历史回放 · 源已失效"), "{text}");
-    assert!(text.contains("发送将开启新会话"), "{text}");
+    assert!(text.contains("续接将用历史种子"), "{text}");
 
     let mut resumed = sessions();
     if let Some(session) = resumed.first_mut() {
@@ -270,7 +270,7 @@ fn imported_session_shows_source_state_and_continue_semantics() {
     view.apply(ViewUpdate::Sessions { sessions: resumed });
     let text = flat_text(&view.render());
     assert!(text.contains("历史回放 · 源可用"), "{text}");
-    assert!(text.contains("可续接"), "{text}");
+    assert!(text.contains("可原地续接"), "{text}");
 }
 
 #[test]

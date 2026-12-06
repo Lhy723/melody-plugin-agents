@@ -50,6 +50,65 @@ fn map_summary(row: &Row<'_>, offset: usize) -> DbResult<TokenSummary> {
     })
 }
 
+/// 明细查询的多维筛选条件。
+///
+/// 每个字段都是「空 = 不限」：`workspace_id` / `agent_id` / `model` 是精确匹配，
+/// `from_ms` / `to_ms` 是按日桶的闭区间（都会被 [`day_start_ms`] 归一）。
+/// 聚合与明细分页共用同一套条件，避免「表头算的是全量、表格列的是筛选后」。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TokenFilter {
+    /// 工作区 id。
+    pub workspace_id: Option<String>,
+    /// Agent id。
+    pub agent_id: Option<String>,
+    /// 模型名。
+    pub model: Option<String>,
+    /// 起始日（含，毫秒时间戳）。
+    pub from_ms: Option<i64>,
+    /// 结束日（含，毫秒时间戳）。
+    pub to_ms: Option<i64>,
+}
+
+impl TokenFilter {
+    /// 生成 `WHERE` 子句与参数（参数顺序与占位符一致）。
+    ///
+    /// 全部条件都用 `?n` 绑定，不做字符串拼接 —— 这三个字段都直接来自界面输入。
+    fn where_clause(&self) -> (String, Vec<Box<dyn rusqlite::ToSql>>) {
+        let mut clauses: Vec<String> = Vec::new();
+        let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+        let mut push = |clause: &str, value: Box<dyn rusqlite::ToSql>| {
+            params.push(value);
+            clauses.push(clause.replace('?', &format!("?{}", params.len())));
+        };
+        if let Some(workspace) = self.workspace_id.as_deref().filter(|v| !v.is_empty()) {
+            push("workspace_id = ?", Box::new(workspace.to_string()));
+        }
+        if let Some(agent) = self.agent_id.as_deref().filter(|v| !v.is_empty()) {
+            push("agent_id = ?", Box::new(agent.to_string()));
+        }
+        if let Some(model) = self.model.as_deref().filter(|v| !v.is_empty()) {
+            push("model = ?", Box::new(model.to_string()));
+        }
+        if let Some(from) = self.from_ms {
+            push("date >= ?", Box::new(day_start_ms(from)));
+        }
+        if let Some(to) = self.to_ms {
+            push("date <= ?", Box::new(day_start_ms(to)));
+        }
+        let where_sql = if clauses.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", clauses.join(" AND "))
+        };
+        (where_sql, params)
+    }
+
+    /// 把参数列表转成 `&[&dyn ToSql]`（rusqlite 的 `params_from_iter` 需要）。
+    fn param_refs(params: &[Box<dyn rusqlite::ToSql>]) -> Vec<&dyn rusqlite::ToSql> {
+        params.iter().map(|value| value.as_ref()).collect()
+    }
+}
+
 /// `token_usage` 表的读写入口。
 pub struct TokenUsageRepo {
     db: Db,
@@ -130,6 +189,181 @@ impl TokenUsageRepo {
         self.db.with_conn(|conn| {
             let changed = execute(conn, "DELETE FROM token_usage WHERE id = ?1", params![id])?;
             Ok(changed > 0)
+        })
+    }
+
+    /// 按筛选条件分页列出原始用量记录（日期倒序）。
+    pub fn list_page_filtered(
+        &self,
+        filter: &TokenFilter,
+        offset: i64,
+        limit: i64,
+    ) -> DbResult<Vec<TokenUsage>> {
+        let (offset, limit) = checked_paging(offset, limit)?;
+        let (where_sql, params) = filter.where_clause();
+        self.db.with_conn(|conn| {
+            let sql = format!(
+                "SELECT {COLUMNS} FROM token_usage {where_sql}
+                 ORDER BY date DESC, id ASC
+                 LIMIT ?{} OFFSET ?{}",
+                params.len() + 1,
+                params.len() + 2
+            );
+            let mut refs = TokenFilter::param_refs(&params);
+            refs.push(&limit);
+            refs.push(&offset);
+            query_all(conn, &sql, rusqlite::params_from_iter(refs), map_row)
+        })
+    }
+
+    /// 按筛选条件统计记录数。
+    pub fn count_filtered(&self, filter: &TokenFilter) -> DbResult<i64> {
+        let (where_sql, params) = filter.where_clause();
+        self.db.with_conn(|conn| {
+            let sql = format!("SELECT COUNT(*) FROM token_usage {where_sql}");
+            query_i64(
+                conn,
+                &sql,
+                rusqlite::params_from_iter(TokenFilter::param_refs(&params)),
+            )
+        })
+    }
+
+    /// 按筛选条件汇总。
+    pub fn summary_filtered(&self, filter: &TokenFilter) -> DbResult<TokenSummary> {
+        let (where_sql, params) = filter.where_clause();
+        self.db.with_conn(|conn| {
+            let sql = format!("SELECT {SUMMARY_PROJECTION} FROM token_usage {where_sql}");
+            let summary = query_optional(
+                conn,
+                &sql,
+                rusqlite::params_from_iter(TokenFilter::param_refs(&params)),
+                |row| map_summary(row, 0),
+            )?;
+            Ok(summary.unwrap_or_else(TokenSummary::zero))
+        })
+    }
+
+    /// 按筛选条件做「按某一列分组」的聚合。
+    fn grouped_by_filtered(
+        &self,
+        filter: &TokenFilter,
+        key_sql: &str,
+    ) -> DbResult<Vec<UsageBucket>> {
+        let (where_sql, params) = filter.where_clause();
+        self.db.with_conn(|conn| {
+            let sql = format!(
+                "SELECT {key_sql} AS bucket, {SUMMARY_PROJECTION}
+                 FROM token_usage
+                 {where_sql}
+                 GROUP BY bucket
+                 ORDER BY bucket ASC"
+            );
+            query_all(
+                conn,
+                &sql,
+                rusqlite::params_from_iter(TokenFilter::param_refs(&params)),
+                |row| {
+                    Ok(UsageBucket {
+                        key: row.get(0)?,
+                        summary: map_summary(row, 1)?,
+                    })
+                },
+            )
+        })
+    }
+
+    /// 按筛选条件按模型聚合。
+    pub fn summary_by_model_filtered(&self, filter: &TokenFilter) -> DbResult<Vec<UsageBucket>> {
+        self.grouped_by_filtered(filter, "COALESCE(model, '')")
+    }
+
+    /// 按筛选条件按工作区聚合。
+    pub fn summary_by_workspace_filtered(
+        &self,
+        filter: &TokenFilter,
+    ) -> DbResult<Vec<UsageBucket>> {
+        self.grouped_by_filtered(filter, "COALESCE(workspace_id, '')")
+    }
+
+    /// 按筛选条件按 Agent 聚合。
+    pub fn summary_by_agent_filtered(&self, filter: &TokenFilter) -> DbResult<Vec<UsageBucket>> {
+        self.grouped_by_filtered(filter, "COALESCE(agent_id, '')")
+    }
+
+    /// 按筛选条件按日聚合。
+    pub fn summary_by_day_filtered(
+        &self,
+        filter: &TokenFilter,
+        from_ms: i64,
+        to_ms: i64,
+    ) -> DbResult<Vec<UsageBucket>> {
+        let (mut where_sql, mut params) = filter.where_clause();
+        let mut extra: Vec<Box<dyn rusqlite::ToSql>> = vec![
+            Box::new(day_start_ms(from_ms)),
+            Box::new(day_start_ms(to_ms)),
+        ];
+        let mut clauses = Vec::new();
+        if !where_sql.is_empty() {
+            clauses.push(where_sql.trim_start_matches("WHERE ").to_string());
+        }
+        clauses.push(format!("date >= ?{}", params.len() + 1));
+        clauses.push(format!("date <= ?{}", params.len() + 2));
+        where_sql = format!("WHERE {}", clauses.join(" AND "));
+        params.append(&mut extra);
+        self.db.with_conn(|conn| {
+            let sql = format!(
+                "SELECT CAST(date / {DAY_MS} AS INTEGER) AS bucket, {SUMMARY_PROJECTION}
+                 FROM token_usage
+                 {where_sql}
+                 GROUP BY bucket
+                 ORDER BY bucket ASC"
+            );
+            query_all(
+                conn,
+                &sql,
+                rusqlite::params_from_iter(TokenFilter::param_refs(&params)),
+                |row| {
+                    let bucket: i64 = row.get(0)?;
+                    Ok(UsageBucket {
+                        key: date_key(bucket * DAY_MS),
+                        summary: map_summary(row, 1)?,
+                    })
+                },
+            )
+        })
+    }
+
+    /// 全部工作区 id（筛选下拉的候选值）。
+    pub fn distinct_workspaces(&self) -> DbResult<Vec<String>> {
+        self.distinct_column("workspace_id")
+    }
+
+    /// 全部 Agent id。
+    pub fn distinct_agents(&self) -> DbResult<Vec<String>> {
+        self.distinct_column("agent_id")
+    }
+
+    /// 全部模型名。
+    pub fn distinct_models(&self) -> DbResult<Vec<String>> {
+        self.distinct_column("model")
+    }
+
+    /// 某一列的去重取值（NULL 与空串被跳过，结果按字典序）。
+    fn distinct_column(&self, column: &str) -> DbResult<Vec<String>> {
+        self.db.with_conn(|conn| {
+            let sql = format!(
+                "SELECT DISTINCT {column} FROM token_usage
+                 WHERE {column} IS NOT NULL AND {column} != ''
+                 ORDER BY {column} ASC"
+            );
+            let mut statement = conn.prepare(&sql)?;
+            let mut rows = statement.query([])?;
+            let mut values = Vec::new();
+            while let Some(row) = rows.next()? {
+                values.push(row.get::<_, String>(0)?);
+            }
+            Ok(values)
         })
     }
 

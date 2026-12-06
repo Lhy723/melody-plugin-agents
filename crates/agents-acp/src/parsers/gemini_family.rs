@@ -75,6 +75,9 @@ pub(crate) fn parse(
     let (messages, start_time) = match &value {
         Value::Array(items) => (items.as_slice(), None),
         Value::Object(object) => {
+            // 根上的 `sessionId` 就是 Agent 自己的会话 id：导入后可以原地续接。
+            transcript.native_session_id = string_field(object, &["sessionId", "session_id"])
+                .filter(|value| !value.trim().is_empty());
             let start = object
                 .get("startTime")
                 .or_else(|| object.get("start_time"))

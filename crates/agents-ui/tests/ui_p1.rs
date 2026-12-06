@@ -8,8 +8,8 @@ mod common;
 
 use agents_protocol::ViewNode;
 use agents_ui::{
-    AgentsView, AutomationRunVm, BranchVm, CustomAgentVm, Effect, FileTabVm, TodoStatus, TodoVm,
-    UiEvent, ViewUpdate, WorkspaceVm,
+    AgentsView, AutomationRunVm, BranchVm, CustomAgentVm, DelegationVm, Effect, FileTabVm,
+    TodoStatus, TodoVm, UiEvent, ViewUpdate, WorkspaceVm,
 };
 
 use common::*;
@@ -19,6 +19,13 @@ fn click(id: &str) -> UiEvent {
 }
 
 fn input(id: &str, value: &str) -> UiEvent {
+    UiEvent::InputChanged {
+        id: id.to_string(),
+        value: value.to_string(),
+    }
+}
+
+fn textarea(id: &str, value: &str) -> UiEvent {
     UiEvent::InputChanged {
         id: id.to_string(),
         value: value.to_string(),
@@ -1312,4 +1319,212 @@ fn new_effects_round_trip_through_json() -> Result<(), serde_json::Error> {
         assert_eq!(decoded, effect);
     }
     Ok(())
+}
+
+// ───────────────────── 对话流里的委托进度卡 ─────────────────────
+
+/// 本会话派出去的一条委托（`parent_session_id` 指向当前活动会话）。
+fn session_delegation(parent: Option<&str>, task_id: &str, status: &str) -> DelegationVm {
+    DelegationVm {
+        task_id: task_id.to_string(),
+        agent: "Codex CLI".to_string(),
+        prompt: "补齐会话解析器的单元测试".to_string(),
+        percent: 40,
+        message: "正在读取 src/session.rs".to_string(),
+        status: status.to_string(),
+        depth: 0,
+        queue_position: None,
+        parent_session_id: parent.map(str::to_string),
+    }
+}
+
+#[test]
+fn conversation_shows_progress_cards_for_this_sessions_delegations() {
+    let mut view = fixture();
+    let tree = rendered(&view);
+    assert!(
+        find(&tree, "conv-delegation-cards").is_none(),
+        "没有委托时不该渲染卡片区"
+    );
+
+    let session_id = some(view.active_session_id(), "夹具里应当有一个活动会话");
+    view.apply(ViewUpdate::Delegations {
+        items: vec![
+            session_delegation(Some(session_id), "task-1", "running"),
+            session_delegation(None, "task-2", "running"),
+            session_delegation(Some("other-session"), "task-3", "done"),
+        ],
+    });
+    let tree = rendered(&view);
+    let text = flat_text(&tree);
+    assert!(find(&tree, "conv-delegation-cards").is_some());
+    assert!(
+        find(&tree, "conv-delegation-card-task-1").is_some(),
+        "本会话的委托要有卡片：{text}"
+    );
+    assert!(
+        find(&tree, "conv-delegation-card-task-2").is_none(),
+        "别的会话 / 无父会话的委托不该出现在本会话的对话流里"
+    );
+    assert!(find(&tree, "conv-delegation-card-task-3").is_none());
+    assert!(text.contains("本会话的子任务"), "{text}");
+}
+
+#[test]
+fn conversation_cards_steer_and_cancel_by_task_id() {
+    let mut view = fixture();
+    let session_id = some(view.active_session_id(), "夹具里应当有一个活动会话");
+    view.apply(ViewUpdate::Delegations {
+        items: vec![
+            session_delegation(Some(session_id), "task-1", "running"),
+            session_delegation(Some(session_id), "task-2", "running"),
+        ],
+    });
+    rendered(&view);
+
+    view.handle(input("conv-delegation-card-steer-task-2", "换个方向"));
+    let effects = view.handle(click("conv-delegation-card-steer-send-task-2"));
+    assert_eq!(
+        effects,
+        vec![Effect::SteerDelegation {
+            task_id: "task-2".to_string(),
+            text: "换个方向".to_string(),
+        }],
+        "按 task_id 寻址：引导只能发给输入的那一条"
+    );
+
+    let effects = view.handle(click("conv-delegation-card-cancel-task-1"));
+    assert_eq!(
+        effects,
+        vec![Effect::CancelDelegation {
+            task_id: "task-1".to_string()
+        }]
+    );
+}
+
+#[test]
+fn finished_delegation_card_hides_actions() {
+    let mut view = fixture();
+    let session_id = some(view.active_session_id(), "夹具里应当有一个活动会话");
+    view.apply(ViewUpdate::Delegations {
+        items: vec![session_delegation(Some(session_id), "task-1", "done")],
+    });
+    let tree = rendered(&view);
+    assert!(find(&tree, "conv-delegation-card-task-1").is_some());
+    assert!(
+        find(&tree, "conv-delegation-card-cancel-task-1").is_none(),
+        "已结束的委托不该还能取消"
+    );
+    assert!(flat_text(&tree).contains("已结束"));
+}
+
+// ───────────────────── Office 新建 / 编辑工作流 ─────────────────────
+
+#[test]
+fn office_new_modal_creates_a_document_with_the_selected_kind() {
+    let mut view = fixture();
+    open_tab(&mut view, "center-tabs", "center-tab-office");
+    let effects = view.handle(click("office-new"));
+    assert!(effects.is_empty(), "打开模态不该有副作用");
+
+    let tree = rendered(&view);
+    assert!(find(&tree, "modal-office-new").is_some());
+    assert!(find(&tree, "office-new-path").is_some());
+
+    // 换类型会把扩展名一起改掉，用户不用手改路径。
+    view.handle(input("office-new-path", "/tmp/报表.docx"));
+    view.handle(select("office-new-kind", "xlsx"));
+    let tree = rendered(&view);
+    match some(find(&tree, "office-new-path"), "路径输入框") {
+        ViewNode::Input { value, .. } => {
+            assert_eq!(value, "/tmp/报表.xlsx", "换类型要同步改扩展名")
+        }
+        _ => panic!("路径必须是 Input"),
+    }
+
+    view.handle(input("office-new-title", "季度报表"));
+    view.handle(textarea("office-new-body", "月份,收入\n一月,1200"));
+    let effects = view.handle(click("office-new-create"));
+    assert_eq!(
+        effects,
+        vec![Effect::CreateOfficeDocument {
+            path: "/tmp/报表.xlsx".to_string(),
+            kind: "xlsx".to_string(),
+            title: "季度报表".to_string(),
+            body: "月份,收入\n一月,1200".to_string(),
+        }]
+    );
+    assert!(
+        find(&rendered(&view), "modal-office-new").is_none(),
+        "提交后模态要收起"
+    );
+}
+
+#[test]
+fn office_new_modal_rejects_mismatched_extension_and_empty_content() {
+    let mut view = fixture();
+    open_tab(&mut view, "center-tabs", "center-tab-office");
+    view.handle(click("office-new"));
+    view.handle(input("office-new-path", "/tmp/文档.docx"));
+    // 只有路径、没有内容：创建按钮必须禁用，点了也没效果。
+    let tree = rendered(&view);
+    assert!(button_disabled(&tree, "office-new-create"));
+    assert!(view.handle(click("office-new-create")).is_empty());
+
+    // 有内容但扩展名与类型不符：同样不提交。
+    view.handle(input("office-new-title", "标题"));
+    view.handle(select("office-new-kind", "xlsx"));
+    // 换类型会把路径改成 .xlsx，这里再手动改回不一致的扩展名。
+    view.handle(input("office-new-path", "/tmp/文档.docx"));
+    let tree = rendered(&view);
+    assert!(
+        button_disabled(&tree, "office-new-create"),
+        "扩展名与类型不一致时不能提交"
+    );
+    assert!(view.handle(click("office-new-create")).is_empty());
+}
+
+#[test]
+fn office_editor_only_appears_for_writable_office_formats() {
+    let mut view = fixture();
+    view.apply(ViewUpdate::OfficePreview {
+        path: "/tmp/合同.docx".to_string(),
+        kind: "word".to_string(),
+        title: "合同".to_string(),
+        markdown: Some("第一段".to_string()),
+        rows: None,
+        note: String::new(),
+        sheets: Vec::new(),
+        active_sheet: String::new(),
+    });
+    open_tab(&mut view, "center-tabs", "center-tab-office");
+    let tree = rendered(&view);
+    assert!(find(&tree, "office-editor").is_some());
+    assert!(find(&tree, "office-edit-mode").is_some());
+
+    view.handle(textarea("office-edit-body", "追加的一段"));
+    let effects = view.handle(click("office-edit-apply"));
+    assert_eq!(
+        effects,
+        vec![Effect::EditOfficeDocument {
+            path: "/tmp/合同.docx".to_string(),
+            kind: "docx".to_string(),
+            mode: "append".to_string(),
+            body: "追加的一段".to_string(),
+        }]
+    );
+
+    // PDF 不可写：编辑区整个消失。
+    view.apply(ViewUpdate::OfficePreview {
+        path: "/tmp/说明.pdf".to_string(),
+        kind: "pdf".to_string(),
+        title: "说明".to_string(),
+        markdown: Some("正文".to_string()),
+        rows: None,
+        note: String::new(),
+        sheets: Vec::new(),
+        active_sheet: String::new(),
+    });
+    let tree = rendered(&view);
+    assert!(find(&tree, "office-editor").is_none(), "PDF 不该出现编辑区");
 }

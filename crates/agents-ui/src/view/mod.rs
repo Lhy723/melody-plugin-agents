@@ -129,6 +129,30 @@ struct AutomationDraft {
     prompt: String,
     workspace_id: String,
     enabled: bool,
+    /// 离线漏跑时是否补跑一次。
+    catch_up_missed: bool,
+}
+
+/// 「新建 Office 文档」模态的草稿。
+#[derive(Debug, Clone)]
+struct OfficeNewDraft {
+    open: bool,
+    path: String,
+    kind: String,
+    title: String,
+    body: String,
+}
+
+impl Default for OfficeNewDraft {
+    fn default() -> Self {
+        Self {
+            open: false,
+            path: String::new(),
+            kind: "docx".to_string(),
+            title: String::new(),
+            body: String::new(),
+        }
+    }
 }
 
 /// 仓库连接表单的草稿。
@@ -842,6 +866,8 @@ pub struct AgentsView {
     board: Vec<BoardCardVm>,
     board_columns: u8,
     tokens: TokenSummaryVm,
+    /// Token 页当前的筛选 + 页码（改变时发 `LoadTokens`）。
+    token_query: TokenQuery,
     usage_today: UsageToday,
 
     // —— 扩展（设置页内） ——
@@ -861,6 +887,9 @@ pub struct AgentsView {
     custom_agent_args: String,
     custom_agent_env: String,
     local_server: bool,
+    /// 本地服务的访问 token 与端口（`port == 0` 表示没启动）。
+    local_server_port: u16,
+    local_server_token: String,
     sync_config: String,
     sync_configs: Vec<ViewSelectOption>,
 
@@ -873,6 +902,11 @@ pub struct AgentsView {
     repo_test: Option<RepoTestResult>,
     office: Option<office::OfficePreviewState>,
     office_path: String,
+    /// 「新建 Office 文档」模态的草稿。
+    office_new: OfficeNewDraft,
+    /// 预览页的编辑草稿（模式 + 正文）。
+    office_edit_mode: String,
+    office_edit_body: String,
     browser_available: bool,
     browser_tabs: Vec<BrowserTabVm>,
     browser_cua: bool,
@@ -1062,6 +1096,7 @@ impl AgentsView {
             board: Vec::new(),
             board_columns: DEFAULT_BOARD_COLUMNS,
             tokens: TokenSummaryVm::default(),
+            token_query: TokenQuery::default(),
             usage_today: UsageToday::default(),
 
             skills: Vec::new(),
@@ -1080,6 +1115,8 @@ impl AgentsView {
             custom_agent_args: String::new(),
             custom_agent_env: String::new(),
             local_server: false,
+            local_server_port: 0,
+            local_server_token: String::new(),
             sync_config: DEFAULT_SYNC_CONFIG.to_string(),
             sync_configs: default_sync_configs(),
 
@@ -1091,6 +1128,9 @@ impl AgentsView {
             repo_test: None,
             office: None,
             office_path: String::new(),
+            office_new: OfficeNewDraft::default(),
+            office_edit_mode: "append".to_string(),
+            office_edit_body: String::new(),
             browser_available: false,
             browser_tabs: Vec::new(),
             browser_cua: false,
@@ -2075,6 +2115,65 @@ impl AgentsView {
                     purpose: "office".to_string(),
                 });
             }
+            OFFICE_NEW => {
+                self.office_new = OfficeNewDraft {
+                    open: true,
+                    // 默认路径落在当前预览文件的同目录，省得用户手敲绝对路径。
+                    path: self
+                        .office
+                        .as_ref()
+                        .and_then(|preview| {
+                            std::path::Path::new(&preview.path).parent().map(|parent| {
+                                parent.join("新建文档.docx").to_string_lossy().into_owned()
+                            })
+                        })
+                        .unwrap_or_default(),
+                    kind: "docx".to_string(),
+                    title: String::new(),
+                    body: String::new(),
+                };
+            }
+            OFFICE_NEW_CREATE => {
+                let draft = self.office_new.clone();
+                let extension = std::path::Path::new(draft.path.trim())
+                    .extension()
+                    .and_then(|value| value.to_str())
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                let has_content = !draft.title.trim().is_empty() || !draft.body.trim().is_empty();
+                if !draft.path.trim().is_empty() && extension == draft.kind && has_content {
+                    effects.push(Effect::CreateOfficeDocument {
+                        path: draft.path.trim().to_string(),
+                        kind: draft.kind.clone(),
+                        title: draft.title.clone(),
+                        body: draft.body.clone(),
+                    });
+                    self.office_new = OfficeNewDraft::default();
+                }
+            }
+            OFFICE_NEW_CANCEL => self.office_new = OfficeNewDraft::default(),
+            OFFICE_EDIT_APPLY => {
+                let path = self
+                    .office
+                    .as_ref()
+                    .map(|preview| preview.path.clone())
+                    .unwrap_or_default();
+                let kind = std::path::Path::new(&path)
+                    .extension()
+                    .and_then(|value| value.to_str())
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                let body = self.office_edit_body.trim().to_string();
+                if !path.trim().is_empty() && !body.is_empty() {
+                    effects.push(Effect::EditOfficeDocument {
+                        path,
+                        kind,
+                        mode: self.office_edit_mode.clone(),
+                        body,
+                    });
+                    self.office_edit_body.clear();
+                }
+            }
             OFFICE_OPEN_SYSTEM => {
                 let path = self
                     .office
@@ -2292,6 +2391,7 @@ impl AgentsView {
                     prompt: String::new(),
                     workspace_id: self.default_workspace_id(),
                     enabled: true,
+                    catch_up_missed: false,
                 };
             }
             AUTOMATIONS_CONFIRM => {
@@ -2310,12 +2410,14 @@ impl AgentsView {
                             cron_expr,
                             prompt,
                             enabled: self.automation_modal.enabled,
+                            catch_up_missed: self.automation_modal.catch_up_missed,
                         }),
                         None => effects.push(Effect::AutomationCreate {
                             workspace_id: self.automation_modal.workspace_id.clone(),
                             name,
                             cron_expr,
                             prompt,
+                            catch_up_missed: self.automation_modal.catch_up_missed,
                         }),
                     }
                     self.automation_modal = AutomationDraft::default();
@@ -2508,6 +2610,23 @@ impl AgentsView {
                 }
             }
             DELEGATION_MODAL_CANCEL => self.delegation_modal = DelegationDraft::default(),
+            TOKENS_PREV => {
+                if self.token_query.page > 1 {
+                    self.token_query.page -= 1;
+                    effects.push(Effect::LoadTokens {
+                        query: self.token_query.clone(),
+                    });
+                }
+            }
+            TOKENS_NEXT => {
+                let total_pages = self.tokens.page.total_pages.max(1);
+                if self.token_query.page < total_pages {
+                    self.token_query.page += 1;
+                    effects.push(Effect::LoadTokens {
+                        query: self.token_query.clone(),
+                    });
+                }
+            }
             CONV_LOAD_EARLIER => {
                 if let Some(session_id) = self.active_session.clone() {
                     if self.active_session_has_more() {
@@ -2821,6 +2940,7 @@ impl AgentsView {
                     prompt: automation.prompt.clone().unwrap_or_default(),
                     workspace_id: self.default_workspace_id(),
                     enabled: automation.enabled,
+                    catch_up_missed: automation.catch_up_missed,
                 };
             }
             return;
@@ -2847,6 +2967,27 @@ impl AgentsView {
                     id: connection.id.clone(),
                 });
             }
+            return;
+        }
+        // 对话流里的委托卡按 task_id 寻址（委托页的卡片按下标寻址）。
+        if let Some(task_id) = id.strip_prefix(CONV_DELEGATION_CARD_STEER_SEND_PREFIX) {
+            let text = self
+                .delegation_steer
+                .get(task_id)
+                .map(|text| text.trim().to_string())
+                .unwrap_or_default();
+            if !text.is_empty() {
+                effects.push(Effect::SteerDelegation {
+                    task_id: task_id.to_string(),
+                    text,
+                });
+            }
+            return;
+        }
+        if let Some(task_id) = id.strip_prefix(CONV_DELEGATION_CARD_CANCEL_PREFIX) {
+            effects.push(Effect::CancelDelegation {
+                task_id: task_id.to_string(),
+            });
             return;
         }
         // 先匹配「发送引导」（它比输入框前缀更长），否则 `steer-send-0` 会被
@@ -3004,6 +3145,10 @@ impl AgentsView {
             AUTOMATIONS_NAME => self.automation_modal.name = value,
             AUTOMATIONS_CRON => self.automation_modal.cron = value,
             OFFICE_PATH => self.office_path = value,
+            OFFICE_NEW_PATH => self.office_new.path = value,
+            OFFICE_NEW_TITLE => self.office_new.title = value,
+            OFFICE_NEW_BODY => self.office_new.body = value,
+            OFFICE_EDIT_BODY => self.office_edit_body = value,
             BROWSER_URL => self.browser_url = value,
             BROWSER_CUA_TEXT => self.browser_cua_text = value,
             BROWSER_CUA_KEY => self.browser_cua_key = value,
@@ -3018,6 +3163,10 @@ impl AgentsView {
             SCAFFOLD_NAME => self.scaffold.name = value,
             SCAFFOLD_PARENT => self.scaffold.parent_dir = value,
             _ => {
+                if let Some(task_id) = id.strip_prefix(CONV_DELEGATION_CARD_STEER_PREFIX) {
+                    self.delegation_steer.insert(task_id.to_string(), value);
+                    return;
+                }
                 if let Some(rest) = id.strip_prefix(DELEGATION_STEER_PREFIX) {
                     let index = parse_index(rest);
                     if let Some(task_id) = self
@@ -3069,6 +3218,7 @@ impl AgentsView {
                     self.automation_modal.enabled = value;
                 }
             }
+            AUTOMATIONS_CATCH_UP => self.automation_modal.catch_up_missed = value,
             REPO_CONNECT_TEST_FIRST => self.repo_form.test_first = value,
             SCAFFOLD_REGISTER => self.scaffold.register_workspace = value,
             BROWSER_CUA => {
@@ -3134,6 +3284,46 @@ impl AgentsView {
                 } else {
                     DiffMode::Unified
                 };
+            }
+            TOKENS_FILTER_WORKSPACE
+            | TOKENS_FILTER_AGENT
+            | TOKENS_FILTER_MODEL
+            | TOKENS_FILTER_RANGE => {
+                // 换筛选条件必须回到第 1 页：停在第 3 页上很可能已经没有数据。
+                match id {
+                    TOKENS_FILTER_WORKSPACE => {
+                        self.token_query.workspace_id = TokenQuery::normalize_selection(value)
+                    }
+                    TOKENS_FILTER_AGENT => {
+                        self.token_query.agent_id = TokenQuery::normalize_selection(value)
+                    }
+                    TOKENS_FILTER_MODEL => {
+                        self.token_query.model = TokenQuery::normalize_selection(value)
+                    }
+                    _ => self.token_query.range = value.to_string(),
+                }
+                self.token_query.page = 1;
+                effects.push(Effect::LoadTokens {
+                    query: self.token_query.clone(),
+                });
+            }
+            OFFICE_EDIT_MODE => self.office_edit_mode = value.to_string(),
+            OFFICE_NEW_KIND => {
+                self.office_new.kind = value.to_string();
+                // 换类型时同步改扩展名，否则用户得自己回去改路径。
+                if !self.office_new.path.trim().is_empty() {
+                    let path = std::path::Path::new(&self.office_new.path);
+                    if let Some(parent) = path.parent() {
+                        let stem = path
+                            .file_stem()
+                            .map(|stem| stem.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "新建文档".to_string());
+                        self.office_new.path = parent
+                            .join(format!("{stem}.{value}"))
+                            .to_string_lossy()
+                            .into_owned();
+                    }
+                }
             }
             BOARD_TODO_AGENT => self.todo_agent = value.to_string(),
             SKILLS_AGENT => self.skill_agent = value.to_string(),
@@ -3323,6 +3513,7 @@ impl AgentsView {
                 effects.push(Effect::CloseSettings);
             }
             MODAL_AUTOMATION => self.automation_modal = AutomationDraft::default(),
+            MODAL_OFFICE_NEW => self.office_new = OfficeNewDraft::default(),
             MODAL_AUTOMATION_HISTORY => self.automation_history_open = None,
             MODAL_MERGE_PR => self.merge_open = false,
             MODAL_RESTORE_BACKUP => self.restore_confirm = false,
@@ -4091,7 +4282,28 @@ impl AgentsView {
                     });
                 }
             }
+            ViewUpdate::LocalServerToken { port, token } => {
+                self.local_server_port = port;
+                self.local_server_token = token;
+                self.local_server = port != 0;
+                if self.was_rendered(SETTINGS_BODY) {
+                    let body = self.build_settings_body();
+                    ops.push(ViewPatchOp::ReplaceNode {
+                        id: SETTINGS_BODY.to_string(),
+                        node: body,
+                    });
+                }
+            }
             ViewUpdate::TokenSummary { summary } => {
+                // daemon 回来的筛选值就是「生效的那一份」：把它写回查询状态，
+                // 这样刷新后下拉不会跳回默认值。
+                self.token_query = TokenQuery {
+                    workspace_id: summary.filter.workspace_id.clone(),
+                    agent_id: summary.filter.agent_id.clone(),
+                    model: summary.filter.model.clone(),
+                    range: summary.filter.range.clone(),
+                    page: summary.page.page.max(1),
+                };
                 self.tokens = summary;
                 if self.was_rendered(TOKENS_BODY) {
                     let body = self.build_tokens_body();

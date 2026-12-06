@@ -1034,31 +1034,166 @@ pub struct EnvVar {
     pub value: String,
 }
 
+/// MCP server 的传输方式（ACP `mcpServers` 条目的判别字段）。
+///
+/// ACP 规范里 `mcpServers` 是带 `type` 判别字段的联合：`stdio` 条目带
+/// `command` / `args` / `env`，`http` 与 `sse` 条目带 `url` / `headers`。
+/// 序列化时 `type` 一律写出（省略会让严格实现把它当成未知形态拒收）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum McpTransport {
+    /// 本地子进程。
+    #[default]
+    Stdio,
+    /// 远程 HTTP（Streamable HTTP）。
+    Http,
+    /// 远程 SSE。
+    Sse,
+}
+
+impl McpTransport {
+    /// 落库 / 配置里的字面量。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Stdio => "stdio",
+            Self::Http => "http",
+            Self::Sse => "sse",
+        }
+    }
+
+    /// 从字面量还原（不认识的一律 `None`，由调用方决定是拒绝还是降级）。
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "stdio" => Some(Self::Stdio),
+            "http" | "streamable-http" | "streamable_http" => Some(Self::Http),
+            "sse" => Some(Self::Sse),
+            _ => None,
+        }
+    }
+
+    /// 是否远程（http / sse）。
+    pub fn is_remote(self) -> bool {
+        !matches!(self, Self::Stdio)
+    }
+}
+
 /// 传给 Agent 的 MCP server 配置（`session/new` 的 `mcpServers`）。
+///
+/// stdio 与远程两种形态共用一个结构：ACP 的联合类型在 JSON 上是「同层字段 +
+/// `type` 判别」，用 `Option` 承载另一侧的字段比定义两个 Rust 类型更好对账
+/// （序列化时 `None` 一律不写出，不会出现「stdio 条目带着 url」的脏数据）。
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct McpServerConfig {
     /// 名称（Agent 侧展示用）。
     pub name: String,
-    /// 启动命令。
-    pub command: String,
-    /// 命令参数。
-    #[serde(default)]
+    /// 传输方式。
+    #[serde(rename = "type", default)]
+    pub transport: McpTransport,
+    /// 启动命令（仅 stdio）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    /// 命令参数（仅 stdio）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub args: Vec<String>,
-    /// 环境变量。
-    #[serde(default)]
+    /// 环境变量（仅 stdio）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub env: Vec<EnvVar>,
+    /// 远程地址（仅 http / sse）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// 远程请求头（仅 http / sse，例如 `Authorization: Bearer …`）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub headers: Vec<EnvVar>,
 }
 
 impl McpServerConfig {
-    /// 用命令与参数构造（无 env）。
+    /// 用命令与参数构造一个 stdio 条目（无 env）。
     pub fn new(name: impl Into<String>, command: impl Into<String>, args: Vec<String>) -> Self {
         Self {
             name: name.into(),
-            command: command.into(),
+            transport: McpTransport::Stdio,
+            command: Some(command.into()),
             args,
             env: Vec::new(),
+            url: None,
+            headers: Vec::new(),
         }
+    }
+
+    /// 构造一个远程条目（http / sse）。
+    ///
+    /// `transport` 传 `Stdio` 时退回 [`Self::new`] 的形态是不合理的，因此这里
+    /// 只接受远程形态；调用方拿到的 `None` 表示「这个 transport 不能建远程条目」。
+    pub fn remote(
+        name: impl Into<String>,
+        transport: McpTransport,
+        url: impl Into<String>,
+    ) -> Option<Self> {
+        if !transport.is_remote() {
+            return None;
+        }
+        Some(Self {
+            name: name.into(),
+            transport,
+            command: None,
+            args: Vec::new(),
+            env: Vec::new(),
+            url: Some(url.into()),
+            headers: Vec::new(),
+        })
+    }
+
+    /// 追加一个请求头（远程条目用）。
+    pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.headers.push(EnvVar {
+            name: name.into(),
+            value: value.into(),
+        });
+        self
+    }
+
+    /// 序列化前的自检：stdio 必须有 command，远程必须有 url。
+    ///
+    /// 返回中文原因，调用方决定是丢弃这条还是整批失败。
+    pub fn validate(&self) -> Result<(), String> {
+        if self.name.trim().is_empty() {
+            return Err("MCP Server 名称不能为空".to_string());
+        }
+        match self.transport {
+            McpTransport::Stdio => {
+                if self
+                    .command
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .is_empty()
+                {
+                    return Err(format!(
+                        "MCP Server `{}` 是 stdio 但缺少 command",
+                        self.name
+                    ));
+                }
+            }
+            McpTransport::Http | McpTransport::Sse => {
+                let url = self.url.as_deref().map(str::trim).unwrap_or("");
+                if url.is_empty() {
+                    return Err(format!(
+                        "MCP Server `{}` 是 {} 但缺少 url",
+                        self.name,
+                        self.transport.as_str()
+                    ));
+                }
+                let lower = url.to_ascii_lowercase();
+                if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+                    return Err(format!(
+                        "MCP Server `{}` 的 url 必须是 http(s) 地址：{url}",
+                        self.name
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1307,4 +1442,142 @@ pub fn session_id_of(params: &Value) -> Option<String> {
 /// 拿到反向请求的 id（用于 `respond_permission` 定位）。
 pub fn request_id_of(id: &RpcId) -> RpcId {
     id.clone()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// stdio 条目：`type` 必须写出，远程字段一个都不能出现。
+    #[test]
+    fn stdio_entry_serializes_without_remote_fields() -> Result<(), Box<dyn std::error::Error>> {
+        let mut config =
+            McpServerConfig::new("files", "npx", vec!["-y".to_string(), "srv".to_string()]);
+        config.env.push(EnvVar {
+            name: "TOKEN".to_string(),
+            value: "x".to_string(),
+        });
+        let value = serde_json::to_value(&config)?;
+        assert_eq!(value["type"], "stdio");
+        assert_eq!(value["name"], "files");
+        assert_eq!(value["command"], "npx");
+        assert_eq!(value["args"][1], "srv");
+        assert_eq!(value["env"][0]["name"], "TOKEN");
+        assert!(value.get("url").is_none(), "stdio 条目不该带 url：{value}");
+        assert!(
+            value.get("headers").is_none(),
+            "stdio 条目不该带 headers：{value}"
+        );
+        Ok(())
+    }
+
+    /// 远程条目：带 `type` / `url` / `headers`，不带 command / args / env。
+    #[test]
+    fn remote_entry_serializes_with_url_and_headers() -> Result<(), Box<dyn std::error::Error>> {
+        let config = McpServerConfig::remote("docs", McpTransport::Sse, "https://example.com/sse")
+            .ok_or("远程条目构造失败")?
+            .with_header("Authorization", "Bearer abc");
+        let value = serde_json::to_value(&config)?;
+        assert_eq!(value["type"], "sse");
+        assert_eq!(value["url"], "https://example.com/sse");
+        assert_eq!(value["headers"][0]["name"], "Authorization");
+        assert_eq!(value["headers"][0]["value"], "Bearer abc");
+        assert!(
+            value.get("command").is_none(),
+            "远程条目不该带 command：{value}"
+        );
+        assert!(value.get("args").is_none(), "远程条目不该带 args：{value}");
+        assert!(value.get("env").is_none(), "远程条目不该带 env：{value}");
+        Ok(())
+    }
+
+    /// 往返：ACP 收到的 JSON 能原样解析回同一个结构。
+    #[test]
+    fn entries_round_trip_through_json() -> Result<(), Box<dyn std::error::Error>> {
+        let stdio = McpServerConfig::new("local", "/usr/bin/srv", Vec::new());
+        let remote = McpServerConfig::remote("remote", McpTransport::Http, "https://x.test/mcp")
+            .ok_or("远程条目构造失败")?;
+        for config in [stdio, remote] {
+            let text = serde_json::to_string(&config)?;
+            let parsed: McpServerConfig = serde_json::from_str(&text)?;
+            assert_eq!(parsed.name, config.name);
+            assert_eq!(parsed.transport, config.transport);
+            assert_eq!(parsed.command, config.command);
+            assert_eq!(parsed.url, config.url);
+            assert_eq!(parsed.headers.len(), config.headers.len());
+        }
+        Ok(())
+    }
+
+    /// `session/new` 的 `mcpServers` 里两种形态并存，序列化后仍是合法联合。
+    #[test]
+    fn new_session_params_carry_mixed_transports() -> Result<(), Box<dyn std::error::Error>> {
+        let params = NewSessionParams {
+            cwd: "/tmp".to_string(),
+            mcp_servers: vec![
+                McpServerConfig::new("a", "srv", Vec::new()),
+                McpServerConfig::remote("b", McpTransport::Http, "https://x.test/mcp")
+                    .ok_or("远程条目构造失败")?,
+            ],
+        };
+        let value = serde_json::to_value(&params)?;
+        let servers = value["mcpServers"]
+            .as_array()
+            .ok_or("mcpServers 不是数组")?;
+        assert_eq!(servers.len(), 2);
+        assert_eq!(servers[0]["type"], "stdio");
+        assert_eq!(servers[1]["type"], "http");
+        Ok(())
+    }
+
+    #[test]
+    fn transport_parsing_accepts_aliases_and_rejects_junk() {
+        assert_eq!(McpTransport::parse("stdio"), Some(McpTransport::Stdio));
+        assert_eq!(McpTransport::parse(" HTTP "), Some(McpTransport::Http));
+        assert_eq!(
+            McpTransport::parse("streamable-http"),
+            Some(McpTransport::Http)
+        );
+        assert_eq!(McpTransport::parse("sse"), Some(McpTransport::Sse));
+        assert_eq!(McpTransport::parse("websocket"), None);
+        assert!(McpTransport::Http.is_remote());
+        assert!(!McpTransport::Stdio.is_remote());
+        assert_eq!(McpTransport::Sse.as_str(), "sse");
+    }
+
+    #[test]
+    fn validation_rejects_incomplete_entries() -> Result<(), Box<dyn std::error::Error>> {
+        let stdio_without_command = McpServerConfig {
+            name: "a".to_string(),
+            ..McpServerConfig::default()
+        };
+        assert!(stdio_without_command.validate().is_err());
+
+        let remote_without_url = McpServerConfig {
+            name: "b".to_string(),
+            transport: McpTransport::Sse,
+            ..McpServerConfig::default()
+        };
+        let error = remote_without_url
+            .validate()
+            .err()
+            .unwrap_or_else(|| "应当拒绝缺 url 的远程条目".to_string());
+        assert!(error.contains("url"), "{error}");
+
+        let remote_bad_scheme = McpServerConfig::remote("c", McpTransport::Http, "ftp://x")
+            .ok_or("远程条目构造失败")?;
+        assert!(
+            remote_bad_scheme.validate().is_err(),
+            "非 http(s) 的地址要拒绝"
+        );
+
+        assert!(McpServerConfig::new("d", "srv", Vec::new())
+            .validate()
+            .is_ok());
+        assert!(
+            McpServerConfig::remote("e", McpTransport::Stdio, "https://x").is_none(),
+            "stdio 不能建成远程条目"
+        );
+        Ok(())
+    }
 }

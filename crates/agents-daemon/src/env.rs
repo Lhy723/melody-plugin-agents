@@ -76,6 +76,20 @@ pub enum EnvError {
     },
 }
 
+/// headless（Docker / 无宿主）模式的开关变量。
+///
+/// 置 `1` 时进程不读 stdin、不要求 `MELODY_PLUGIN_ID` / `MELODY_PROTOCOL_VERSION`，
+/// 而是自己合成一次 `start` 并把主循环挂到 SIGINT/SIGTERM 上。这是**部署形态**
+/// 的差异，不是业务差异：所有能力（委托、Cron、本地 HTTP 服务）都照常工作。
+pub const ENV_HEADLESS: &str = "MELODY_AGENTS_HEADLESS";
+
+/// 是否以 headless 模式启动。
+pub fn headless_requested() -> bool {
+    std::env::var(ENV_HEADLESS)
+        .map(|value| matches!(value.trim(), "1" | "true" | "yes"))
+        .unwrap_or(false)
+}
+
 /// 解析后的运行环境。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DaemonEnv {
@@ -131,6 +145,36 @@ impl DaemonEnv {
         Ok(Self {
             plugin_id,
             protocol_version,
+            config_dir,
+            plugin_dir,
+            authorized_dirs,
+        })
+    }
+
+    /// headless 模式（Docker / 无宿主）：只读目录类变量，身份字段用内置常量。
+    ///
+    /// `MELODY_CONFIG_DIR` 缺省为 `/data`（镜像里的挂载点）；授权目录照常从
+    /// `MELODY_AUTHORIZED_DIRS` 解析，解析失败按空集合处理（fail closed）。
+    pub fn from_headless() -> Result<Self, EnvError> {
+        let config_raw = std::env::var(ENV_CONFIG_DIR)
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| "/data".to_string());
+        let config_dir = PathBuf::from(config_raw);
+        let plugin_dir = std::env::var(ENV_PLUGIN_DIR)
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_default();
+        let authorized_raw = std::env::var(ENV_AUTHORIZED_DIRS).unwrap_or_default();
+        let authorized_dirs = parse_authorized_dirs(&authorized_raw)?;
+        std::fs::create_dir_all(&config_dir).map_err(|error| EnvError::ConfigDir {
+            path: config_dir.display().to_string(),
+            detail: error.to_string(),
+        })?;
+        Ok(Self {
+            plugin_id: agents_protocol::PLUGIN_ID.to_string(),
+            protocol_version: agents_protocol::SIDECAR_PROTOCOL_VERSION,
             config_dir,
             plugin_dir,
             authorized_dirs,

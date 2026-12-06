@@ -268,6 +268,7 @@ fn automation_modal_emits_create() {
             name: "每周依赖检查".to_string(),
             cron_expr: "0 10 * * 1".to_string(),
             prompt: "检查依赖并升级小版本".to_string(),
+            catch_up_missed: false,
         }]
     );
 }
@@ -313,6 +314,7 @@ fn automation_edit_prefills_and_emits_update() {
             cron_expr: "0 9 * * 1-5".to_string(),
             prompt: "跑完整回归并汇总失败用例".to_string(),
             enabled: true,
+            catch_up_missed: true,
         }]
     );
 }
@@ -933,6 +935,7 @@ fn dashboard_tables_stay_within_the_host_limits() {
             status: "queued".to_string(),
             depth: 0,
             queue_position: None,
+            parent_session_id: None,
         })
         .collect();
     view.apply(ViewUpdate::Delegations { items: many });

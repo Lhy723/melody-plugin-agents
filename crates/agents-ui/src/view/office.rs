@@ -90,6 +90,16 @@ impl AgentsView {
                 size: agents_protocol::ControlSize::Sm,
             },
             ViewNode::Button {
+                id: OFFICE_NEW.to_string(),
+                label: "新建".to_string(),
+                style: agents_protocol::ButtonStyle::Ghost,
+                disabled: false,
+                icon: Some("plus".to_string()),
+                tooltip: Some("新建 .docx / .xlsx / .pptx".to_string()),
+                loading: false,
+                size: agents_protocol::ControlSize::Sm,
+            },
+            ViewNode::Button {
                 id: OFFICE_REFRESH.to_string(),
                 label: "刷新".to_string(),
                 style: agents_protocol::ButtonStyle::Ghost,
@@ -153,6 +163,7 @@ impl AgentsView {
             ViewNode::Spacer,
         ]));
         right.push(self.build_office_body());
+        right.push(self.build_office_editor());
 
         ViewNode::VStack {
             gap: agents_protocol::Spacing::Sm,
@@ -171,6 +182,155 @@ impl AgentsView {
                     ratio: 0.55,
                 },
             ],
+        }
+    }
+
+    /// 编辑区：只在已经预览过一个可写格式时出现。
+    ///
+    /// 四种模式与 `agents_runtime::office::OfficeEdit` 一一对应；UI 不做任何
+    /// 内容解析 —— 用户写什么，daemon 就按模式解释什么，失败原因原样回推。
+    fn build_office_editor(&self) -> ViewNode {
+        let path = self
+            .office
+            .as_ref()
+            .map(|preview| preview.path.clone())
+            .unwrap_or_default();
+        let extension = std::path::Path::new(path.trim())
+            .extension()
+            .and_then(|value| value.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if !matches!(extension.as_str(), "docx" | "xlsx" | "pptx") {
+            return ViewNode::Spacer;
+        }
+        let modes = match extension.as_str() {
+            "docx" => vec![option("append", "追加段落"), option("replace", "替换全文")],
+            "xlsx" => vec![
+                option("cells", "写入单元格"),
+                option("replace", "替换工作表"),
+            ],
+            _ => vec![option("slide", "替换某一页")],
+        };
+        let placeholder = match (extension.as_str(), self.office_edit_mode.as_str()) {
+            ("docx", "append") => "每行一段，追加到文末",
+            ("docx", _) => "每行一段，整篇替换（第一行作为标题）",
+            ("xlsx", "cells") => "CSV 行，从 A1 起覆盖；首行可写 `#sheet=1 row=2 col=1`",
+            ("xlsx", _) => "CSV 行，整表替换",
+            _ => "`#slide=1` 指定页码，第一行标题，其余为正文",
+        };
+        ViewNode::Box {
+            context_menu: Vec::new(),
+            id: Some(OFFICE_EDITOR.to_string()),
+            padding: Spacing::Xs,
+            radius: agents_protocol::RadiusToken::Sm,
+            background: None,
+            border: Some(ColorToken::Border),
+            max_width: None,
+            clickable: false,
+            child: Box::new(vstack_gap(
+                Spacing::Xs,
+                vec![
+                    hstack_wrap(vec![
+                        text("编辑并保存"),
+                        ViewNode::Spacer,
+                        select(OFFICE_EDIT_MODE, None, modes, &self.office_edit_mode),
+                        ViewNode::Button {
+                            id: OFFICE_EDIT_APPLY.to_string(),
+                            label: "保存".to_string(),
+                            style: agents_protocol::ButtonStyle::Primary,
+                            disabled: self.office_edit_body.trim().is_empty(),
+                            icon: Some("save".to_string()),
+                            tooltip: Some("原子写回：失败不会损坏原文件".to_string()),
+                            loading: false,
+                            size: agents_protocol::ControlSize::Sm,
+                        },
+                    ]),
+                    ViewNode::Textarea {
+                        id: OFFICE_EDIT_BODY.to_string(),
+                        value: self.office_edit_body.clone(),
+                        label: None,
+                        placeholder: Some(placeholder.to_string()),
+                        rows: 6,
+                    },
+                ],
+            )),
+        }
+    }
+
+    /// 「新建 Office 文档」模态。
+    pub(crate) fn build_office_new_modal(&self) -> ViewNode {
+        let extension = std::path::Path::new(self.office_new.path.trim())
+            .extension()
+            .and_then(|value| value.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let has_content =
+            !self.office_new.title.trim().is_empty() || !self.office_new.body.trim().is_empty();
+        let can_submit = !self.office_new.path.trim().is_empty()
+            && extension == self.office_new.kind
+            && has_content;
+        ViewNode::Modal {
+            id: MODAL_OFFICE_NEW.to_string(),
+            open: true,
+            title: "新建 Office 文档".to_string(),
+            child: Box::new(vstack_gap(
+                Spacing::Sm,
+                vec![
+                    select(
+                        OFFICE_NEW_KIND,
+                        Some("类型"),
+                        vec![
+                            option("docx", "Word 文档 (.docx)"),
+                            option("xlsx", "Excel 工作簿 (.xlsx)"),
+                            option("pptx", "演示文稿 (.pptx)"),
+                        ],
+                        &self.office_new.kind,
+                    ),
+                    ViewNode::Input {
+                        id: OFFICE_NEW_PATH.to_string(),
+                        value: self.office_new.path.clone(),
+                        label: Some("保存路径".to_string()),
+                        placeholder: Some("绝对路径，扩展名必须与类型一致".to_string()),
+                        secret: false,
+                    },
+                    ViewNode::Input {
+                        id: OFFICE_NEW_TITLE.to_string(),
+                        value: self.office_new.title.clone(),
+                        label: Some("标题".to_string()),
+                        placeholder: Some("文档标题 / 封面标题".to_string()),
+                        secret: false,
+                    },
+                    ViewNode::Textarea {
+                        id: OFFICE_NEW_BODY.to_string(),
+                        value: self.office_new.body.clone(),
+                        label: Some("正文".to_string()),
+                        placeholder: Some(match self.office_new.kind.as_str() {
+                            "xlsx" => "CSV 行；多个工作表用 `#sheet=表名` 另起".to_string(),
+                            "pptx" => "`---` 分页；每页第一行是标题".to_string(),
+                            _ => "每行一段".to_string(),
+                        }),
+                        rows: 6,
+                    },
+                    hstack(vec![
+                        ViewNode::Spacer,
+                        small_button(OFFICE_NEW_CANCEL, "取消", None),
+                        ViewNode::Button {
+                            id: OFFICE_NEW_CREATE.to_string(),
+                            label: "创建".to_string(),
+                            style: agents_protocol::ButtonStyle::Primary,
+                            disabled: !can_submit,
+                            icon: Some("check".to_string()),
+                            tooltip: Some(if can_submit {
+                                "写入磁盘并自动预览".to_string()
+                            } else {
+                                "路径扩展名要与类型一致，且至少写点内容".to_string()
+                            }),
+                            loading: false,
+                            size: agents_protocol::ControlSize::Sm,
+                        },
+                    ]),
+                ],
+            )),
         }
     }
 

@@ -167,3 +167,129 @@ fn token_usage_summary_and_raw_paging() -> Result<(), Box<dyn std::error::Error>
     assert_eq!(repo.count()?, 2);
     Ok(())
 }
+
+/// 多维筛选：工作区 / Agent / 模型 / 时间范围可以任意组合，聚合与明细口径一致。
+#[test]
+fn token_filters_narrow_both_aggregates_and_detail_rows() -> Result<(), Box<dyn std::error::Error>>
+{
+    use agents_db::TokenFilter;
+
+    let db = common::memory_db()?;
+    let repo = TokenUsageRepo::new(db.clone());
+    let day_one = agents_db::date_key_to_day_start("2026-12-04")?;
+    let day_two = agents_db::date_key_to_day_start("2026-12-05")?;
+
+    // `workspace_id` 有外键：先建两个真工作区。
+    let workspaces = agents_db::WorkspaceRepo::new(db.clone());
+    let mut workspace_ids = Vec::new();
+    for index in 0..2 {
+        let workspace =
+            agents_db::Workspace::new(format!("工作区 {index}"), format!("/tmp/filter-{index}"));
+        workspaces.insert(&workspace)?;
+        workspace_ids.push(workspace.id);
+    }
+    let w1 = workspace_ids[0].clone();
+    let w2 = workspace_ids[1].clone();
+
+    let mut rows = Vec::new();
+    for (day, workspace, agent, model, input) in [
+        (day_one, w1.clone(), "claude-code", "claude-sonnet", 10_i64),
+        (day_one, w1.clone(), "codex-cli", "gpt-5", 20),
+        (day_two, w2.clone(), "claude-code", "claude-sonnet", 40),
+        (day_two, w2.clone(), "claude-code", "gpt-5", 80),
+    ] {
+        let mut usage = TokenUsage::new(day);
+        usage.workspace_id = Some(workspace.clone());
+        usage.agent_id = Some(agent.to_string());
+        usage.model = Some(model.to_string());
+        usage.input_tokens = input;
+        usage.output_tokens = input * 2;
+        usage.estimated_cost_usd = 0.25;
+        repo.insert(&usage)?;
+        rows.push(usage);
+    }
+
+    // 无筛选 = 全量。
+    let all = TokenFilter::default();
+    assert_eq!(repo.count_filtered(&all)?, 4);
+    assert_eq!(repo.summary_filtered(&all)?.input_tokens, 150);
+    assert_eq!(repo.list_page_filtered(&all, 0, 10)?.len(), 4);
+
+    // 单维：工作区。
+    let workspace_only = TokenFilter {
+        workspace_id: Some(w1.clone()),
+        ..TokenFilter::default()
+    };
+    assert_eq!(repo.count_filtered(&workspace_only)?, 2);
+    assert_eq!(repo.summary_filtered(&workspace_only)?.input_tokens, 30);
+    assert_eq!(
+        repo.summary_by_model_filtered(&workspace_only)?
+            .iter()
+            .map(|bucket| bucket.key.as_str())
+            .collect::<Vec<_>>(),
+        vec!["claude-sonnet", "gpt-5"]
+    );
+
+    // 多维组合：工作区 + 模型。
+    let combo = TokenFilter {
+        workspace_id: Some(w2.clone()),
+        model: Some("gpt-5".to_string()),
+        ..TokenFilter::default()
+    };
+    assert_eq!(repo.count_filtered(&combo)?, 1);
+    assert_eq!(repo.summary_filtered(&combo)?.input_tokens, 80);
+
+    // 时间范围：只看 day_one（闭区间）。
+    let window = TokenFilter {
+        from_ms: Some(day_one),
+        to_ms: Some(day_one),
+        ..TokenFilter::default()
+    };
+    assert_eq!(repo.count_filtered(&window)?, 2);
+    assert_eq!(
+        repo.summary_by_day_filtered(&window, day_one, day_one)?
+            .len(),
+        1
+    );
+
+    // Agent + 时间：只看 day_two 的 claude-code。
+    let agent_window = TokenFilter {
+        agent_id: Some("claude-code".to_string()),
+        from_ms: Some(day_two),
+        to_ms: Some(day_two),
+        ..TokenFilter::default()
+    };
+    assert_eq!(repo.count_filtered(&agent_window)?, 2);
+    assert_eq!(repo.summary_filtered(&agent_window)?.input_tokens, 120);
+
+    // 空串 = 不限（界面上下拉选「全部」时传空串）。
+    let blank = TokenFilter {
+        workspace_id: Some(String::new()),
+        agent_id: Some(String::new()),
+        model: Some(String::new()),
+        ..TokenFilter::default()
+    };
+    assert_eq!(repo.count_filtered(&blank)?, 4);
+
+    // 分页：按日期倒序，第二页拿剩下的一条。
+    let first_page = repo.list_page_filtered(&all, 0, 3)?;
+    assert_eq!(first_page.len(), 3);
+    let second_page = repo.list_page_filtered(&all, 3, 3)?;
+    assert_eq!(second_page.len(), 1);
+    assert!(
+        second_page[0].date <= first_page[2].date,
+        "明细必须按日期倒序分页"
+    );
+
+    // 下拉候选值来自真实数据。
+    let mut expected_workspaces = vec![w1.clone(), w2.clone()];
+    expected_workspaces.sort();
+    assert_eq!(
+        repo.distinct_workspaces()?,
+        expected_workspaces,
+        "候选值按字典序"
+    );
+    assert_eq!(repo.distinct_agents()?, vec!["claude-code", "codex-cli"]);
+    assert_eq!(repo.distinct_models()?, vec!["claude-sonnet", "gpt-5"]);
+    Ok(())
+}

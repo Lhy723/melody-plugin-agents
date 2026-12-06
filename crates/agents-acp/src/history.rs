@@ -93,6 +93,9 @@ pub struct ImportedTranscript {
     pub updated_at: Option<i64>,
     /// 归一化消息（按时间升序）。
     pub messages: Vec<TranscriptMessage>,
+    /// 源 Agent 自己的会话 id（能读到才有）：导入后可直接原地续接。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_session_id: Option<String>,
 }
 
 /// 一次扫描的汇总。
@@ -286,6 +289,7 @@ fn scan_candidates(
             title,
             updated_at: transcript.updated_at,
             messages,
+            native_session_id: transcript.native_session_id,
         });
     }
 
