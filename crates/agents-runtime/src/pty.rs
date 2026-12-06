@@ -737,6 +737,12 @@ mod tests {
         } else {
             "echo agents-echo\n"
         };
+        #[cfg(windows)]
+        {
+            // ConPTY 起来后会先发一次 `ESC[6n`（查光标位置）的握手，这一帧之前写进去
+            // 的输入会被 conhost 吞掉；先等首帧，等不到也照常写，交给下面的超时兜底。
+            let _ = tokio::time::timeout(Duration::from_secs(3), handle.reader.output.recv()).await;
+        }
         handle.write(input.as_bytes())?;
         let text = read_until(
             &mut handle.reader.output,
