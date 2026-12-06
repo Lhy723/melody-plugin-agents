@@ -251,7 +251,7 @@ impl AgentsView {
             lead.push(small_button(
                 &indexed(BOARD_TODO_CLEAN_PREFIX, index),
                 "清理工作树",
-                Some("trash-2"),
+                Some("trash"),
             ));
             lead.push(small_button(
                 &indexed(BOARD_TODO_DISCARD_PREFIX, index),

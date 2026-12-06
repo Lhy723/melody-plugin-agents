@@ -49,7 +49,7 @@ impl AgentsView {
     }
 
     /// 最近提交（Git 面板）：只读展示，不提供改写历史的入口。
-    fn build_commits_section(&self) -> ViewNode {
+    pub(crate) fn build_commits_section(&self) -> ViewNode {
         let mut children = vec![hstack_wrap(vec![
             text("最近提交"),
             ViewNode::Spacer,
@@ -94,7 +94,7 @@ impl AgentsView {
     ///
     /// 删除与切换都对着「下拉里选中的分支」，删除当前分支是禁用而不是报错 ——
     /// 让用户点下去再失败，等于把 daemon 的错误信息当成本地校验用。
-    fn build_branch_section(&self) -> ViewNode {
+    pub(crate) fn build_branch_section(&self) -> ViewNode {
         // 选项 value 必须非空、不重复：git 输出的分支名一般干净，但脏值在这里
         // 挡掉，别等到宿主拒绝整棵树。
         let mut seen = std::collections::BTreeSet::new();
@@ -188,7 +188,7 @@ impl AgentsView {
                         label: "删除".to_string(),
                         style: ButtonStyle::Danger,
                         disabled: !can_delete,
-                        icon: Some("trash-2".to_string()),
+                        icon: Some("trash".to_string()),
                         tooltip: Some(if can_delete {
                             "删除下拉里选中的本地分支".to_string()
                         } else {
@@ -299,7 +299,7 @@ impl AgentsView {
                     )),
                     ViewNode::Spacer,
                     small_button(&indexed(REPO_TEST_PREFIX, index), "测试连接", Some("plug")),
-                    small_button(&indexed(REPO_DELETE_PREFIX, index), "删除", Some("trash-2")),
+                    small_button(&indexed(REPO_DELETE_PREFIX, index), "删除", Some("trash")),
                 ]),
                 muted_text(format!(
                     "{} · {}",

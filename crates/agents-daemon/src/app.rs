@@ -58,6 +58,8 @@ pub const MESSAGE_TOOL_LIMIT: usize = 6;
 const VIEW_BUDGET_BYTES: usize = 900 * 1024;
 /// 增量补丁的软预算：超过就退回整树（整树仍会走预算裁剪）。
 const PATCH_BUDGET_BYTES: usize = 48 * 1024;
+/// 单次推送最多裁剪几轮消息窗口（比例一次 + 之后逐轮减半）。
+const MAX_TRIM_ROUNDS: usize = 8;
 /// Token 趋势的天数。
 const TOKEN_TREND_DAYS: i64 = 30;
 
@@ -236,39 +238,62 @@ impl App {
     /// 宿主那边看到的就是一块空白，比一条明确的提示糟得多。
     fn push_view(&mut self) {
         let mut dropped: Option<(String, usize)> = None;
-        loop {
-            let view = self.ui.render();
-            let size = encoded_view_size(&view);
-            if size <= VIEW_BUDGET_BYTES {
-                if self
-                    .publisher
-                    .publish(&PluginFrame::ViewReplaced { view })
-                    .is_err()
-                {
-                    // 超限的视图不能写半帧；记录错误并用一条日志帧告诉宿主。
-                    eprintln!("melody.agents：整树视图超过单帧上限，已丢弃本次推送");
-                    let _ = self.publisher.publish(&PluginFrame::Log {
-                        level: LogLevel::Error,
-                        message: "视图树超过 1 MiB 单帧上限，已跳过本次整树推送".to_string(),
-                    });
-                }
-                break;
-            }
-            let Some(session_id) = self.trim_oldest_message() else {
-                // 没有可丢的消息：此时只能报错，不能再静默丢帧。
-                let message = format!(
-                    "视图树编码后仍有 {size} 字节，超过单帧预算（{} KiB）；\
-                     已跳过本次推送，请用搜索定位更早内容",
-                    VIEW_BUDGET_BYTES / 1024
-                );
-                eprintln!("melody.agents：{message}");
-                let _ = self.publisher.publish(&PluginFrame::Log {
-                    level: LogLevel::Error,
-                    message: message.clone(),
-                });
+        let mut view = self.ui.render();
+        let mut size = encoded_view_size(&view);
+        let mut round = 0usize;
+        while size > VIEW_BUDGET_BYTES && round < MAX_TRIM_ROUNDS {
+            let Some(session_id) = self.window_session_id() else {
                 break;
             };
-            dropped.get_or_insert((session_id, 0)).1 += 1;
+            let count = self
+                .message_snapshots
+                .get(&session_id)
+                .map(|snapshot| snapshot.messages.len())
+                .unwrap_or(0);
+            // 第一轮按体积比例一次算掉最旧的若干条；估算不准时再减半，
+            // 而不是每条消息都整树重渲染一遍（O(n²) → O(n log n) 最坏）。
+            let keep = if round == 0 {
+                proportional_keep(size, count)
+            } else {
+                (count / 2).max(1)
+            };
+            if keep >= count {
+                break;
+            }
+            let removed = self.trim_session_to(&session_id, keep);
+            if removed == 0 {
+                break;
+            }
+            dropped.get_or_insert((session_id, 0)).1 += removed;
+            round += 1;
+            view = self.ui.render();
+            size = encoded_view_size(&view);
+        }
+        if size <= VIEW_BUDGET_BYTES {
+            if self
+                .publisher
+                .publish(&PluginFrame::ViewReplaced { view })
+                .is_err()
+            {
+                // 超限的视图不能写半帧；记录错误并用一条日志帧告诉宿主。
+                eprintln!("melody.agents：整树视图超过单帧上限，已丢弃本次推送");
+                let _ = self.publisher.publish(&PluginFrame::Log {
+                    level: LogLevel::Error,
+                    message: "视图树超过 1 MiB 单帧上限，已跳过本次整树推送".to_string(),
+                });
+            }
+        } else {
+            // 没有可丢的消息：此时只能报错，不能再静默丢帧。
+            let message = format!(
+                "视图树编码后仍有 {size} 字节，超过单帧预算（{} KiB）；\
+                 已跳过本次推送，请用搜索定位更早内容",
+                VIEW_BUDGET_BYTES / 1024
+            );
+            eprintln!("melody.agents：{message}");
+            let _ = self.publisher.publish(&PluginFrame::Log {
+                level: LogLevel::Error,
+                message: message.clone(),
+            });
         }
         if let Some((session_id, count)) = dropped {
             let remaining = self
@@ -285,33 +310,37 @@ impl App {
         }
     }
 
-    /// 从当前会话的窗口里丢一条最旧的消息并重新应用；没有可丢的返回 `None`。
-    fn trim_oldest_message(&mut self) -> Option<String> {
-        let session_id = self
-            .ui
-            .active_session_id()
-            .map(str::to_string)
-            .or_else(|| {
-                self.message_snapshots
-                    .keys()
-                    .next()
-                    .map(|id| id.to_string())
-            })?;
-        let snapshot = self.message_snapshots.get_mut(&session_id)?;
-        if snapshot.messages.is_empty() {
-            return None;
+    /// 整树超预算时优先裁剪的那个会话窗口：当前会话，否则第一个窗口。
+    fn window_session_id(&self) -> Option<String> {
+        self.ui.active_session_id().map(str::to_string).or_else(|| {
+            self.message_snapshots
+                .keys()
+                .next()
+                .map(|id| id.to_string())
+        })
+    }
+
+    /// 把会话窗口裁到 `keep` 条（丢弃最旧的若干条），返回丢掉的条数。
+    fn trim_session_to(&mut self, session_id: &str, keep: usize) -> usize {
+        let Some(snapshot) = self.message_snapshots.get_mut(session_id) else {
+            return 0;
+        };
+        let len = snapshot.messages.len();
+        if keep >= len {
+            return 0;
         }
-        snapshot.messages.remove(0);
+        let removed = len - keep;
+        snapshot.messages.drain(0..removed);
         snapshot.has_more = false;
         let page = snapshot.page;
         let messages = snapshot.messages.clone();
         let _ = self.ui.apply(ViewUpdate::MessagesPage {
-            session_id: session_id.clone(),
+            session_id: session_id.to_string(),
             page,
             messages,
             has_more: false,
         });
-        Some(session_id)
+        removed
     }
 
     /// 带视图的成功应答（超限时降级成 `ok:false`）。
@@ -403,24 +432,36 @@ impl App {
         }
         let mut has_more = has_more;
         let mut dropped = 0usize;
-        let ops = loop {
-            let ops = self.ui.apply(ViewUpdate::MessagesPage {
+        let mut ops = self.ui.apply(ViewUpdate::MessagesPage {
+            session_id: session_id.clone(),
+            page,
+            messages: messages.clone(),
+            has_more,
+        });
+        let mut size = encoded_view_size(&self.ui.render());
+        let mut round = 0usize;
+        while size > VIEW_BUDGET_BYTES && round < MAX_TRIM_ROUNDS {
+            let keep = if round == 0 {
+                proportional_keep(size, messages.len())
+            } else {
+                (messages.len() / 2).max(1)
+            };
+            if keep >= messages.len() {
+                break;
+            }
+            let removed = messages.len() - keep;
+            messages.drain(0..removed);
+            dropped += removed;
+            has_more = false;
+            round += 1;
+            ops = self.ui.apply(ViewUpdate::MessagesPage {
                 session_id: session_id.clone(),
                 page,
                 messages: messages.clone(),
                 has_more,
             });
-            let size = encoded_view_size(&self.ui.render());
-            if size <= VIEW_BUDGET_BYTES {
-                break ops;
-            }
-            if messages.is_empty() {
-                break ops;
-            }
-            messages.remove(0);
-            dropped += 1;
-            has_more = false;
-        };
+            size = encoded_view_size(&self.ui.render());
+        }
         self.message_snapshots.insert(
             session_id.clone(),
             MessageSnapshot {
@@ -1529,8 +1570,10 @@ impl App {
             Msg::Notice { level, title, body } => self.notify(level, &title, body),
             Msg::SelectWorkspace(id) => {
                 // 后台任务（脚手架）建好并注册了工作区，主循环负责切过去。
-                self.selected_workspace = Some(id);
+                self.selected_workspace = Some(id.clone());
                 self.message_snapshots.clear();
+                // 让 UI 的左侧下拉框与文件树立刻跟着新工作区走，不等用户再点一次。
+                self.apply_update(ViewUpdate::WorkspaceSelected { id });
                 self.reload(ReloadWhat::WorkspaceSessions).await;
             }
         }
@@ -2320,7 +2363,6 @@ impl App {
         self.services.set_authorized_dirs(dirs).await;
         self.reload(ReloadWhat::Workspaces).await;
         self.reload(ReloadWhat::FileTree).await;
-        self.notify("info", "授权目录已更新", "新的目录已生效，无需重启插件");
     }
 
     /// 宿主动作（`pick_path` / `authorize_dir`）的结果回填。
@@ -2379,15 +2421,14 @@ impl App {
                     return;
                 }
                 // 目录：选完立刻请宿主授权，再按用途继续（授权结果会再回来
-                // 一次，走 `authorize_dir` 分支）。
+                // 一次，走 `authorize_dir` 分支）。这里不再弹「已选择路径」
+                // 通知：成功添加/切换工作区时会有一条简洁提示，否则只有失败通知。
                 let purpose = action.purpose.clone();
                 let request = self.services.next_host_request("authorize_dir", &purpose);
-                if self.publish_host_action(&PluginFrame::AuthorizeDir {
+                self.publish_host_action(&PluginFrame::AuthorizeDir {
                     request_id: request,
                     path: path.clone(),
-                }) {
-                    self.notify("info", "已选择路径", path);
-                }
+                });
             }
             "authorize_dir" => self.after_dir_authorized(&action.purpose, &path).await,
             other => eprintln!("melody.agents：未知宿主动作 `{other}`"),
@@ -2396,8 +2437,9 @@ impl App {
 
     /// 目录授权完成后的后续动作。
     ///
-    /// 授权成功后把路径回填给 UI（新建工作区表单 / 预览路径），用户确认后
-    /// 才真正建工作区或预览 —— 选个目录不该顺手创建任何东西。
+    /// 侧栏「选目录」(`purpose="workspace"`)：授权成功即把目录添加为工作区并
+    /// 切换过去；其余用途把路径回填给 UI（新建工作区表单 / 预览路径），用户
+    /// 确认后才真正建工作区或预览 —— 选个目录不该顺手创建任何东西。
     async fn after_dir_authorized(&mut self, purpose: &str, path: &str) {
         // 宿主的授权结果只回「成功」，白名单仍以 `authorized_dirs_changed`
         // 为准；这里先把路径并入内存白名单，保证紧接着的打开/预览不被拒。
@@ -2408,13 +2450,49 @@ impl App {
             self.authorized_dirs = dirs.clone();
             self.services.set_authorized_dirs(dirs).await;
         }
-        self.notify("success", "目录已授权", path);
+        if purpose == "workspace" {
+            self.select_or_create_workspace(path).await;
+            return;
+        }
         self.apply_update(ViewUpdate::PickedPath {
             purpose: purpose.to_string(),
             path: path.to_string(),
         });
         self.reload(ReloadWhat::Workspaces).await;
         self.reload(ReloadWhat::FileTree).await;
+    }
+
+    /// 侧栏「选目录」的结果：目录已在工作区列表就切过去，否则直接新建并切换。
+    async fn select_or_create_workspace(&mut self, path: &str) {
+        let root = PathBuf::from(path);
+        let existing = self.workspaces.iter().find(|workspace| {
+            let stored = PathBuf::from(&workspace.root_path);
+            stored == root
+                || root
+                    .canonicalize()
+                    .ok()
+                    .zip(stored.canonicalize().ok())
+                    .is_some_and(|(left, right)| left == right)
+        });
+        if let Some(workspace) = existing {
+            let id = workspace.id.clone();
+            let name = workspace.name.clone();
+            self.selected_workspace = Some(id.clone());
+            self.message_snapshots.clear();
+            self.apply_update(ViewUpdate::WorkspaceSelected { id: id.clone() });
+            self.spawn_effects(vec![Effect::SelectWorkspace { id }]);
+            self.notify("success", "已切换工作区", name);
+            return;
+        }
+        let name = root
+            .file_name()
+            .and_then(|value| value.to_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| path.to_string());
+        self.spawn_effects(vec![Effect::CreateWorkspace {
+            name,
+            root_path: path.to_string(),
+        }]);
     }
 
     /// 发一条宿主动作帧；v1 宿主（未握手到 v2）返回 false 并提示。
@@ -2486,6 +2564,7 @@ impl App {
         };
         self.apply_update(ViewUpdate::Notifications {
             notices: vec![agents_ui::NoticeVm {
+                id: String::new(),
                 level,
                 title: title.to_string(),
                 body: body.into(),
@@ -2542,6 +2621,23 @@ impl App {
     pub fn services(&self) -> &Services {
         &self.services
     }
+}
+
+/// 按整树大小估算「留下多少条消息」。
+///
+/// 整树体积与消息条数近似线性：直接按 `budget / size` 的比例一次算掉最旧的
+/// 若干条，避免逐条 `remove(0)` 时的 O(n²) 重渲染。至少留 1 条；估算偏乐观时
+/// 调用方会再减半。
+fn proportional_keep(size: usize, count: usize) -> usize {
+    if size == 0 || count <= 1 {
+        return count;
+    }
+    count
+        .saturating_mul(VIEW_BUDGET_BYTES)
+        .checked_div(size)
+        .unwrap_or(0)
+        .max(1)
+        .min(count - 1)
 }
 
 /// 视图树编码后的字节数（序列化失败按「超预算」处理）。
@@ -2886,6 +2982,18 @@ mod tests {
     }
 
     #[test]
+    fn proportional_keep_trims_most_of_the_excess_in_one_shot() {
+        // 整树体积与消息条数近似线性：超一倍就一次砍掉一半，而不是逐条 remove(0)。
+        assert_eq!(proportional_keep(VIEW_BUDGET_BYTES * 2, 100), 50);
+        assert_eq!(proportional_keep(VIEW_BUDGET_BYTES * 4, 100), 25);
+        // 永远至少留一条、且必须真的丢掉一条（否则调用方会空转）。
+        assert_eq!(proportional_keep(VIEW_BUDGET_BYTES * 4, 1), 1);
+        assert_eq!(proportional_keep(VIEW_BUDGET_BYTES + 1, 2), 1);
+        assert_eq!(proportional_keep(usize::MAX, 100), 1);
+        assert_eq!(proportional_keep(0, 10), 10);
+    }
+
+    #[test]
     fn oversized_patch_falls_back_to_a_full_render() -> Result<(), Box<dyn std::error::Error>> {
         let (mut app, _rig, recorder) = app_with_active_session()?;
         // 一批 60 KiB 的补丁（UI 单条 markdown 会裁到 12 KiB，所以用多条 ops
@@ -3124,6 +3232,51 @@ mod tests {
             "gpt-4o 一百万输入 + 一百万输出应当是 12.5 美元：{}",
             rows[0].estimated_cost_usd
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn local_ui_event_pushes_a_fresh_view_immediately(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (mut app, _rig, recorder) = app_with_active_session()?;
+        app.handle(Msg::Host(agents_protocol::HostFrame::Dispatch {
+            request_id: 7,
+            event: UiEvent::ButtonClick {
+                id: "sidebar-board".to_string(),
+            },
+            settings: agents_protocol::SettingsValues::default(),
+            window_id: None,
+        }))
+        .await;
+        assert!(
+            recorder.wait_for("view_replaced"),
+            "纯本地状态变更也要立刻把新树推给宿主：{}",
+            recorder.text()
+        );
+        let rendered = serde_json::to_string(&app.render())?;
+        assert!(rendered.contains("board-load"), "应当切到看板：{rendered}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn picking_a_directory_switches_to_the_existing_workspace(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (mut app, rig, _recorder) = app_with_active_session()?;
+        let root = rig.authorized.path().to_string_lossy().to_string();
+        // 已有一个工作区指向这个目录：选目录应该切过去，而不是再建一个。
+        let mut workspace = Workspace::new("w1", root.clone());
+        workspace.id = "w1".to_string();
+        app.workspaces = vec![workspace];
+        // 宿主回调：目录已授权。授权用途 `workspace` 应当直接切过去。
+        let request = app.services.next_host_request("authorize_dir", "workspace");
+        app.handle_host_action_result(request, true, Some(root), None)
+            .await;
+        assert_eq!(
+            app.selected_workspace.as_deref(),
+            Some("w1"),
+            "已存在的目录应当直接切换，而不是再建一个工作区"
+        );
+        assert_eq!(app.workspaces.len(), 1, "不能重复创建工作区");
         Ok(())
     }
 }

@@ -37,6 +37,11 @@ pub enum ViewUpdate {
         /// 工作区 id。
         id: String,
     },
+    /// 选中一个工作区（插件侧新建/切换后同步给 UI）。
+    WorkspaceSelected {
+        /// 工作区 id。
+        id: String,
+    },
     /// 会话列表整体替换。
     Sessions {
         /// 新列表。

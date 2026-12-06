@@ -484,11 +484,12 @@ fn clear_terminal_emits_clear_terminal_with_the_active_pane() {
 }
 
 #[test]
-fn clear_terminal_is_disabled_without_a_pane() {
+fn clear_terminal_is_hidden_without_a_pane() {
     let mut view = AgentsView::new(settings(), schema());
     let tree = rendered(&view);
-    assert!(button_disabled(&tree, "terminal-clear"));
-    assert_eq!(button_tooltip(&tree, "terminal-clear"), "没有可清的终端");
+    // 没有终端时整块收成一条折叠栏：清屏/关闭这类按钮直接不渲染。
+    assert!(find(&tree, "terminal-clear").is_none());
+    assert!(find(&tree, "terminal-close").is_none());
     assert!(view.handle(click("terminal-clear")).is_empty());
 }
 

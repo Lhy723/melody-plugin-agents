@@ -294,9 +294,10 @@ fn git_panel_shows_recent_commits() {
             },
         ],
     });
+    // 仓库页已从中间区移到右栏，避免与右栏标签重复。
     let _ = view.handle(UiEvent::TabSelected {
-        id: "center-tabs".to_string(),
-        tab_id: "center-tab-repo".to_string(),
+        id: "right-tabs".to_string(),
+        tab_id: "right-tab-repo".to_string(),
     });
     let tree = view.render();
     let text = flat_text(&tree);

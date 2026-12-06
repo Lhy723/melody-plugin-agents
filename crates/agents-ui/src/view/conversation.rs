@@ -401,28 +401,30 @@ impl AgentsView {
             handoff_row.clear();
         }
 
-        let mut tag_row = vec![ViewNode::Input {
-            id: CONV_TAG_INPUT.to_string(),
-            value: self.tag_input.clone(),
-            label: None,
-            placeholder: Some("新标签".to_string()),
-            secret: false,
-        }];
-        tag_row.push(small_button(CONV_TAG_ADD, "加标签", None));
-        for (index, tag) in self.active_session_tags().iter().enumerate() {
-            tag_row.push(badge(tag.clone(), ColorToken::Muted));
-            tag_row.push(icon_button(
-                &indexed(CONV_TAG_REMOVE_PREFIX, index),
-                "x",
-                &format!("移除标签 {tag}"),
-            ));
-        }
-
         let mut bars = vec![hstack(header)];
         if !handoff_row.is_empty() {
             bars.push(hstack_wrap(handoff_row));
         }
-        bars.push(hstack_wrap(tag_row));
+        // 标签属于某个会话：没选中会话时整行隐藏，别让空输入框占位。
+        if session.is_some() {
+            let mut tag_row = vec![ViewNode::Input {
+                id: CONV_TAG_INPUT.to_string(),
+                value: self.tag_input.clone(),
+                label: None,
+                placeholder: Some("新标签".to_string()),
+                secret: false,
+            }];
+            tag_row.push(small_button(CONV_TAG_ADD, "加标签", None));
+            for (index, tag) in self.active_session_tags().iter().enumerate() {
+                tag_row.push(badge(tag.clone(), ColorToken::Muted));
+                tag_row.push(icon_button(
+                    &indexed(CONV_TAG_REMOVE_PREFIX, index),
+                    "x",
+                    &format!("移除标签 {tag}"),
+                ));
+            }
+            bars.push(hstack_wrap(tag_row));
+        }
         boxed(CONV_TOOLBAR, Spacing::None, vstack_gap(Spacing::Xs, bars))
     }
 
@@ -775,6 +777,9 @@ impl AgentsView {
             select(COMPOSER_MODE, None, mode_options(), &composer.mode),
             ViewNode::Spacer,
         ];
+        // 发送/停止由宿主的 MentionInput 自带（它发 ComposerSubmitted /
+        // ComposerCancelled），这里不再画第二个发送按钮。忙碌时只补一个
+        // 「引导」，那是宿主没有的能力。
         if busy {
             controls.push(ViewNode::Button {
                 id: COMPOSER_STEER.to_string(),
@@ -786,29 +791,8 @@ impl AgentsView {
                 loading: false,
                 size: ControlSize::Sm,
             });
-            controls.push(ViewNode::Button {
-                id: COMPOSER_CANCEL.to_string(),
-                label: "中止".to_string(),
-                style: ButtonStyle::Danger,
-                disabled: false,
-                icon: Some("square".to_string()),
-                tooltip: Some("中止当前回合".to_string()),
-                loading: false,
-                size: ControlSize::Sm,
-            });
-        } else {
-            controls.push(ViewNode::Button {
-                id: COMPOSER_SEND.to_string(),
-                label: "发送".to_string(),
-                style: ButtonStyle::Primary,
-                disabled: !composer.has_text(),
-                icon: Some("send".to_string()),
-                tooltip: Some("回车发送；Shift+回车换行".to_string()),
-                loading: false,
-                size: ControlSize::Sm,
-            });
         }
-        children.push(hstack_wrap(controls));
+        children.push(hstack(controls));
 
         // 整块接收拖放：宿主把 `files_dropped.target_id` 回成这个容器 id，
         // 落在输入框附近的路径一律当附件处理。

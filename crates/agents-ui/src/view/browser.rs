@@ -384,7 +384,7 @@ impl AgentsView {
                 &self.browser_console_level,
             ),
             small_button(BROWSER_CONSOLE_REFRESH, "刷新", Some("refresh-cw")),
-            small_button(BROWSER_CONSOLE_CLEAR, "清空", Some("trash-2")),
+            small_button(BROWSER_CONSOLE_CLEAR, "清空", Some("trash")),
         ]));
         if !self.browser_console_note.trim().is_empty() {
             children.push(muted_text(self.browser_console_note.clone()));

@@ -188,7 +188,11 @@ impl AgentsView {
             ),
             small_button(&format!("{scope}-stage"), "暂存", Some("plus")),
             small_button(&format!("{scope}-unstage"), "取消暂存", Some("minus")),
-            small_button(&format!("{scope}-commit-open"), "提交", Some("git-commit")),
+            small_button(
+                &format!("{scope}-commit-open"),
+                "提交",
+                Some("git-commit-horizontal"),
+            ),
         ];
         if let Some(diff) = &self.diff {
             if diff.hunk_count > 0 {

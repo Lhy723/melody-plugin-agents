@@ -780,6 +780,7 @@ async fn create_workspace(
     .await;
     match result {
         Ok(workspace) => {
+            let label = workspace.name.clone();
             services.reload(ReloadWhat::Workspaces).await;
             services.reload(ReloadWhat::WorkspaceSessions).await;
             services
@@ -787,6 +788,8 @@ async fn create_workspace(
                     id: workspace.id,
                 }]))
                 .await;
+            // 唯一一条成功提示：添加的工作区已自动选中切换。
+            services.notice("success", "已添加工作区", label).await;
         }
         Err(error) => services.error(format!("创建工作区失败：{error}")).await,
     }
@@ -6901,13 +6904,15 @@ pub async fn merge_scanned_mcp(services: &Services, home: PathBuf) {
     .await;
     match merged {
         Ok(inserted) => {
-            if file_count > 0 {
+            // 启动扫描不再常驻一条 info Banner：只有真的新增了服务器才给一条
+            // 一次性可关闭提示，其余情况只刷新 MCP 列表（设置 → MCP 页可见）。
+            if inserted > 0 {
                 services
                     .notice(
-                        "info",
-                        "已扫描本机 MCP 配置",
+                        "success",
+                        "发现本机 MCP 配置",
                         format!(
-                            "读到 {file_count} 个配置文件、{found_count} 个服务器，新增 {inserted} 个（默认未启用）"
+                            "从 {file_count} 个配置文件读到 {found_count} 个服务器，新增 {inserted} 个（默认未启用）"
                         ),
                     )
                     .await;
@@ -6922,15 +6927,8 @@ pub async fn merge_scanned_mcp(services: &Services, home: PathBuf) {
 pub async fn scan_local_mcp(services: &Services) {
     match home_dir_from_env() {
         Some(home) => merge_scanned_mcp(services, home).await,
-        None => {
-            services
-                .notice(
-                    "info",
-                    "跳过 MCP 扫描",
-                    "无法定位 home 目录（HOME / USERPROFILE 都为空）",
-                )
-                .await;
-        }
+        // 找不到 home 不是用户要处理的问题：记日志即可，不再占用主区横幅。
+        None => eprintln!("melody.agents：跳过 MCP 扫描（HOME / USERPROFILE 都为空）"),
     }
 }
 
@@ -7265,6 +7263,7 @@ async fn test_custom_agent(services: &Services, id: &str) {
             services
                 .update(ViewUpdate::Notifications {
                     notices: vec![agents_ui::NoticeVm {
+                        id: String::new(),
                         level: agents_ui::NoticeLevel::Success,
                         title: format!("{label} 版本探测通过"),
                         body: format!("{command} --version → {version}"),
@@ -7283,6 +7282,7 @@ async fn test_custom_agent(services: &Services, id: &str) {
             services
                 .update(ViewUpdate::Notifications {
                     notices: vec![agents_ui::NoticeVm {
+                        id: String::new(),
                         level: agents_ui::NoticeLevel::Danger,
                         title: format!("{label} 不可用"),
                         body: error,

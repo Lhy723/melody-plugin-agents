@@ -70,6 +70,9 @@ impl AgentsView {
         if self.confirm_delete.is_some() {
             modals.push(self.build_confirm_delete_modal());
         }
+        // 最后防线：状态机已保证同时最多一个弹窗，但任何遗漏的路径都不该让
+        // 两层 Modal 叠在一起（列表顺序即优先级：审批 > 本地弹窗）。
+        modals.truncate(1);
         modals
     }
 
@@ -107,7 +110,7 @@ impl AgentsView {
                     label: "确认删除".to_string(),
                     style: ButtonStyle::Danger,
                     disabled: false,
-                    icon: Some("trash-2".to_string()),
+                    icon: Some("trash".to_string()),
                     tooltip: Some("确认后立即执行".to_string()),
                     loading: false,
                     size: ControlSize::Sm,
@@ -482,7 +485,7 @@ impl AgentsView {
                             label: "提交".to_string(),
                             style: ButtonStyle::Primary,
                             disabled: !can_commit,
-                            icon: Some("git-commit".to_string()),
+                            icon: Some("git-commit-horizontal".to_string()),
                             tooltip: Some("执行 git commit".to_string()),
                             loading: false,
                             size: ControlSize::Sm,
@@ -536,29 +539,13 @@ impl AgentsView {
     }
 
     fn build_settings_modal(&self) -> ViewNode {
+        // 关闭只靠宿主 Modal 自带的右上角 ×（会发 ModalClosed）；
+        // 这里再画一个「关闭」按钮就是重复入口。
         ViewNode::Modal {
             id: MODAL_SETTINGS.to_string(),
             open: true,
             title: "设置".to_string(),
-            child: Box::new(vstack_gap(
-                Spacing::Sm,
-                vec![
-                    hstack(vec![
-                        ViewNode::Text {
-                            id: None,
-                            content: "插件设置".to_string(),
-                            style: agents_protocol::TextStyle {
-                                size: agents_protocol::TextSize::Sm,
-                                color: ColorToken::Muted,
-                                ..agents_protocol::TextStyle::default()
-                            },
-                        },
-                        ViewNode::Spacer,
-                        small_button(SETTINGS_CLOSE, "关闭", Some("x")),
-                    ]),
-                    self.build_settings_body(),
-                ],
-            )),
+            child: Box::new(self.build_settings_body()),
         }
     }
 }

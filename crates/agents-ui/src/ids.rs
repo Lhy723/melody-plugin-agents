@@ -55,6 +55,8 @@ pub(crate) const CONTENT_HSPLIT: &str = "content-hsplit";
 pub(crate) const CENTER_TABS: &str = "center-tabs";
 /// 主区：中间区域的通知条。
 pub(crate) const CENTER_NOTICES: &str = "center-notices";
+/// 主区：单条通知的关闭按钮前缀（后接通知 id，含 `notice-` 前缀之外的部分）。
+pub(crate) const DISMISS_NOTICE_PREFIX: &str = "notice-dismiss-";
 /// 主区：对话页的消息虚拟列表。
 pub(crate) const MESSAGES: &str = "messages";
 /// 主区：权限审批占位容器（始终存在，便于整块替换）。
@@ -65,12 +67,8 @@ pub(crate) const CONV_TOOLBAR: &str = "conv-toolbar";
 pub(crate) const COMPOSER_REGION: &str = "composer-region";
 /// 主区：对话输入框。
 pub(crate) const COMPOSER: &str = "composer";
-/// 主区：发送按钮。
-pub(crate) const COMPOSER_SEND: &str = "composer-send";
 /// 主区：Steer 按钮。
 pub(crate) const COMPOSER_STEER: &str = "composer-steer";
-/// 主区：中止按钮。
-pub(crate) const COMPOSER_CANCEL: &str = "composer-cancel";
 /// 主区：Agent 选择。
 pub(crate) const COMPOSER_AGENT: &str = "composer-agent";
 /// 主区：模型选择。
