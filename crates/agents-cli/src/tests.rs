@@ -12,7 +12,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
@@ -108,18 +108,37 @@ impl FakeDaemon {
     }
 }
 
-/// 保持连接直到客户端主动关闭（读到 0 字节）。
+/// 保持连接直到客户端主动关闭（读到 0 字节），最多等 [`HOLD_LIMIT`]。
 ///
 /// 用它替代 `thread::sleep(固定时长)`：客户端有 `--timeout 1`，服务端睡 1.5s
 /// 关连接 —— 在慢一档的机器上（尤其是 Windows），服务端会先关，客户端于是读到
 /// 「连接被关闭」而不是「读超时」，测试失败且与产品行为无关。读直到 EOF 让
 /// 「谁先结束」变成确定的一件事：客户端一定先结束。
+///
+/// 但「一直读」没有上限就会在客户端异常时把 CI 拖到 job 超时：读超时
+/// （`set_read_timeout`）把等待切成可检查的小段，累计超过 `HOLD_LIMIT` 就
+/// 主动收尾 —— 测试最坏只是失败，不会挂住整条流水线。
 fn hold_until_client_closes(stream: &mut TcpStream) -> io::Result<()> {
+    const HOLD_LIMIT: Duration = Duration::from_secs(15);
+    const POLL: Duration = Duration::from_secs(1);
+    stream.set_read_timeout(Some(POLL))?;
+    let started = Instant::now();
     let mut scratch = [0u8; 256];
     loop {
         match stream.read(&mut scratch) {
             Ok(0) => return Ok(()),
+            // 客户端还在说话（正常路径不会发生）：继续等它关。
             Ok(_) => continue,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                if started.elapsed() >= HOLD_LIMIT {
+                    return Ok(());
+                }
+            }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) => return Err(error),
         }
