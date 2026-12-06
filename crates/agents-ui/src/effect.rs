@@ -784,6 +784,11 @@ pub enum Effect {
         /// 需要授权的路径（文件取其所在目录）。
         paths: Vec<String>,
     },
+    /// 有路径没能并入附件（超长 / 超出上限），让 daemon 给用户一句中文提示。
+    DroppedPathsRejected {
+        /// 面向用户的原因。
+        reason: String,
+    },
 }
 
 /// 子窗口里显示什么。

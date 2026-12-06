@@ -152,6 +152,11 @@ pub async fn execute(services: &Services, context: &EffectContext, effect: Effec
         Effect::AuthorizeDroppedPaths { paths } => {
             authorize_dropped(services, &paths).await;
         }
+        Effect::DroppedPathsRejected { reason } => {
+            services
+                .notice("warning", "有路径没有加入附件", reason)
+                .await;
+        }
         // 窗口开关需要发协议帧并维护注册表，由 `App` 同步处理；走到这里说明
         // 调用方绕过了 `spawn_effects`，不做事但留下日志。
         Effect::PopOutWindow { .. } | Effect::ClosePoppedWindow { .. } => {
@@ -8328,12 +8333,15 @@ pub fn effect_inventory() -> Vec<Effect> {
         },
         Effect::McpRollbackLatest,
         Effect::McpRefreshBackups,
-        // Wave 2：拖放（2 个）+ 子窗口（2 个）。
+        // Wave 2：拖放（3 个）+ 子窗口（2 个）。
         Effect::DropPaths {
             paths: vec!["/tmp/a.rs".to_string()],
         },
         Effect::AuthorizeDroppedPaths {
             paths: vec!["/tmp/a.rs".to_string()],
+        },
+        Effect::DroppedPathsRejected {
+            reason: "1 个路径超过长度上限，已跳过".to_string(),
         },
         Effect::PopOutWindow {
             content: agents_ui::WindowContent::Session {
@@ -8362,7 +8370,7 @@ mod tests {
         // R6 再加 2 个（PR 文件列表 / 仓库分页）。
         // Wave 2 再加 4 个（拖放 2 / 子窗口 2）。
         // 以源码为真源钉住数量：新增变体时 `execute` 的穷尽 match 会先编译失败。
-        assert_eq!(effect_inventory().len(), 124);
+        assert_eq!(effect_inventory().len(), 125);
     }
 
     #[test]

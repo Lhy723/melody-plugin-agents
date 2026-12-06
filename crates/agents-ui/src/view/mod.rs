@@ -1721,13 +1721,17 @@ impl AgentsView {
     /// 拖放事件的路由：输入框收成附件，其余区域交给 daemon 判目录 / 文件。
     fn on_files_dropped(&mut self, target_id: &str, paths: Vec<String>) -> Vec<Effect> {
         if target_id == COMPOSER || target_id == COMPOSER_REGION {
-            let added = attach_dropped_paths(&mut self.composer, paths);
-            if added.is_empty() {
-                return Vec::new();
+            let (added, rejected) = attach_dropped_paths(&mut self.composer, paths);
+            let mut effects = Vec::new();
+            if !added.is_empty() {
+                // 附件芯片是主树的一部分：不置整树标记，daemon 就没有补丁可发。
+                self.full_render_required.set(true);
+                effects.push(Effect::AuthorizeDroppedPaths { paths: added });
             }
-            // 附件芯片是主树的一部分：不置整树标记，daemon 就没有补丁可发。
-            self.full_render_required.set(true);
-            return vec![Effect::AuthorizeDroppedPaths { paths: added }];
+            if let Some(reason) = rejected {
+                effects.push(Effect::DroppedPathsRejected { reason });
+            }
+            return effects;
         }
         vec![Effect::DropPaths { paths }]
     }
@@ -5934,12 +5938,16 @@ fn set_tree_expanded(nodes: &mut [agents_protocol::TreeNode], id: &str, expanded
 /// 返回真正新增的路径 —— daemon 只给这些路径授权，重复 / 超限的路径不会再走
 /// 一次宿主动作。宿主会校验 `MentionInput.attachments` 的条数与单条长度，超了
 /// 整棵树都会被拒收，所以这里必须先裁。
-fn attach_dropped_paths(composer: &mut ComposerState, paths: Vec<String>) -> Vec<String> {
+fn attach_dropped_paths(
+    composer: &mut ComposerState,
+    paths: Vec<String>,
+) -> (Vec<String>, Option<String>) {
     let mut added = Vec::new();
+    let mut too_long = 0usize;
+    let mut overflow = 0usize;
     for raw in paths {
         let path = raw.trim().to_string();
         if path.is_empty()
-            || path.chars().count() > agents_protocol::host_api::MAX_MENTION_ATTACHMENT_LEN
             || composer
                 .attachments
                 .iter()
@@ -5947,13 +5955,28 @@ fn attach_dropped_paths(composer: &mut ComposerState, paths: Vec<String>) -> Vec
         {
             continue;
         }
+        if path.chars().count() > agents_protocol::host_api::MAX_MENTION_ATTACHMENT_LEN {
+            too_long += 1;
+            continue;
+        }
         if composer.attachments.len() >= agents_protocol::host_api::MAX_MENTION_ATTACHMENTS {
-            break;
+            overflow += 1;
+            continue;
         }
         composer.attachments.push(path.clone());
         added.push(path);
     }
-    added
+    let mut parts = Vec::new();
+    if too_long > 0 {
+        parts.push(format!("{too_long} 个路径超过长度上限，已跳过"));
+    }
+    if overflow > 0 {
+        parts.push(format!(
+            "{overflow} 个路径超出附件上限 {} 条，已跳过",
+            agents_protocol::host_api::MAX_MENTION_ATTACHMENTS
+        ));
+    }
+    (added, (!parts.is_empty()).then(|| parts.join("；")))
 }
 
 fn page_shortcuts() -> Vec<agents_protocol::host_api::ShortcutSpec> {
@@ -6134,6 +6157,24 @@ mod tests {
         assert!(
             tree.validate().is_ok(),
             "拖入附件后整棵树仍应能通过宿主校验"
+        );
+    }
+
+    #[test]
+    fn overlong_attachments_are_skipped_with_a_reason() {
+        let mut view = AgentsView::default();
+        let long = format!("/tmp/{}", "a".repeat(600));
+        let effects = view.handle(UiEvent::FilesDropped {
+            target_id: COMPOSER.to_string(),
+            paths: vec![long, "/tmp/ok.rs".to_string()],
+        });
+        assert_eq!(view.composer.attachments, vec!["/tmp/ok.rs".to_string()]);
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                Effect::DroppedPathsRejected { reason } if reason.contains("超过长度上限")
+            )),
+            "超长路径要给出可读提示：{effects:?}"
         );
     }
 
