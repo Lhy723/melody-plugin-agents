@@ -101,6 +101,12 @@ pub enum Msg {
         /// 新值。
         value: agents_protocol::SettingValue,
     },
+    /// 拖放新增的授权目录（只同步 `App` 的白名单副本，不触发重新加载：
+    /// 目录内容会在用户真正打开它时再读）。
+    AuthorizedDirsAdded {
+        /// 新纳入白名单的目录（绝对路径）。
+        dirs: Vec<std::path::PathBuf>,
+    },
     /// 记住看板列数（插件私有设置，写 `settings.json`）。
     SetBoardColumns {
         /// 列数（2..=4）。

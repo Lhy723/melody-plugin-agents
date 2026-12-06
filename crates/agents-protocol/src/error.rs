@@ -110,6 +110,10 @@ pub enum ProtocolError {
         detail: String,
     },
 
+    /// 子窗口请求不合法（id / 标题 / 尺寸 / 视图 / 空更新）。
+    #[error("子窗口请求不合法：{0}")]
+    Window(#[from] melody_plugin_api::WindowError),
+
     /// 数值越界。
     #[error("字段 `{field}` 的值 {value} 超出合法区间 {min}..={max}")]
     OutOfRange {

@@ -1993,3 +1993,226 @@ fn exported_capabilities_execute_against_real_services() -> TestResult {
     daemon.shutdown()?;
     Ok(())
 }
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 11. 宿主拖放：Composer 附件与页面级落点
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// dispatch 一个 `files_dropped` 事件。
+fn dispatch_drop(
+    daemon: &mut Daemon,
+    request_id: u64,
+    target_id: &str,
+    paths: &[String],
+) -> Result<(), Box<dyn Error>> {
+    daemon.send(&serde_json::json!({
+        "type": "dispatch",
+        "request_id": request_id,
+        "event": {
+            "type": "files_dropped",
+            "target_id": target_id,
+            "paths": paths,
+        },
+        "settings": {},
+    }))?;
+    let ack = daemon
+        .recv_kind("response", Duration::from_secs(10))
+        .map_err(|error| daemon.attach_stderr(error))?;
+    if ack["ok"] != true {
+        return Err(format!("拖放事件被拒：{ack}").into());
+    }
+    Ok(())
+}
+
+/// 等一帧同时属于 `kinds` 且文本里含 `needle` 的视图帧。
+fn wait_frame_contains(
+    daemon: &mut Daemon,
+    needle: &str,
+    timeout: Duration,
+) -> Result<serde_json::Value, String> {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        match daemon.recv_any(&["view", "view_patched"], Duration::from_millis(500)) {
+            Ok(frame) => {
+                if frame.to_string().contains(needle) {
+                    return Ok(frame);
+                }
+            }
+            Err(_) => continue,
+        }
+    }
+    Err(format!("等待视图帧包含 `{needle}` 超时"))
+}
+
+#[test]
+fn files_dropped_on_the_composer_render_attachment_chips() -> TestResult {
+    let config = tempfile::tempdir()?;
+    let authorized = tempfile::tempdir()?;
+    let plugin = tempfile::tempdir()?;
+    let mut daemon = Daemon::spawn(config, authorized, plugin, &[])?;
+    daemon.start(serde_json::json!({}))?;
+
+    let dropped = tempfile::tempdir()?;
+    let file = dropped.path().join("notes.md");
+    std::fs::write(&file, "# 笔记\n")?;
+
+    dispatch_drop(
+        &mut daemon,
+        40,
+        "composer",
+        &[file.to_string_lossy().to_string()],
+    )?;
+
+    // 附件芯片是 Composer 的一部分：掉到输入框的路径要立刻变成可见的附件，
+    // 输入框本身也要声明接收拖放（宿主按这个开关派发事件）。
+    let view = wait_render_contains(
+        &mut daemon,
+        "composer-attachment-0",
+        Duration::from_secs(10),
+    )
+    .map_err(|error| daemon.attach_stderr(error))?;
+    let text = view.to_string();
+    assert!(
+        text.contains(file.to_string_lossy().as_ref()),
+        "附件芯片要带上路径：{text}"
+    );
+    assert!(
+        text.contains("\"accept_drops\":true"),
+        "输入框必须接收拖放：{text}"
+    );
+
+    let stderr_text = daemon.stderr_text();
+    let status = daemon
+        .shutdown()
+        .map_err(|error| format!("{error}\n--- daemon stderr ---\n{stderr_text}"))?;
+    assert_eq!(status.code(), Some(0));
+    Ok(())
+}
+
+#[test]
+fn dropping_a_missing_path_on_the_page_reports_a_notification() -> TestResult {
+    let config = tempfile::tempdir()?;
+    let authorized = tempfile::tempdir()?;
+    let plugin = tempfile::tempdir()?;
+    let mut daemon = Daemon::spawn(config, authorized, plugin, &[])?;
+    daemon.start(serde_json::json!({}))?;
+    wait_render_contains(&mut daemon, "page-drop", Duration::from_secs(10))
+        .map_err(|error| daemon.attach_stderr(error))?;
+
+    let missing = std::env::temp_dir().join("melody-agents-dropped-missing.txt");
+    assert!(!missing.exists());
+    dispatch_drop(
+        &mut daemon,
+        41,
+        "page-drop",
+        &[missing.to_string_lossy().to_string()],
+    )?;
+
+    // 不存在的路径不能静默吞掉：主树里要出现一条警告通知。
+    let frame = wait_frame_contains(&mut daemon, "拖入的路径不可用", Duration::from_secs(10))
+        .map_err(|error| daemon.attach_stderr(error))?;
+    assert!(
+        frame.to_string().contains("不存在"),
+        "提示要说清原因：{frame}"
+    );
+
+    let stderr_text = daemon.stderr_text();
+    let status = daemon
+        .shutdown()
+        .map_err(|error| format!("{error}\n--- daemon stderr ---\n{stderr_text}"))?;
+    assert_eq!(status.code(), Some(0));
+    Ok(())
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 12. 子窗口：open_window → dispatch(window_id) → update_window → window_closed
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// 往指定子窗口 dispatch 一个按钮点击。
+fn dispatch_click_in_window(
+    daemon: &mut Daemon,
+    request_id: u64,
+    window_id: &str,
+    id: &str,
+) -> Result<(), Box<dyn Error>> {
+    daemon.send(&serde_json::json!({
+        "type": "dispatch",
+        "request_id": request_id,
+        "window_id": window_id,
+        "event": { "type": "button_click", "id": id },
+        "settings": {},
+    }))?;
+    let ack = daemon
+        .recv_kind("response", Duration::from_secs(10))
+        .map_err(|error| daemon.attach_stderr(error))?;
+    if ack["ok"] != true {
+        return Err(format!("子窗口事件被拒：{ack}").into());
+    }
+    Ok(())
+}
+
+#[test]
+fn popout_window_round_trip_updates_and_closes() -> TestResult {
+    let config = tempfile::tempdir()?;
+    let authorized = tempfile::tempdir()?;
+    let plugin = tempfile::tempdir()?;
+    let mut daemon = Daemon::spawn(
+        config,
+        authorized,
+        plugin,
+        &[("MELODY_AGENTS_TEST_SHELL", "/bin/sh".to_string())],
+    )?;
+    daemon.start(serde_json::json!({}))?;
+
+    // 1) 主窗口点「独立窗口」→ 插件发 open_window。
+    dispatch_click(&mut daemon, 50, "terminal-popout")?;
+    let opened = daemon
+        .recv_any(&["open_window"], Duration::from_secs(10))
+        .map_err(|error| daemon.attach_stderr(error))?;
+    assert_eq!(opened["window_id"], "win-1", "窗口 id 由插件分配：{opened}");
+    let text = opened.to_string();
+    assert!(text.contains("window-recall"), "子窗口要能自己收回：{text}");
+    assert!(text.contains("terminal-region"), "内容是终端面板：{text}");
+
+    // 2) 事件带 window_id：在子窗口里新建终端，窗口内容要跟着刷新。
+    dispatch_click_in_window(&mut daemon, 51, "win-1", "terminal-new")?;
+    let updated = daemon
+        .recv_any(&["update_window"], Duration::from_secs(20))
+        .map_err(|error| daemon.attach_stderr(error))?;
+    assert_eq!(updated["window_id"], "win-1");
+    assert!(
+        updated.to_string().contains("term-1"),
+        "窗口内新建的终端要出现在子窗口视图里：{updated}"
+    );
+
+    // 3) 宿主关窗：插件清注册表，不留下悬挂的窗口状态。
+    daemon.send(&serde_json::json!({
+        "type": "dispatch",
+        "request_id": 52,
+        "event": { "type": "window_closed", "window_id": "win-1" },
+        "settings": {},
+    }))?;
+    let ack = daemon
+        .recv_kind("response", Duration::from_secs(10))
+        .map_err(|error| daemon.attach_stderr(error))?;
+    assert_eq!(ack["ok"], true);
+    wait_render_contains(&mut daemon, "terminal-popout", Duration::from_secs(10))
+        .map_err(|error| daemon.attach_stderr(error))?;
+
+    // 4) 再弹一次：窗口 id 不复用，说明旧窗口确实被清掉了。
+    dispatch_click(&mut daemon, 53, "terminal-popout")?;
+    let reopened = daemon
+        .recv_any(&["open_window"], Duration::from_secs(10))
+        .map_err(|error| daemon.attach_stderr(error))?;
+    assert_eq!(
+        reopened["window_id"], "win-2",
+        "窗口 id 不能复用：{reopened}"
+    );
+
+    let stderr_text = daemon.stderr_text();
+    let status = daemon
+        .shutdown()
+        .map_err(|error| format!("{error}\n--- daemon stderr ---\n{stderr_text}"))?;
+    assert_eq!(status.code(), Some(0));
+    Ok(())
+}

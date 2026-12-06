@@ -16,10 +16,11 @@ use std::time::Duration;
 
 use agents_acp::{RpcId, SessionEvent, ToolCall};
 use agents_db::{Session, SessionStatus, Skill, SyncConfig, Workspace};
+use agents_protocol::host_api::{WindowClose, WindowSpec, WindowUpdate};
 use agents_protocol::{LogLevel, PluginFrame, SettingsValues, UiEvent, ViewNode};
 use agents_ui::{
     option, AgentsView, Effect, PermissionOptionVm, PermissionVm, TokenQuery, TokenSummaryVm,
-    UsageToday, ViewUpdate,
+    UsageToday, ViewUpdate, WindowContent,
 };
 
 use crate::bus::{Msg, ReloadWhat, Services};
@@ -31,6 +32,7 @@ use crate::settings::{
     KEY_TERMINAL_SHELL,
 };
 use crate::sink::Publisher;
+use crate::windows::Windows;
 
 /// 流式增量的合批阈值（字节）。
 const DELTA_FLUSH_BYTES: usize = 16 * 1024;
@@ -179,6 +181,10 @@ pub struct App {
     started: bool,
     /// 终端回放是否已经做过（启动后首次 render 只补一次）。
     terminal_replayed: bool,
+    /// 插件弹出的子窗口注册表（宿主 v2：`open_window` / `close_window`）。
+    windows: Windows,
+    /// 每个子窗口上一次真正发出去的视图：渲染结果相等就不重发。
+    window_views: HashMap<String, ViewNode>,
     /// 停机请求（主循环看到后走优雅停机）。
     pub exit_requested: bool,
 }
@@ -204,6 +210,8 @@ impl App {
             token_query: TokenQuery::default(),
             started: false,
             terminal_replayed: false,
+            windows: Windows::new(),
+            window_views: HashMap::new(),
             exit_requested: false,
         }
     }
@@ -358,6 +366,8 @@ impl App {
         } else {
             self.publish_ops(ops);
         }
+        // 已弹出的子窗口跟着主状态刷新（流式回复、切换标签、审批出现…）。
+        self.sync_windows();
     }
 
     /// 发一批增量补丁；过大（> 48 KiB）或发送失败时退回整树。
@@ -438,6 +448,7 @@ impl App {
                 ),
             });
         }
+        self.sync_windows();
     }
 
     // ── 启动与数据加载 ────────────────────────────────────────────────
@@ -1439,6 +1450,13 @@ impl App {
                 // （`CloseTerminal` → `PtyManager::remove` 释放回放缓冲）。
                 self.mark_terminal_exited(&pane_id, code);
             }
+            Msg::AuthorizedDirsAdded { dirs } => {
+                for dir in dirs {
+                    if !self.authorized_dirs.contains(&dir) {
+                        self.authorized_dirs.push(dir);
+                    }
+                }
+            }
             Msg::SetBoardColumns { columns } => {
                 self.settings.insert_extra(
                     KEY_BOARD_COLUMNS,
@@ -1551,11 +1569,23 @@ impl App {
                 self.respond_view(request_id);
             }
             HostFrame::Dispatch {
-                request_id, event, ..
+                request_id,
+                event,
+                window_id,
+                settings: _,
             } => {
-                let effects = self.dispatch_event(event);
+                let effects = match window_id {
+                    Some(window_id) => self.dispatch_event_in_window(&window_id, event),
+                    None => self.dispatch_event(event),
+                };
                 self.publish(&PluginFrame::ok(request_id));
                 self.spawn_effects(effects);
+                // 事件也可能只改了 UI 本地状态（拖入附件、切换标签），没有后续
+                // 数据更新；这种时候按整树刷新一次，否则用户看不到变化。
+                if self.ui.take_full_render() {
+                    self.push_view();
+                }
+                self.sync_windows();
             }
             HostFrame::SettingsChanged {
                 request_id,
@@ -1656,7 +1686,28 @@ impl App {
 
     /// UI 事件 → Effect；个工作区/会话的即时切换在这里同步记账。
     fn dispatch_event(&mut self, event: UiEvent) -> Vec<Effect> {
+        // 宿主关窗不经过 UI：注册表在 daemon 这边，先摘掉再让主窗口重渲染。
+        if let UiEvent::WindowClosed { window_id } = &event {
+            self.on_window_closed(window_id);
+            return Vec::new();
+        }
         let effects = self.ui.handle(event);
+        for effect in &effects {
+            if let Effect::SelectWorkspace { id } = effect {
+                self.selected_workspace = Some(id.clone());
+            }
+        }
+        effects
+    }
+
+    /// 子窗口里的事件：窗口可能已经被宿主关掉（事件与 `window_closed` 竞争），
+    /// 注册表里找不到就丢弃，绝不能落到主窗口的会话上。
+    fn dispatch_event_in_window(&mut self, window_id: &str, event: UiEvent) -> Vec<Effect> {
+        if self.windows.get(window_id).is_none() {
+            eprintln!("melody.agents：忽略已关闭子窗口 {window_id} 的事件");
+            return Vec::new();
+        }
+        let effects = self.ui.handle_in_window(window_id, event);
         for effect in &effects {
             if let Effect::SelectWorkspace { id } = effect {
                 self.selected_workspace = Some(id.clone());
@@ -1684,16 +1735,166 @@ impl App {
         if effects.is_empty() {
             return;
         }
+        // 窗口的开关是**同步**的：发帧前要拿到 `request_id` 与渲染好的视图，
+        // 也要在同一个 tick 里把 `popped` 快照推给 UI，才能让主窗口按钮
+        // 立刻变成「收回」。文件系统类的 effect 仍走 tokio。
+        let mut remote = Vec::new();
+        for effect in effects {
+            match effect {
+                Effect::PopOutWindow { content, floating } => self.open_window(content, floating),
+                Effect::ClosePoppedWindow { content } => self.close_window(&content),
+                other => remote.push(other),
+            }
+        }
+        if remote.is_empty() {
+            return;
+        }
         let context = self.effect_context();
         let services = self.services.clone();
         tokio::spawn(async move {
-            for effect in effects {
+            for effect in remote {
                 if services.is_cancelled() {
                     break;
                 }
                 crate::effects::execute(&services, &context, effect).await;
             }
         });
+    }
+
+    /// 弹出子窗口：登记 → 渲染 → 发 `open_window`，并把新快照同步给主窗口。
+    fn open_window(&mut self, content: WindowContent, floating: bool) {
+        if !self.services.supports_host_actions() {
+            self.notify(
+                "warning",
+                "宿主不支持子窗口",
+                "当前宿主协议低于 v2，升级宿主后再试",
+            );
+            return;
+        }
+        if let Some(existing) = self.windows.find(&content) {
+            let window_id = existing.window_id.clone();
+            let kind = if existing.floating {
+                "浮窗"
+            } else {
+                "独立窗口"
+            };
+            self.notify("info", "窗口已经开着", format!("{kind} {window_id}"));
+            self.push_window_view(&window_id);
+            return;
+        }
+        let window_id = match self.windows.register(content.clone(), floating) {
+            Ok(window_id) => window_id,
+            Err(error) => {
+                self.notify("warning", "无法再开子窗口", error);
+                return;
+            }
+        };
+        let Some(window) = self.windows.get(&window_id).cloned() else {
+            return;
+        };
+        let view = self.ui.render_window(&window);
+        let spec = WindowSpec {
+            window_id: window_id.clone(),
+            title: self.ui.window_title(&content),
+            width: None,
+            height: None,
+            floating,
+            view: view.clone(),
+        };
+        let request = self.services.next_host_request("open_window", &window_id);
+        let sent = self.publish_host_action(&PluginFrame::OpenWindow {
+            request_id: Some(request),
+            spec,
+        });
+        if !sent {
+            // 宿主不收这个帧：把注册表退回去，别留一个「开着的」幽灵窗口。
+            self.windows.remove(&window_id);
+            self.notify("warning", "子窗口打开失败", "宿主没有接受 open_window 帧");
+            return;
+        }
+        self.window_views.insert(window_id, view);
+        self.sync_windows_state();
+    }
+
+    /// 收回子窗口：先发 `close_window`，成功后立刻恢复主窗口状态。
+    ///
+    /// 宿主随后还会回 `window_closed`，那条路径是幂等的（窗口已不在注册表里
+    /// 就直接忽略），所以先清本地不会漏掉清理。
+    fn close_window(&mut self, content: &WindowContent) {
+        let Some(window_id) = self
+            .windows
+            .find(content)
+            .map(|window| window.window_id.clone())
+        else {
+            return;
+        };
+        let request = self.services.next_host_request("close_window", &window_id);
+        let sent = self.publish_host_action(&PluginFrame::CloseWindow {
+            request_id: Some(request),
+            close: WindowClose {
+                window_id: window_id.clone(),
+            },
+        });
+        if sent {
+            self.forget_window(&window_id);
+        }
+    }
+
+    /// 从注册表里摘掉一个窗口，并把新快照推给 UI。
+    fn forget_window(&mut self, window_id: &str) {
+        self.window_views.remove(window_id);
+        if self.windows.remove(window_id).is_some() {
+            self.sync_windows_state();
+        }
+    }
+
+    /// 把当前窗口快照推给 UI（主窗口的「弹出 / 收回」按钮跟着变）。
+    fn sync_windows_state(&mut self) {
+        self.apply_update(ViewUpdate::PoppedWindows {
+            windows: self.windows.list(),
+        });
+    }
+
+    /// 宿主关掉了子窗口（用户点了窗口的关闭按钮）。
+    fn on_window_closed(&mut self, window_id: &str) {
+        if self.windows.get(window_id).is_none() {
+            return;
+        }
+        eprintln!("melody.agents：宿主关闭子窗口 {window_id}");
+        self.forget_window(window_id);
+    }
+
+    /// 子窗口内容变了才发 `update_window`（整树视图，不手写 diff）。
+    fn sync_windows(&mut self) {
+        if self.windows.is_empty() {
+            return;
+        }
+        for window in self.windows.list() {
+            self.push_window_view(&window.window_id);
+        }
+    }
+
+    /// 重渲染一个窗口并与上次发出的视图比较。
+    fn push_window_view(&mut self, window_id: &str) {
+        let Some(window) = self.windows.get(window_id).cloned() else {
+            return;
+        };
+        let view = self.ui.render_window(&window);
+        if self.window_views.get(window_id) == Some(&view) {
+            return;
+        }
+        let frame = PluginFrame::UpdateWindow {
+            request_id: None,
+            update: WindowUpdate {
+                window_id: window_id.to_string(),
+                view: Some(view.clone()),
+                patches: None,
+            },
+        };
+        if !self.publish_host_action(&frame) {
+            return;
+        }
+        self.window_views.insert(window_id.to_string(), view);
     }
 
     // ── ACP 事件 ─────────────────────────────────────────────────────
@@ -2134,6 +2335,25 @@ impl App {
             eprintln!("melody.agents：收到没有对应请求的宿主动作结果 {request_id}");
             return;
         };
+        // 窗口动作没有 `path`：成功/失败都只看 `ok` 与 `error`，不能掉进下面
+        // 「未选择路径」的门槛。
+        if action.kind == "open_window" || action.kind == "close_window" {
+            if ok {
+                return;
+            }
+            let reason = error.unwrap_or_else(|| "宿主拒绝了窗口请求".to_string());
+            let window_id = action.purpose.clone();
+            if action.kind == "open_window" {
+                // 窗口没开成：注册表退回去，主窗口按钮跟着恢复。
+                self.forget_window(&window_id);
+                self.notify("warning", "子窗口打开失败", reason);
+            } else {
+                // 收回失败（窗口已被用户关掉也会走到这里）：本地状态以宿主为准
+                // 清干净，别让一个已经不存在的窗口继续占着按钮。
+                self.forget_window(&window_id);
+            }
+            return;
+        }
         if !ok {
             self.notify(
                 "warning",

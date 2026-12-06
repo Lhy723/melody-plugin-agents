@@ -17,6 +17,7 @@ impl AgentsView {
         ViewNode::Page {
             shortcuts: Vec::new(),
             sidebar: None,
+            drop_target: None,
             content: Box::new(vstack(vec![
                 hstack(vec![
                     text("设置"),

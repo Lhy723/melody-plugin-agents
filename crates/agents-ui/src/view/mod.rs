@@ -35,12 +35,12 @@ use agents_protocol::{
     SettingValue, SettingsValues, SplitDirection, UiEvent, ViewNode, ViewPatchOp,
 };
 
-use crate::effect::Effect;
+use crate::effect::{Effect, WindowContent};
 use crate::ids::*;
 use crate::model::*;
 use crate::setting::{SettingKind, SettingSpec, SettingsDraft};
 use crate::text::truncate_bytes;
-use crate::update::ViewUpdate;
+use crate::update::{PoppedWindow, ViewUpdate};
 
 mod automations;
 mod board;
@@ -797,6 +797,12 @@ pub struct AgentsView {
     tag_selected: BTreeSet<String>,
     tree_expanded: BTreeMap<String, bool>,
 
+    // —— 子窗口（宿主 v2）——
+    /// 当前仍然开着的子窗口（daemon 权威，这里只用于按钮态与窗口路由）。
+    popped: Vec<PoppedWindow>,
+    /// 子窗口自己的输入草稿（按窗口 id）；关窗时丢弃。
+    window_drafts: BTreeMap<String, ComposerState>,
+
     // —— 布局 ——
     center_tab: CenterTab,
     /// 会话 / 文件动态标签（可关闭）。
@@ -1042,6 +1048,9 @@ impl AgentsView {
             tag_selected: BTreeSet::new(),
             tree_expanded: BTreeMap::new(),
 
+            popped: Vec::new(),
+            window_drafts: BTreeMap::new(),
+
             center_tab: CenterTab::Conversation,
             center_dynamic: Vec::new(),
             center_active_dynamic: None,
@@ -1249,6 +1258,8 @@ impl AgentsView {
         let tree = ViewNode::Page {
             sidebar: Some(Box::new(self.build_sidebar())),
             shortcuts: page_shortcuts(),
+            // 整页接收文件拖放：落到输入框 / 文件区之外的路径统一走工作区语义。
+            drop_target: Some(PAGE_DROP.to_string()),
             content: Box::new(self.build_content()),
         };
         self.record(&tree);
@@ -1282,6 +1293,7 @@ impl AgentsView {
         ViewNode::Page {
             sidebar: Some(Box::new(self.build_sidebar())),
             shortcuts: page_shortcuts(),
+            drop_target: None,
             content: Box::new(vstack(children)),
         }
     }
@@ -1533,7 +1545,7 @@ impl AgentsView {
             .find(|dynamic| dynamic.id() == active)
         {
             Some(dynamic) if dynamic.session_id().is_some() => self.build_conversation(),
-            Some(dynamic) if dynamic.file_path().is_some() => self.build_code_pane("center"),
+            Some(dynamic) if dynamic.file_path().is_some() => self.build_code_pane("center", true),
             _ => self.build_center_content(self.center_tab),
         }
     }
@@ -1541,7 +1553,7 @@ impl AgentsView {
     fn build_center_content(&self, tab: CenterTab) -> ViewNode {
         match tab {
             CenterTab::Conversation => self.build_conversation(),
-            CenterTab::Code => self.build_code_pane("center"),
+            CenterTab::Code => self.build_code_pane("center", true),
             CenterTab::Diff => self.build_diff_pane("center"),
             CenterTab::Board => self.build_board(),
             CenterTab::Tokens => self.build_tokens(),
@@ -1583,7 +1595,7 @@ impl AgentsView {
     fn build_right_content(&self) -> ViewNode {
         match self.right_tab {
             RightTab::Files => self.build_files_pane(),
-            RightTab::Code => self.build_code_pane("right"),
+            RightTab::Code => self.build_code_pane("right", false),
             RightTab::Diff => self.build_diff_pane("right"),
             RightTab::Repo => self.build_repo_pane(),
         }
@@ -1691,11 +1703,142 @@ impl AgentsView {
                 self.on_context_menu(&id, &item_id, &mut effects)
             }
             UiEvent::NotificationClicked { id } => self.on_notification_click(&id, &mut effects),
+            UiEvent::FilesDropped { target_id, paths } => {
+                effects.extend(self.on_files_dropped(&target_id, paths))
+            }
+            // 子窗口的回收由 daemon 统一处理（它才持有注册表）；这里只按
+            // 当前快照清理草稿，收到 `PoppedWindows` 时还会再对齐一次。
+            UiEvent::WindowClosed { window_id } => {
+                self.window_drafts.remove(&window_id);
+            }
             UiEvent::CheckboxChanged { .. }
             | UiEvent::BreadcrumbClick { .. }
             | UiEvent::CanvasClick { .. } => {}
         }
         effects
+    }
+
+    /// 拖放事件的路由：输入框收成附件，其余区域交给 daemon 判目录 / 文件。
+    fn on_files_dropped(&mut self, target_id: &str, paths: Vec<String>) -> Vec<Effect> {
+        if target_id == COMPOSER || target_id == COMPOSER_REGION {
+            let added = attach_dropped_paths(&mut self.composer, paths);
+            if added.is_empty() {
+                return Vec::new();
+            }
+            // 附件芯片是主树的一部分：不置整树标记，daemon 就没有补丁可发。
+            self.full_render_required.set(true);
+            return vec![Effect::AuthorizeDroppedPaths { paths: added }];
+        }
+        vec![Effect::DropPaths { paths }]
+    }
+
+    /// 弹出 / 浮窗 / 收回三连按钮；该内容已弹出时只给「收回」。
+    pub(crate) fn window_controls(&self, content: &WindowContent) -> Vec<ViewNode> {
+        let ids = match content {
+            WindowContent::Session { .. } => (CONV_POPOUT, CONV_FLOAT, CONV_RECALL),
+            WindowContent::Editor => (FILE_POPOUT, FILE_FLOAT, FILE_RECALL),
+            WindowContent::Terminal => (TERMINAL_POPOUT, TERMINAL_FLOAT, TERMINAL_RECALL),
+        };
+        self.window_controls_with(content, ids)
+    }
+
+    /// 同一内容可能同时出现在两个面板（中心代码区 + 右侧文件区），id 必须
+    /// 按面板分开，否则整棵树会因重复 id 被宿主拒收。
+    pub(crate) fn window_controls_with(
+        &self,
+        content: &WindowContent,
+        ids: (&str, &str, &str),
+    ) -> Vec<ViewNode> {
+        let (popout, float, recall) = ids;
+        if self.popped.iter().any(|window| &window.content == content) {
+            vec![small_button(recall, "收回窗口", Some("x"))]
+        } else {
+            vec![
+                small_button(popout, "独立窗口", None),
+                small_button(float, "置顶浮窗", None),
+            ]
+        }
+    }
+
+    /// 子窗口的标题：尽量给用户看得懂的那一句，而不是「窗口 1」。
+    pub fn window_title(&self, content: &WindowContent) -> String {
+        match content {
+            WindowContent::Session { session_id } => self
+                .sessions
+                .iter()
+                .find(|session| &session.id == session_id)
+                .map(|session| {
+                    if session.title.trim().is_empty() {
+                        "新会话".to_string()
+                    } else {
+                        crate::text::truncate_chars(&session.title, 60)
+                    }
+                })
+                .unwrap_or_else(|| "会话".to_string()),
+            WindowContent::Editor => match self.open_file.as_ref() {
+                Some(file) => {
+                    let name = file.path.rsplit('/').next().unwrap_or(file.path.as_str());
+                    crate::text::truncate_chars(name, 60)
+                }
+                None => "文件".to_string(),
+            },
+            WindowContent::Terminal => match self.active_pane() {
+                Some(pane) => crate::text::truncate_chars(&pane.title, 60),
+                None => "终端".to_string(),
+            },
+        }
+    }
+
+    /// 子窗口里的事件：窗口级按钮先分流，其余复用主窗口的同一套 handler。
+    ///
+    /// 会话窗的输入必须落在**它自己的会话**上（主窗口可能已经切走），因此先
+    /// 临时换上该窗口的会话与草稿，处理完再换回来。
+    pub fn handle_in_window(&mut self, window_id: &str, event: UiEvent) -> Vec<Effect> {
+        let Some(window) = self
+            .popped
+            .iter()
+            .find(|window| window.window_id == window_id)
+            .cloned()
+        else {
+            return Vec::new();
+        };
+        if let UiEvent::ButtonClick { id } = &event {
+            if id == WINDOW_RECALL {
+                return vec![Effect::ClosePoppedWindow {
+                    content: window.content.clone(),
+                }];
+            }
+        }
+        match &window.content {
+            WindowContent::Session { session_id } => {
+                let previous_session = self.active_session.replace(session_id.clone());
+                let draft = self.window_drafts.remove(window_id).unwrap_or_default();
+                let previous_composer = std::mem::replace(&mut self.composer, draft);
+                let effects = self.handle(event);
+                let draft = std::mem::replace(&mut self.composer, previous_composer);
+                self.window_drafts.insert(window_id.to_string(), draft);
+                self.active_session = previous_session;
+                effects
+            }
+            _ => self.handle(event),
+        }
+    }
+
+    /// 渲染一个子窗口（窗口视图是独立的树，id 只需树内唯一）。
+    pub fn render_window(&self, window: &PoppedWindow) -> ViewNode {
+        let mut header = vec![text(self.window_title(&window.content)), ViewNode::Spacer];
+        if window.floating {
+            header.push(badge("置顶", agents_protocol::ColorToken::Primary));
+        }
+        header.push(small_button(WINDOW_RECALL, "收回", Some("x")));
+        let body = match &window.content {
+            WindowContent::Session { session_id } => {
+                self.build_conversation_window(&window.window_id, session_id)
+            }
+            WindowContent::Editor => self.build_code_pane("window", false),
+            WindowContent::Terminal => self.build_terminal_region(),
+        };
+        vstack(vec![hstack(header), body])
     }
 
     /// 可编辑代码视图的内容变化 / 保存请求。
@@ -1908,6 +2051,43 @@ impl AgentsView {
             }
             ISSUE_CANCEL => {
                 self.issue = IssueDraft::default();
+            }
+            CONV_POPOUT | CONV_FLOAT => {
+                if let Some(session_id) = self.active_session.clone() {
+                    effects.push(Effect::PopOutWindow {
+                        content: WindowContent::Session { session_id },
+                        floating: id == CONV_FLOAT,
+                    });
+                }
+            }
+            CONV_RECALL => {
+                if let Some(session_id) = self.active_session.clone() {
+                    effects.push(Effect::ClosePoppedWindow {
+                        content: WindowContent::Session { session_id },
+                    });
+                }
+            }
+            FILE_POPOUT | FILE_FLOAT | FILES_POPOUT | FILES_FLOAT => {
+                effects.push(Effect::PopOutWindow {
+                    content: WindowContent::Editor,
+                    floating: id == FILE_FLOAT || id == FILES_FLOAT,
+                });
+            }
+            FILE_RECALL | FILES_RECALL => {
+                effects.push(Effect::ClosePoppedWindow {
+                    content: WindowContent::Editor,
+                });
+            }
+            TERMINAL_POPOUT | TERMINAL_FLOAT => {
+                effects.push(Effect::PopOutWindow {
+                    content: WindowContent::Terminal,
+                    floating: id == TERMINAL_FLOAT,
+                });
+            }
+            TERMINAL_RECALL => {
+                effects.push(Effect::ClosePoppedWindow {
+                    content: WindowContent::Terminal,
+                });
             }
             CONV_FORK => {
                 if let Some(session_id) = self.active_session.clone() {
@@ -4616,6 +4796,37 @@ impl AgentsView {
                 }
                 self.replace_settings_body(&mut ops);
             }
+            ViewUpdate::PoppedWindows { windows } => {
+                // 新窗口的草稿继承主窗口的 Agent / 模型 / 模式（正文与附件
+                // 不继承）：子窗口是同一块工作面的延伸，配置不该从默认值重来。
+                let mut seeded = self.composer.clone();
+                seeded.draft.clear();
+                seeded.attachments.clear();
+                for window in &windows {
+                    if !self
+                        .popped
+                        .iter()
+                        .any(|open| open.window_id == window.window_id)
+                    {
+                        self.window_drafts
+                            .entry(window.window_id.clone())
+                            .or_insert_with(|| seeded.clone());
+                    }
+                }
+                // 关窗时顺手丢掉它的草稿：窗口 id 之后不会再出现，留着只会
+                // 让 `window_drafts` 随会话数无限长。
+                for window in &self.popped {
+                    if !windows
+                        .iter()
+                        .any(|open| open.window_id == window.window_id)
+                    {
+                        self.window_drafts.remove(&window.window_id);
+                    }
+                }
+                self.popped = windows;
+                // 主窗口的「弹出 / 收回」按钮与子窗口注册表是同一份状态。
+                self.full_render_required.set(true);
+            }
             ViewUpdate::Notifications { notices } => {
                 for notice in notices {
                     self.notices.push(notice);
@@ -5718,6 +5929,33 @@ fn set_tree_expanded(nodes: &mut [agents_protocol::TreeNode], id: &str, expanded
 }
 
 /// 页面级快捷键：只在插件页面获得焦点时生效，触发后回传 `UiEvent::Shortcut`。
+/// 把拖入路径并进附件：精确去重、按宿主上限截断、过长路径跳过。
+///
+/// 返回真正新增的路径 —— daemon 只给这些路径授权，重复 / 超限的路径不会再走
+/// 一次宿主动作。宿主会校验 `MentionInput.attachments` 的条数与单条长度，超了
+/// 整棵树都会被拒收，所以这里必须先裁。
+fn attach_dropped_paths(composer: &mut ComposerState, paths: Vec<String>) -> Vec<String> {
+    let mut added = Vec::new();
+    for raw in paths {
+        let path = raw.trim().to_string();
+        if path.is_empty()
+            || path.chars().count() > agents_protocol::host_api::MAX_MENTION_ATTACHMENT_LEN
+            || composer
+                .attachments
+                .iter()
+                .any(|existing| existing == &path)
+        {
+            continue;
+        }
+        if composer.attachments.len() >= agents_protocol::host_api::MAX_MENTION_ATTACHMENTS {
+            break;
+        }
+        composer.attachments.push(path.clone());
+        added.push(path);
+    }
+    added
+}
+
 fn page_shortcuts() -> Vec<agents_protocol::host_api::ShortcutSpec> {
     [
         (SHORTCUT_TERMINAL_CLEAR, "cmd+k", "清空当前终端"),
@@ -5843,6 +6081,149 @@ mod tests {
         let view = AgentsView::default();
         let ratio = view.top_ratio();
         assert!((ratio - 0.72).abs() < 0.001);
+    }
+
+    fn popped_window(session: &str) -> PoppedWindow {
+        PoppedWindow {
+            window_id: "win-1".to_string(),
+            content: WindowContent::Session {
+                session_id: session.to_string(),
+            },
+            floating: false,
+        }
+    }
+
+    #[test]
+    fn dropping_files_on_the_composer_attaches_and_authorizes_them() {
+        let mut view = AgentsView::default();
+        let effects = view.handle(UiEvent::FilesDropped {
+            target_id: COMPOSER.to_string(),
+            paths: vec!["/tmp/a.rs".to_string(), "/tmp/b.rs".to_string()],
+        });
+        assert_eq!(
+            view.composer.attachments,
+            vec!["/tmp/a.rs".to_string(), "/tmp/b.rs".to_string()]
+        );
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::AuthorizeDroppedPaths { paths }] if paths.len() == 2
+        ));
+        // 同一批再拖一次：附件不重复，也不再走授权。
+        let effects = view.handle(UiEvent::FilesDropped {
+            target_id: COMPOSER.to_string(),
+            paths: vec!["/tmp/a.rs".to_string()],
+        });
+        assert!(effects.is_empty());
+        assert_eq!(view.composer.attachments.len(), 2);
+    }
+
+    #[test]
+    fn composer_attachments_stop_at_the_host_limit() {
+        let mut view = AgentsView::default();
+        let paths: Vec<String> = (0..30).map(|index| format!("/tmp/{index}.rs")).collect();
+        view.handle(UiEvent::FilesDropped {
+            target_id: COMPOSER.to_string(),
+            paths,
+        });
+        assert_eq!(
+            view.composer.attachments.len(),
+            agents_protocol::host_api::MAX_MENTION_ATTACHMENTS
+        );
+        // 渲染出来的输入框必须仍然能被宿主校验通过（附件超限会拒收整棵树）。
+        let tree = view.render();
+        assert!(
+            tree.validate().is_ok(),
+            "拖入附件后整棵树仍应能通过宿主校验"
+        );
+    }
+
+    #[test]
+    fn dropping_outside_the_composer_goes_to_the_daemon() {
+        let mut view = AgentsView::default();
+        let effects = view.handle(UiEvent::FilesDropped {
+            target_id: PAGE_DROP.to_string(),
+            paths: vec!["/tmp/repo".to_string()],
+        });
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::DropPaths { paths }] if paths == &["/tmp/repo".to_string()]
+        ));
+        assert!(view.composer.attachments.is_empty());
+    }
+
+    #[test]
+    fn window_events_use_the_window_session_and_recall_closes_it() {
+        let mut view = AgentsView {
+            active_session: Some("s1".to_string()),
+            ..AgentsView::default()
+        };
+        view.apply(ViewUpdate::PoppedWindows {
+            windows: vec![popped_window("s2")],
+        });
+        view.handle_in_window(
+            "win-1",
+            UiEvent::InputChanged {
+                id: COMPOSER.to_string(),
+                value: "只在窗口里".to_string(),
+            },
+        );
+        assert!(view.composer.draft.is_empty(), "主窗口草稿不受子窗口影响");
+        assert_eq!(
+            view.window_drafts
+                .get("win-1")
+                .map(|draft| draft.draft.as_str()),
+            Some("只在窗口里")
+        );
+        // 主窗口已经切到 s1：子窗口的发送仍然必须落在 s2 上。
+        view.active_session = Some("s1".to_string());
+        let effects = view.handle_in_window(
+            "win-1",
+            UiEvent::ButtonClick {
+                id: COMPOSER_SEND.to_string(),
+            },
+        );
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [Effect::SendPrompt { session_id, text, .. }]
+                    if session_id == "s2" && text == "只在窗口里"
+            ),
+            "窗口内发送必须落在窗口自己的会话上：{effects:?}"
+        );
+        let effects = view.handle_in_window(
+            "win-1",
+            UiEvent::ButtonClick {
+                id: WINDOW_RECALL.to_string(),
+            },
+        );
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::ClosePoppedWindow { .. }]
+        ));
+        // 宿主已经关掉的窗口：事件一律丢弃，不能落回主窗口会话。
+        assert!(view
+            .handle_in_window(
+                "win-9",
+                UiEvent::ButtonClick {
+                    id: COMPOSER_SEND.to_string(),
+                },
+            )
+            .is_empty());
+    }
+
+    #[test]
+    fn closed_windows_drop_their_drafts() {
+        let mut view = AgentsView::default();
+        view.apply(ViewUpdate::PoppedWindows {
+            windows: vec![popped_window("s2")],
+        });
+        view.window_drafts
+            .insert("win-1".to_string(), ComposerState::default());
+        view.apply(ViewUpdate::PoppedWindows {
+            windows: Vec::new(),
+        });
+        assert!(view.window_drafts.is_empty());
+        assert!(view.popped.is_empty());
     }
 
     #[test]

@@ -10,7 +10,10 @@ use super::*;
 
 impl AgentsView {
     /// 代码页：路径条 + 保存/预览 + 编辑器（或只读 code-view）。
-    pub(crate) fn build_code_pane(&self, scope: &str) -> ViewNode {
+    ///
+    /// `window_controls` 只在主窗口的中间区为真：同一棵树里右抽屉可能也有一份
+    /// 代码页，两处的「弹出」按钮必须落在不同的 id 空间里，否则事件来源会串。
+    pub(crate) fn build_code_pane(&self, scope: &str, window_controls: bool) -> ViewNode {
         let path = self
             .open_file
             .as_ref()
@@ -46,6 +49,9 @@ impl AgentsView {
             "预览",
             Some("eye"),
         ));
+        if window_controls {
+            header.extend(self.window_controls(&WindowContent::Editor));
+        }
 
         vstack(vec![hstack(header), self.build_code_body(scope)])
     }

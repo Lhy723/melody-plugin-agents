@@ -122,6 +122,7 @@ pub(crate) fn boxed(id: &str, padding: Spacing, child: ViewNode) -> ViewNode {
         border: None,
         max_width: None,
         clickable: false,
+        accept_drops: false,
         child: Box::new(child),
     }
 }
@@ -137,6 +138,7 @@ pub(crate) fn clickable_box(id: &str, padding: Spacing, child: ViewNode) -> View
         border: Some(ColorToken::Border),
         max_width: None,
         clickable: true,
+        accept_drops: false,
         child: Box::new(child),
     }
 }
@@ -152,6 +154,23 @@ pub(crate) fn plain_box(padding: Spacing, child: ViewNode) -> ViewNode {
         border: None,
         max_width: None,
         clickable: false,
+        accept_drops: false,
+        child: Box::new(child),
+    }
+}
+
+/// 可接收文件拖放的容器：宿主在它上面松手时回 `files_dropped{target_id}`。
+pub(crate) fn drop_boxed(id: &str, padding: Spacing, child: ViewNode) -> ViewNode {
+    ViewNode::Box {
+        context_menu: Vec::new(),
+        id: Some(id.to_string()),
+        padding,
+        radius: RadiusToken::None,
+        background: None,
+        border: None,
+        max_width: None,
+        clickable: false,
+        accept_drops: true,
         child: Box::new(child),
     }
 }

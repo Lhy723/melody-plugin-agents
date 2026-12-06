@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use agents_protocol::SettingValue;
 
+use crate::effect::WindowContent;
 use crate::model::ViewSelectOption;
 
 use crate::model::{
@@ -537,6 +538,22 @@ pub enum ViewUpdate {
         /// 落盘后的值。
         value: SettingValue,
     },
+    /// 插件弹出的子窗口注册表（daemon 是唯一权威：开窗 / 关窗 / 宿主回收都经它）。
+    PoppedWindows {
+        /// 当前仍然开着的子窗口。
+        windows: Vec<PoppedWindow>,
+    },
+}
+
+/// 一个仍然开着的子窗口。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PoppedWindow {
+    /// 宿主窗口 id（`win-N`，宿主用它路由 `update_window` / `window_closed`）。
+    pub window_id: String,
+    /// 窗口内容。
+    pub content: WindowContent,
+    /// 是否是置顶浮窗。
+    pub floating: bool,
 }
 
 #[cfg(test)]

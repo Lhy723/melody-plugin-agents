@@ -227,6 +227,7 @@ impl AgentsView {
             border: Some(ColorToken::Border),
             max_width: None,
             clickable: false,
+            accept_drops: false,
             child: Box::new(vstack_gap(
                 Spacing::Xs,
                 vec![

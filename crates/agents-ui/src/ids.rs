@@ -10,6 +10,8 @@
 //! 本模块把「区-功能-序号」三段式（如 `sidebar-session-12`）固化成常量与构造函数，
 //! 让 id 只在一个地方拼装：事件路由按同一套前缀解析，两边不可能漂移。
 
+/// 页面级拖放接收 id（`Page.drop_target`，独立 id，不与任何节点重名）。
+pub(crate) const PAGE_DROP: &str = "page-drop";
 /// 侧栏：工作区下拉。
 pub(crate) const SIDEBAR_WORKSPACE_SELECT: &str = "sidebar-workspace-select";
 /// 侧栏：全文检索输入框。
@@ -98,6 +100,12 @@ pub(crate) const CONV_EXPORT: &str = "conv-export";
 pub(crate) const CONV_HANDOFF_AGENT: &str = "conv-handoff-agent";
 /// 主区：把会话交接出去。
 pub(crate) const CONV_HANDOFF: &str = "conv-handoff";
+/// 对话页：把当前会话弹成宿主的独立子窗口。
+pub(crate) const CONV_POPOUT: &str = "conv-popout";
+/// 对话页：把当前会话弹成置顶浮窗。
+pub(crate) const CONV_FLOAT: &str = "conv-float";
+/// 对话页：收回当前会话的子窗口（已弹出时取代上面两个按钮）。
+pub(crate) const CONV_RECALL: &str = "conv-recall";
 /// 主区：交接结果提示容器（始终存在，便于整块替换）。
 pub(crate) const CONV_HANDOFF_RESULT: &str = "conv-handoff-result";
 /// 主区：单条消息「从这里分叉」按钮前缀（后接消息节点段）。
@@ -513,6 +521,26 @@ pub(crate) const TERMINAL_CLOSE: &str = "terminal-close";
 pub(crate) const TERMINAL_CLEAR: &str = "terminal-clear";
 /// 底部终端：终端槽。
 pub(crate) const TERMINAL_VIEW: &str = "terminal-view";
+/// 底部终端：弹成独立子窗口。
+pub(crate) const TERMINAL_POPOUT: &str = "terminal-popout";
+/// 底部终端：弹成置顶浮窗。
+pub(crate) const TERMINAL_FLOAT: &str = "terminal-float";
+/// 底部终端：收回子窗口。
+pub(crate) const TERMINAL_RECALL: &str = "terminal-recall";
+/// 文件 / 预览面板：弹成独立子窗口。
+pub(crate) const FILE_POPOUT: &str = "file-popout";
+/// 文件 / 预览面板：弹成置顶浮窗。
+pub(crate) const FILE_FLOAT: &str = "file-float";
+/// 文件 / 预览面板：收回子窗口。
+pub(crate) const FILE_RECALL: &str = "file-recall";
+/// 右抽屉文件区的「独立窗口」按钮：中心代码面板与文件区可能同屏，id 必须分开。
+pub(crate) const FILES_POPOUT: &str = "files-popout";
+/// 右抽屉文件区的「置顶浮窗」按钮。
+pub(crate) const FILES_FLOAT: &str = "files-float";
+/// 右抽屉文件区的「收回窗口」按钮。
+pub(crate) const FILES_RECALL: &str = "files-recall";
+/// 子窗口标题条上的「收回」按钮（子窗口是独立的树，id 可以复用）。
+pub(crate) const WINDOW_RECALL: &str = "window-recall";
 
 /// 看板页：主体容器。
 pub(crate) const BOARD_BODY: &str = "board-body";

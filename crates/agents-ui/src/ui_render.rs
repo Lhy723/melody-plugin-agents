@@ -207,6 +207,7 @@ fn render_card(block: &serde_json::Value, notes: &mut Notes) -> Option<ViewNode>
         border: Some(ColorToken::Border),
         max_width: None,
         clickable: false,
+        accept_drops: false,
         child: Box::new(stack(Spacing::Xs, children)),
     })
 }

@@ -45,10 +45,10 @@ pub(crate) mod ui_render;
 pub mod update;
 mod view;
 
-pub use effect::Effect;
+pub use effect::{Effect, WindowContent};
 pub use model::*;
 pub use setting::{SettingKind, SettingSpec, SettingsDraft, UiError};
-pub use update::ViewUpdate;
+pub use update::{PoppedWindow, ViewUpdate};
 pub use view::{AgentsView, MAX_APPLY_BYTES};
 
 /// 本插件在宿主里的 id（与 `agents-protocol` 同一真源）。

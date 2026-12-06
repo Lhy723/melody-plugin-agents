@@ -149,6 +149,7 @@ impl AgentsView {
                 border: None,
                 max_width: None,
                 clickable: true,
+                accept_drops: false,
                 child: Box::new(badge(tag.clone(), tone)),
             });
         }
