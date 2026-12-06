@@ -1,12 +1,12 @@
 # 03. 宿主通信与原生组件契约真源（对齐 `melody-alpha` `d4b0ce2` · 旁路协议 v2）
 
-`melody-alpha` 的插件系统升级（旁路协议 **v2**，含 PR #1 自由度升级 + PR #2 文件拖放与多窗口/独立浮窗，提交至 `main` `d4b0ce2`）**已全部落地**，`melody-plugin-agents` 已通过 `Cargo.lock` 固定对齐该提交。
+`melody-alpha` 的插件系统升级（旁路协议 **v2**，含 PR #1 自由度升级 + PR #2 文件拖放与多窗口/独立浮窗，协议 crate `melody-plugin-api` 提交至 `main` `d4b0ce2`）**已全部落地**，`melody-plugin-agents` 已通过 `Cargo.lock` 固定对齐该提交；宿主侧交互与运行时行为已同步对齐至 `melody-alpha` PR #4（`461e643`）。
 
 本文档直接从以下真实源码核对，作为插件开发与维护的唯一接口真源：
 
 - 宿主协议底座：`melody-alpha/crates/melody-plugin-api/src/`（`lib.rs`、`manifest.rs`、`permission.rs`、`view.rs`、`event.rs`、`patch.rs`、`window.rs`）
-- 宿主旁路后端：`melody-alpha/crates/melody-plugin-host/src/sidecar_backend.rs`
-- 宿主子窗口管理与原生 Widget 槽：`melody-alpha/crates/melody-app/src/plugins/window_manager.rs`、`crates/melody-app/src/plugins/widgets/`
+- 宿主旁路后端：`melody-alpha/crates/melody-plugin-host/src/`（`backend.rs`、`sidecar_backend.rs`）
+- 宿主插件运行时、子窗口管理与原生 Widget 槽：`melody-alpha/crates/melody-app/src/plugins/`（`manager.rs`、`pages.rs`、`window_manager.rs`、`widgets/`）
 - 本插件协议真源：`crates/agents-protocol/src/`（`lib.rs`、`frame.rs`、`pane.rs`、`bridge.rs`、`error.rs`）
 
 ---
@@ -139,11 +139,15 @@ input_schema = { type = "object", properties = { workspace_id = { type = "string
 | `fault` | **v2** | 插件自认故障 | `message: String`（宿主计入熔断阈值） |
 | `log` | v1+ | 结构化日志 | `level`（`error`/`warn`/`info`/`debug`/`trace`）, `message` |
 
+- **`pick_path` 进程级单面板并发锁与冲突回填**（`melody-app/src/plugins/pages.rs`）：
+  - 宿主对原生文件/目录选择器使用进程级单面板互斥锁（`PathPickGuard`，插件 `pick_path` 与宿主设置页路径选择器共用），并在打开系统选择器前将应用窗口置前（`cx.activate(true)`），避免面板被主窗口遮挡导致看似无响应；
+  - 若已有系统选择器处于打开状态，新的 `pick_path` 不会叠加第二个面板，而是立即收到 `host_action_result`（`ok: false`，`error: "已有系统文件选择面板打开，请先完成或取消它"`）；待在途面板完成或取消后，互斥锁随守卫释放自动解除。
+
 ---
 
-## 三、`ViewPatchOp` 增量补丁契约
+## 三、`ViewPatchOp` 增量补丁与视图推流校验契约
 
-- 源码真源：`melody-plugin-api/src/patch.rs`
+- 源码真源：`melody-plugin-api/src/patch.rs`、`melody-plugin-host/src/sidecar_backend.rs`、`melody-app/src/plugins/manager.rs`、`pages.rs`
 - 原子性：`apply_patches` 在克隆树上顺序应用全部操作，末尾再跑整树 `ViewNode::validate()`；任意一步失败时原树保持不变。
 - 标签：`#[serde(tag = "op", rename_all = "snake_case")]`
   - `replace_node { id, node }`（可替换根节点）
@@ -152,6 +156,10 @@ input_schema = { type = "object", properties = { workspace_id = { type = "string
   - `insert_child { parent_id, index, node }`（支持 `VStack`、`HStack`、`Grid`、`VirtualList`）
   - `remove_node { id }`（不可删根节点）
 - 可定位节点：除所有必填 `id` 的交互/高阶节点（含 `CodeEditor`、`Presence`）外，`Box`、`Split`、`Text`、`Image` 提供可选 `id: Some(...)` 后均可被补丁直接定位（例如本插件流式助手气泡通过 `Text.id = "msg-stream-<stem>"` 定点更新）。
+- **视图推流校验或应用失败时的非破坏提示**：
+  - 当 Sidecar 主动推送的 `view_replaced` 未通过 `ViewNode::validate()`（传输层作为 `PluginPush::ViewRejected` 上报或管理层校验失败），或 `view_patched` 应用失败时，宿主仍保持插件为 `Running` 状态（**不计入故障熔断**，也不会替换为故障占位页），并保留上一次有效视图；
+  - 同时，宿主会在插件页面顶部展示非破坏性警告条（`Alert::warning`，id 为 `plugin-view-warning`）并附带具体的校验或补丁失败原因，避免界面停留在旧视图上看似静默无响应；
+  - 当下一次有效的 `view_replaced` 或 `view_patched` 到达并成功应用后，该警告条自动清除。
 
 ---
 
