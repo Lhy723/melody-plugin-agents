@@ -683,6 +683,8 @@ fn pump_reader(
 #[cfg(test)]
 mod tests {
     use super::*;
+    // 只有靠 shell 回显的用例要设超时，它们都是 Unix 的。
+    #[cfg(unix)]
     use std::time::Duration;
 
     /// 在限定时间内读到包含 `needle` 的输出。只有靠 shell 回显的用例才用得上，
