@@ -72,6 +72,23 @@ impl OpenFiles {
             map.remove(path);
         }
     }
+
+    /// 列出某个路径自身及其目录下的所有已打开文件。
+    ///
+    /// 重命名 / 删除目录时要批量搬迁或关闭标签，必须按目录前缀匹配，
+    /// 不能只匹配一个精确路径。
+    pub fn paths_under(&self, prefix: &str) -> Vec<String> {
+        let prefix = Path::new(prefix);
+        self.inner
+            .lock()
+            .map(|map| {
+                map.keys()
+                    .filter(|path| Path::new(path).starts_with(prefix))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
 }
 
 /// 读一个已授权文件；失败时发中文错误并返回 `None`。

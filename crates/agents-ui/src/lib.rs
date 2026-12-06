@@ -51,7 +51,7 @@ pub use effect::{Effect, WindowContent};
 pub use model::*;
 pub use setting::{
     private_setting_schema, SettingKind, SettingSpec, SettingsDraft, UiError,
-    PRIVATE_DEFAULT_WORKSPACE, PRIVATE_GIT_PROVIDER, PRIVATE_MAX_PARALLEL,
+    PRIVATE_DEFAULT_WORKSPACE, PRIVATE_MAX_PARALLEL,
 };
 pub use update::{PoppedWindow, ViewUpdate};
 pub use view::{AgentsView, MAX_APPLY_BYTES};

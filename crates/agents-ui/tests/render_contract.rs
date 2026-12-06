@@ -240,10 +240,10 @@ fn settings_page_renders_every_declared_field_kind() {
         find(&tree, "settings-field-max_parallel"),
         Some(ViewNode::Slider { .. })
     ));
-    assert!(matches!(
-        find(&tree, "settings-field-git_provider"),
-        Some(ViewNode::Select { .. })
-    ));
+    assert!(
+        find(&tree, "settings-field-git_provider").is_none(),
+        "仓库连接由 SQLite 独立管理，设置页不该再有无效控件"
+    );
     assert!(matches!(
         find(&tree, "settings-field-board_columns"),
         Some(ViewNode::Slider { .. })

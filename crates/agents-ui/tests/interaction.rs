@@ -389,6 +389,27 @@ fn editing_a_setting_saves_immediately_without_a_save_button() {
 }
 
 #[test]
+fn text_settings_are_saved_on_submit_not_on_every_keystroke() {
+    let mut view = fixture();
+    assert!(
+        view.handle(input("settings-field-default_workspace", "/Users/me/co"))
+            .is_empty(),
+        "逐字符输入不能触发 SaveSetting"
+    );
+    let tree = view.render();
+    let effects = view.handle(click("settings-save-default_workspace"));
+    assert_eq!(
+        effects,
+        vec![Effect::SaveSetting {
+            key: "default_workspace".to_string(),
+            value: SettingValue::Text("/Users/me/co".to_string()),
+        }],
+        "文本输入不应在每次 InputChanged 时落盘，点保存才提交：{}",
+        flat_text(&tree)
+    );
+}
+
+#[test]
 fn board_cards_and_todos_emit_their_effects() {
     let mut view = fixture();
 
@@ -761,6 +782,36 @@ fn per_file_git_status_actions_are_reachable_from_the_repo_page() {
             path: "README.md".to_string()
         }]
     );
+}
+
+#[test]
+fn conflicted_git_files_cannot_be_discarded_from_the_repo_page() {
+    let mut view = fixture();
+    view.handle(UiEvent::TabSelected {
+        id: "right-tabs".to_string(),
+        tab_id: "right-tab-repo".to_string(),
+    });
+    view.apply(ViewUpdate::GitStatus {
+        status: agents_ui::GitStatusVm {
+            branch: "main".to_string(),
+            staged: Vec::new(),
+            unstaged: vec![agents_ui::GitFileStatusVm {
+                path: "README.md".to_string(),
+                status: "U".to_string(),
+                conflicted: true,
+                ..agents_ui::GitFileStatusVm::default()
+            }],
+        },
+    });
+    let tree = view.render();
+    must(tree.validate());
+    let text = flat_text(&tree);
+    assert!(text.contains("冲突文件请先解决冲突"), "{text}");
+    match find(&tree, "git-file-discard-0") {
+        Some(ViewNode::Button { disabled, .. }) => assert!(*disabled),
+        other => panic!("冲突文件必须渲染禁用按钮：{other:?}"),
+    }
+    assert!(view.handle(click("git-file-discard-0")).is_empty());
 }
 
 #[test]

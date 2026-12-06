@@ -677,6 +677,8 @@ pub(crate) const TOKENS_NEXT: &str = "tokens-next";
 pub(crate) const SETTINGS_TABS: &str = "settings-tabs";
 /// 设置：字段前缀。
 pub(crate) const SETTINGS_FIELD_PREFIX: &str = "settings-field-";
+/// 文本类插件设置的手动提交按钮（避免逐字符落盘）。
+pub(crate) const SETTINGS_SAVE_PREFIX: &str = "settings-save-";
 /// 设置：关闭。
 pub(crate) const SETTINGS_CLOSE: &str = "settings-close";
 /// 设置：技能安装名。

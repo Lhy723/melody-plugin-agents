@@ -1714,6 +1714,67 @@ fn v2_ready_handshake_and_dynamic_authorized_dirs() -> TestResult {
 }
 
 #[test]
+fn default_workspace_requests_host_authorization_on_start() -> TestResult {
+    let config = tempfile::tempdir()?;
+    let authorized = tempfile::tempdir()?;
+    let plugin = tempfile::tempdir()?;
+    let target = tempfile::tempdir()?;
+    // 清空进程环境里的授权目录：本用例要验证「没有工作区时」默认工作区
+    // 授权后能真的建出工作区，而不是被其他授权目录抢先。
+    let mut daemon = Daemon::spawn(
+        config,
+        authorized,
+        plugin,
+        &[("MELODY_AUTHORIZED_DIRS", "[]".to_string())],
+    )?;
+    daemon.send(&start_frame(
+        1,
+        serde_json::json!({ "default_workspace": target.path() }),
+    ))?;
+
+    // 宿主的 SettingsSchema::merge 会丢掉 plugin.toml 里已移除的键，但默认
+    // 工作区现在住在插件私有设置里；启动时必须主动请求目录授权。
+    let authorize = daemon
+        .recv_kind("authorize_dir", Duration::from_secs(10))
+        .map_err(|error| daemon.attach_stderr(error))?;
+    assert_eq!(
+        authorize["path"],
+        target.path().to_string_lossy().to_string(),
+        "启动时应为默认工作区请求授权"
+    );
+    let auth_id = authorize["request_id"]
+        .as_u64()
+        .ok_or("authorize_dir 缺少 request_id")?;
+    // start 的应答可能排在授权请求后面，先取走再用 render 读状态。
+    let start_response = daemon
+        .recv_kind("response", Duration::from_secs(10))
+        .map_err(|error| daemon.attach_stderr(error))?;
+    assert_eq!(start_response["ok"], true, "start 失败：{start_response}");
+    daemon.send(&serde_json::json!({
+        "type": "host_action_result",
+        "request_id": auth_id,
+        "ok": true,
+        "path": target.path().to_string_lossy().to_string(),
+    }))?;
+
+    // 授权回来后应建立工作区（无任何其他授权目录时尤其不能被静默忽略）。
+    // 直接渲染整树读取当前状态：启动阶段还有多条增量帧，不能靠第一条断言。
+    let view = daemon.render_view(2)?;
+    let name = target
+        .path()
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        view.to_string().contains(&name),
+        "授权后应当出现默认工作区 {name}：{view}"
+    );
+    daemon.shutdown()?;
+    Ok(())
+}
+
+#[test]
 fn v2_host_actions_pick_path_authorize_dir_and_clipboard() -> TestResult {
     let config = tempfile::tempdir()?;
     let authorized = tempfile::tempdir()?;

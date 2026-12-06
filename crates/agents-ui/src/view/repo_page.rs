@@ -147,9 +147,13 @@ impl AgentsView {
                 id: format!("{GIT_FILE_DISCARD_PREFIX}{index}"),
                 label: "丢弃".to_string(),
                 style: ButtonStyle::Ghost,
-                disabled: false,
+                disabled: file.conflicted,
                 icon: Some("trash".to_string()),
-                tooltip: Some("丢弃这个文件的未暂存改动（需二次确认）".to_string()),
+                tooltip: Some(if file.conflicted {
+                    "冲突文件请先解决冲突，不能直接丢弃".to_string()
+                } else {
+                    "丢弃这个文件的未暂存改动（需二次确认）".to_string()
+                }),
                 loading: false,
                 size: ControlSize::Sm,
             });

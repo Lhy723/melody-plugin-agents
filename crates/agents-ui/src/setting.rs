@@ -276,8 +276,6 @@ impl SettingsDraft {
 pub const PRIVATE_DEFAULT_WORKSPACE: &str = "default_workspace";
 /// 插件私有设置键：最大并发任务数。
 pub const PRIVATE_MAX_PARALLEL: &str = "max_parallel";
-/// 插件私有设置键：代码托管平台。
-pub const PRIVATE_GIT_PROVIDER: &str = "git_provider";
 /// 插件私有设置键：看板列数。
 pub const PRIVATE_BOARD_COLUMNS: &str = "board_columns";
 /// 插件私有设置键：最大委托深度。
@@ -285,9 +283,10 @@ pub const PRIVATE_MAX_DELEGATION_DEPTH: &str = "max_delegation_depth";
 
 /// 插件私有设置的渲染声明。
 ///
-/// 这 5 项**不在** `plugin.toml` 的 `[[settings]]` 里：它们属于插件自己的
+/// 这 4 项**不在** `plugin.toml` 的 `[[settings]]` 里：它们属于插件自己的
 /// 领域配置，和 `board_columns` / `max_delegation_depth` 一样只存
-/// `settings.json`。设置页把它们和宿主托管的 5 项分开渲染，改完立即落盘。
+/// `settings.json`。设置页把它们和宿主托管的 5 项分开渲染；数值与开关
+/// 即时落盘，文本在点击「保存」后落盘。
 ///
 /// daemon 侧 `settings::private_schema()` 是校验用的同一份声明，键集合由单测钉住。
 pub fn private_setting_schema() -> Vec<SettingSpec> {
@@ -300,30 +299,6 @@ pub fn private_setting_schema() -> Vec<SettingSpec> {
                 min: 1.0,
                 max: 16.0,
                 step: 1.0,
-            },
-        ),
-        SettingSpec::new(
-            PRIVATE_GIT_PROVIDER,
-            "代码托管平台",
-            SettingKind::Select {
-                options: vec![
-                    crate::model::ViewSelectOption {
-                        value: "github".to_string(),
-                        label: "GitHub".to_string(),
-                    },
-                    crate::model::ViewSelectOption {
-                        value: "gitlab".to_string(),
-                        label: "GitLab".to_string(),
-                    },
-                    crate::model::ViewSelectOption {
-                        value: "gitea".to_string(),
-                        label: "Gitea".to_string(),
-                    },
-                    crate::model::ViewSelectOption {
-                        value: "codeberg".to_string(),
-                        label: "Codeberg".to_string(),
-                    },
-                ],
             },
         ),
         SettingSpec::new(
