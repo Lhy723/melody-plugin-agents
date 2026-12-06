@@ -824,7 +824,7 @@ pub struct AgentsView {
     schema: Vec<SettingSpec>,
     draft: SettingsDraft,
     /// 插件私有设置的渲染声明（`default_workspace` / `max_parallel` /
-    /// `git_provider` 等）。宿主 Schema 只负责宿主托管的 5 项，两者分开绘制。
+    /// `board_columns` 等）。宿主 Schema 只负责宿主托管的 5 项，两者分开绘制。
     private_schema: Vec<SettingSpec>,
     settings_open: bool,
     settings_tab: SettingsTab,
@@ -2691,6 +2691,16 @@ impl AgentsView {
             SETTINGS_CLOSE => {
                 self.settings_open = false;
                 effects.push(Effect::CloseSettings);
+            }
+            id if id.starts_with(SETTINGS_SAVE_PREFIX) => {
+                if let Some(key) = id.strip_prefix(SETTINGS_SAVE_PREFIX) {
+                    if let Some(value) = self.draft.get(key).cloned() {
+                        effects.push(Effect::SaveSetting {
+                            key: key.to_string(),
+                            value,
+                        });
+                    }
+                }
             }
             APPROVAL_REJECT | CONV_APPROVAL_REJECT => {
                 // 模态被关闭 / 用户点「拒绝」都走这里：清掉本地待审批状态，
@@ -6332,6 +6342,14 @@ impl AgentsView {
     /// 草稿变更即落盘：插件设置页没有「保存」按钮，改完立刻发
     /// `SaveSetting`，daemon 写 `settings.json` 后回 `SettingSaved`。
     fn set_draft_text(&mut self, key: &str, value: String, effects: &mut Vec<Effect>) {
+        // 文本逐字符落盘会把半截路径写进 settings.json；先只更新草稿，
+        // 由字段旁的「保存」按钮统一提交。
+        if let Some(spec) = self.spec_for(key).cloned() {
+            if matches!(spec.kind, SettingKind::Text) {
+                let _ = self.draft.set(&spec, SettingValue::Text(value));
+                return;
+            }
+        }
         self.commit_draft(key, SettingValue::Text(value), effects);
     }
 

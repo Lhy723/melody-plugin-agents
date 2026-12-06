@@ -28,8 +28,8 @@ use crate::convert;
 use crate::files;
 use crate::paths::Guard;
 use crate::settings::{
-    schema, Settings, KEY_BOARD_COLUMNS, KEY_ENABLE_LOCAL_SERVER, KEY_LOCAL_SERVER_PORT,
-    KEY_TERMINAL_SHELL,
+    schema, Settings, KEY_BOARD_COLUMNS, KEY_DEFAULT_WORKSPACE, KEY_ENABLE_LOCAL_SERVER,
+    KEY_LOCAL_SERVER_PORT, KEY_TERMINAL_SHELL,
 };
 use crate::sink::Publisher;
 use crate::windows::Windows;
@@ -191,6 +191,15 @@ pub struct App {
     window_views: HashMap<String, ViewNode>,
     /// 停机请求（主循环看到后走优雅停机）。
     pub exit_requested: bool,
+}
+
+/// 审批选项 → UI 模型：把协议里的作用域语义带进设置页/会话页。
+fn permission_option_vm(option: &agents_acp::PermissionOption) -> PermissionOptionVm {
+    PermissionOptionVm {
+        id: option.option_id.clone(),
+        label: option.name.clone(),
+        scope: option.kind.scope_label().map(str::to_string),
+    }
 }
 
 impl App {
@@ -511,10 +520,12 @@ impl App {
             self.exit_requested = true;
             return;
         }
-        // 一次性迁移：旧版宿主设置里还带着 default_workspace / max_parallel /
-        // git_provider 时，先把它们搬进插件私有 settings.json，绝不丢配置。
+        // 一次性迁移：旧版宿主设置里还带着 default_workspace / max_parallel 时，
+        // 先把它们搬进插件私有 settings.json，绝不丢配置。`start` 帧里的旧键
+        // 会被宿主 Schema::merge 丢掉，因此迁移还要直接读宿主的旧插件设置文件。
         let migration = crate::settings::migrate_legacy_host_settings(
             self.services.env.config_dir(),
+            self.services.env.plugin_id(),
             &settings,
         );
         // 设置合并：宿主托管的 5 项以宿主显式值为准，插件私有的 5 项以
@@ -675,6 +686,13 @@ impl App {
                         "新开的终端会使用新的 Shell；已存在的终端不受影响",
                     );
                 }
+                if key == KEY_DEFAULT_WORKSPACE && self.request_default_workspace_authorization() {
+                    self.notify(
+                        "info",
+                        "正在请求目录授权",
+                        "默认工作区要经宿主授权后才能打开；请在系统弹窗里允许访问。",
+                    );
+                }
             }
             Err(error) => self.apply_update(ViewUpdate::Error {
                 message: format!("设置 `{key}` 保存失败：{error}"),
@@ -725,11 +743,14 @@ impl App {
         }
     }
 
+        if guard.resolve_dir(&path.to_string_lossy()).is_ok() {
     /// 没有任何工作区时，用授权目录的第一个建一个默认工作区。
     async fn prepare_default_workspace(&mut self) -> Result<(), String> {
         let loaded = self.load_workspaces().await?;
         self.workspaces = loaded;
         if self.workspaces.is_empty() {
+            // 默认工作区还没被宿主授权：先请宿主授权，授权回调会重新准备。
+            self.request_default_workspace_authorization();
             let mut candidates: Vec<PathBuf> = Vec::new();
             let configured = self.settings.default_workspace();
             if !configured.trim().is_empty() {
@@ -1620,18 +1641,19 @@ impl App {
                 authorized_dirs,
                 settings,
             } => {
-                self.start(request_id, protocol, &plugin_id, &authorized_dirs, settings)
-                    .await;
-                // v2 握手：`ready` 必须在 `start` 应答前后尽快发出，宿主据此
-                // 决定是否推送 v2 帧（超时则按 v1 降级）。
-                self.publish(&PluginFrame::ready(env!("CARGO_PKG_VERSION")));
-                // 协商结果决定后续是否发 v2 帧（ready 里声明的是插件侧版本）。
+                // 协商结果必须先落库：启动阶段的默认工作区授权要据此决定
+                // 是否发 v2 `authorize_dir`，晚一步就会被当成 v1 宿主静默跳过。
                 let negotiated = match min_protocol {
                     Some(min) if min > agents_protocol::SIDECAR_PROTOCOL_VERSION => 1,
                     Some(_) => agents_protocol::SIDECAR_PROTOCOL_VERSION,
                     None => protocol.min(agents_protocol::SIDECAR_PROTOCOL_VERSION),
                 };
                 self.services.set_host_protocol(negotiated);
+                self.start(request_id, protocol, &plugin_id, &authorized_dirs, settings)
+                    .await;
+                // v2 握手：`ready` 必须在 `start` 应答前后尽快发出，宿主据此
+                // 决定是否推送 v2 帧（超时则按 v1 降级）。
+                self.publish(&PluginFrame::ready(env!("CARGO_PKG_VERSION")));
             }
             HostFrame::Render { request_id, .. } => {
                 // 启动后的第一次渲染：把已有 pane 的最后 ≤256 KiB 输出补一遍，
@@ -2228,11 +2250,7 @@ impl App {
         let options = request
             .options
             .iter()
-            .map(|option| PermissionOptionVm {
-                scope: None,
-                id: option.option_id.clone(),
-                label: option.name.clone(),
-            })
+            .map(permission_option_vm)
             .collect::<Vec<_>>();
         let title = if request.tool_call.title.trim().is_empty() {
             "权限审批".to_string()
@@ -2534,6 +2552,11 @@ impl App {
         if purpose == "workspace" {
             self.select_or_create_workspace(path).await;
             return;
+        }
+        if purpose == "default_workspace" && self.workspaces.is_empty() {
+            if let Err(error) = self.prepare_default_workspace().await {
+                self.notify("warning", "默认工作区不可用", error);
+            }
         }
         self.apply_update(ViewUpdate::PickedPath {
             purpose: purpose.to_string(),
@@ -3381,4 +3404,10 @@ mod tests {
         assert_eq!(app.workspaces.len(), 1, "不能重复创建工作区");
         Ok(())
     }
+            permission_option_vm(&option(PermissionOptionKind::AllowAlways))
+                .scope
+                .as_deref(),
+            permission_option_vm(&option(PermissionOptionKind::AllowOnce))
+                .scope
+                .as_deref(),
 }

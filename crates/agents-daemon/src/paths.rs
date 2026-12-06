@@ -45,6 +45,18 @@ impl Guard {
         Ok(resolved)
     }
 
+    /// 解析一个「已存在的文件或目录」，用于在访达里定位。
+    pub fn resolve_existing(&self, path: &str) -> Result<PathBuf, String> {
+        let resolved = self
+            .dirs
+            .resolve_for_read(path)
+            .map_err(|error| format!("路径不在授权范围内或不可访问：{error}"))?;
+        if !resolved.exists() {
+            return Err(format!("`{}` 不存在", resolved.display()));
+        }
+        Ok(resolved)
+    }
+
     /// 解析一个「可读文件」。
     pub fn read_file(&self, path: &str) -> Result<PathBuf, String> {
         let resolved = self

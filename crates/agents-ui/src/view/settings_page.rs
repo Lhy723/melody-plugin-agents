@@ -76,7 +76,9 @@ impl AgentsView {
         }
         rows.push(divider());
         rows.push(text("插件设置"));
-        rows.push(muted_text("修改后立即保存到插件配置文件，无需再点保存。"));
+        rows.push(muted_text(
+            "开关和数值修改后立即保存；文本类配置输入完成后点「保存」。",
+        ));
         for (index, spec) in self.private_schema.iter().enumerate() {
             let node_id = self
                 .field_ids
@@ -133,16 +135,23 @@ impl AgentsView {
                     ],
                 )
             }
-            SettingKind::Text => ViewNode::Input {
-                id: node_id.to_string(),
-                value: value
-                    .and_then(|value| value.as_text())
-                    .unwrap_or_default()
-                    .to_string(),
-                label: Some(spec.label.clone()),
-                placeholder: None,
-                secret: false,
-            },
+            SettingKind::Text => hstack(vec![
+                ViewNode::Input {
+                    id: node_id.to_string(),
+                    value: value
+                        .and_then(|value| value.as_text())
+                        .unwrap_or_default()
+                        .to_string(),
+                    label: Some(spec.label.clone()),
+                    placeholder: None,
+                    secret: false,
+                },
+                small_button(
+                    &format!("{SETTINGS_SAVE_PREFIX}{}", spec.key),
+                    "保存",
+                    Some("check"),
+                ),
+            ]),
             SettingKind::Select { options } => {
                 let selected = value
                     .and_then(|value| value.as_text())

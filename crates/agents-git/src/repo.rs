@@ -309,6 +309,11 @@ impl GitRepo {
             let Some(file) = status.find(path) else {
                 continue;
             };
+            if file.conflicted {
+                return Err(GitError::invalid(format!(
+                    "`{path}` 仍有合并冲突，请先解决冲突再丢弃改动"
+                )));
+            }
             if file.untracked {
                 let absolute = self.resolve_path(Path::new(path))?;
                 if absolute.is_file() || absolute.is_symlink() {

@@ -2360,9 +2360,25 @@ async fn search_messages(
 // 文件
 // ═══════════════════════════════════════════════════════════════════════════
 
+/// 相对路径按当前工作区解析成绝对路径，再交给授权白名单校验。
+///
+/// Git 面板、搜索结果和工具卡给的都是仓库内相对路径；直接丢给 `Guard`
+/// 会按进程 cwd 解析而被拒。
+pub(crate) fn resolve_workspace_path(context: &EffectContext, path: &str) -> String {
+    let candidate = Path::new(path);
+    if candidate.is_absolute() {
+        return path.to_string();
+    }
+    match &context.workspace_root {
+        Some(root) => root.join(candidate).to_string_lossy().into_owned(),
+        None => path.to_string(),
+    }
+}
+
 async fn open_file(services: &Services, context: &EffectContext, path: &str) {
+    let path = resolve_workspace_path(context, path);
     let guard = Guard::new(&context.authorized_dirs);
-    let resolved = match guard.read_file(path) {
+    let resolved = match guard.read_file(&path) {
         Ok(path) => path,
         Err(error) => {
             services.error(error).await;
@@ -2376,8 +2392,9 @@ async fn open_file(services: &Services, context: &EffectContext, path: &str) {
 }
 
 async fn save_file(services: &Services, context: &EffectContext, path: &str, content: &str) {
+    let path = resolve_workspace_path(context, path);
     let guard = Guard::new(&context.authorized_dirs);
-    let resolved = match guard.write_file(path) {
+    let resolved = match guard.write_file(&path) {
         Ok(path) => path,
         Err(error) => {
             services.error(error).await;
@@ -2682,7 +2699,15 @@ async fn reveal_in_file_manager(services: &Services, context: &EffectContext, pa
             raw
         }
     };
-    let resolved = candidate.canonicalize().unwrap_or(candidate);
+    let candidate = candidate.to_string_lossy().into_owned();
+    let guard = Guard::new(&context.authorized_dirs);
+    let resolved = match guard.resolve_existing(&candidate) {
+        Ok(path) => path,
+        Err(error) => {
+            services.error(error).await;
+            return;
+        }
+    };
     let display = resolved.to_string_lossy().to_string();
     let (program, args) = files::reveal_command(&resolved);
     if !os_ui_enabled() {
@@ -2846,37 +2871,91 @@ pub async fn push_git_status(services: &Services, context: &EffectContext) {
     let Ok((branch, status)) = listed else {
         return;
     };
+    services
+        .update(ViewUpdate::GitStatus {
+            status: git_status_vms(branch, &status),
+        })
+        .await;
+}
+
+/// 把 `git status` 拆成「已暂存 / 未暂存」两份逐文件列表。
+///
+/// `MM` 这类文件同时有暂存区与工作区改动，两栏都要出现；冲突文件只放
+/// 未暂存侧并标记 `conflicted`，UI 据此禁用「丢弃」。
+fn git_status_vms(branch: String, status: &agents_git::RepoStatus) -> agents_ui::GitStatusVm {
     let mut staged = Vec::new();
     let mut unstaged = Vec::new();
     for file in &status.files {
-        let vm = agents_ui::GitFileStatusVm {
+        let base = |code: String| agents_ui::GitFileStatusVm {
             path: file.path.clone(),
-            status: if file.untracked {
-                "?".to_string()
-            } else if file.staged {
-                file.index_status.to_string()
-            } else {
-                file.worktree_status.to_string()
-            },
+            status: code,
             old_path: file.old_path.clone(),
             additions: None,
             deletions: None,
+            conflicted: file.conflicted,
         };
-        if file.staged {
-            staged.push(vm);
-        } else {
-            unstaged.push(vm);
+        if file.untracked {
+            unstaged.push(base("?".to_string()));
+            continue;
+        }
+        if file.conflicted {
+            unstaged.push(base("U".to_string()));
+            continue;
+        }
+        if file.index_status != '.' {
+            staged.push(base(file.index_status.to_string()));
+        }
+        if file.worktree_status != '.' {
+            unstaged.push(base(file.worktree_status.to_string()));
         }
     }
-    services
-        .update(ViewUpdate::GitStatus {
-            status: agents_ui::GitStatusVm {
-                branch,
-                staged,
-                unstaged,
-            },
-        })
-        .await;
+    agents_ui::GitStatusVm {
+        branch,
+        staged,
+        unstaged,
+    }
+}
+
+#[cfg(test)]
+mod git_status_tests {
+    use agents_git::{FileStatus, RepoStatus};
+
+    use super::git_status_vms;
+
+    fn file(path: &str, index: char, worktree: char, conflicted: bool) -> FileStatus {
+        FileStatus {
+            path: path.to_string(),
+            old_path: None,
+            index_status: index,
+            worktree_status: worktree,
+            staged: index != '.',
+            untracked: false,
+            conflicted,
+        }
+    }
+
+    #[test]
+    fn mm_files_appear_in_both_columns_and_conflicts_are_flagged() {
+        let mut status = RepoStatus::default();
+        status.files.push(file("src/main.rs", 'M', 'M', false));
+        status.files.push(file("README.md", 'U', 'U', true));
+        let vms = git_status_vms("main".to_string(), &status);
+        assert_eq!(
+            vms.staged
+                .iter()
+                .map(|file| file.path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["src/main.rs"]
+        );
+        assert_eq!(
+            vms.unstaged
+                .iter()
+                .map(|file| (file.path.as_str(), file.status.as_str()))
+                .collect::<Vec<_>>(),
+            vec![("src/main.rs", "M"), ("README.md", "U")]
+        );
+        assert!(vms.unstaged.iter().any(|file| file.conflicted));
+    }
 }
 
 /// 把 Worktree 列表（含未提交改动标记）推给 UI。
@@ -10393,6 +10472,50 @@ mod p1_tests {
             .get(&workspace.id)?
             .ok_or("工作区不见了")?;
         assert_eq!(row.open_tabs(), vec![canonical(&path)]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn relative_open_paths_resolve_against_the_workspace_root() -> TestResult {
+        let mut rig = TestRig::new()?;
+        let workspace = rig.add_workspace_blocking("项目", rig.authorized.path())?;
+        let ctx = context_for(&rig, &workspace);
+        let path = rig.authorized.path().join("src/main.rs");
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        write_file(&path, "fn main() {}\n")?;
+
+        // Git 面板 / 工具卡给的是仓库相对路径：必须按 workspace_root 解析。
+        execute(
+            &rig.services,
+            &ctx,
+            Effect::OpenFile {
+                path: "src/main.rs".to_string(),
+            },
+        )
+        .await;
+        let updates = rig.updates();
+        assert_eq!(
+            last_file_path(&updates).as_deref(),
+            Some(canonical(&path).as_str()),
+            "相对路径打开应落在工作区内：{}",
+            errors(&updates)
+        );
+        assert!(errors(&updates).is_empty(), "{}", errors(&updates));
+
+        execute(
+            &rig.services,
+            &ctx,
+            Effect::OpenFileTab {
+                path: "src/main.rs".to_string(),
+            },
+        )
+        .await;
+        let updates = rig.updates();
+        let (tabs, active) = file_tabs(&updates).ok_or("相对路径应能打开标签")?;
+        assert_eq!(tabs, vec![canonical(&path)]);
+        assert_eq!(active.as_deref(), Some(canonical(&path).as_str()));
         Ok(())
     }
 

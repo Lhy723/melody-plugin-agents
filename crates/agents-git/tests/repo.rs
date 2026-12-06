@@ -403,6 +403,34 @@ fn discard_never_touches_staged_content() -> TestResult {
 }
 
 #[test]
+fn discard_refuses_conflicted_paths() -> TestResult {
+    let fixture = TempRepo::seeded()?;
+    fixture.git(&["checkout", "-b", "feature"])?;
+    fixture.write("README.md", "# 示例项目\n\n分支版本。\n")?;
+    fixture.commit_all("分支改动")?;
+    fixture.git(&["checkout", "main"])?;
+    fixture.write("README.md", "# 示例项目\n\n主干版本。\n")?;
+    fixture.commit_all("主干改动")?;
+    let code = fixture.git_raw(&["merge", "feature"])?;
+    assert_ne!(code, 0, "两条分支改了同一行，合并必须失败");
+
+    let repo = fixture.open()?;
+    let Err(error) = repo.discard(&paths(&["README.md"])) else {
+        panic!("冲突文件不能丢弃");
+    };
+    assert!(
+        error.to_string().contains("合并冲突"),
+        "错误要说明冲突原因：{error}"
+    );
+    assert_eq!(
+        repo.conflicted_files()?,
+        vec!["README.md".to_string()],
+        "拒绝后冲突现场必须保持原样"
+    );
+    Ok(())
+}
+
+#[test]
 fn unstage_all_moves_everything_back_to_the_working_tree() -> TestResult {
     let fixture = TempRepo::seeded()?;
     let repo = fixture.open()?;

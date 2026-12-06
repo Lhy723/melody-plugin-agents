@@ -13,7 +13,7 @@
 //! 钉住（它会真的解析 `plugin.toml` 逐项比对）。
 
 use agents_protocol::{SettingField, SettingValue, SettingsValues};
-use agents_ui::{option, SettingKind, SettingSpec, ViewSelectOption};
+use agents_ui::{SettingKind, SettingSpec, ViewSelectOption};
 
 /// 设置键：默认 Agent。
 pub const KEY_DEFAULT_AGENT: &str = "default_agent";
@@ -31,8 +31,6 @@ pub const KEY_ENABLE_LOCAL_SERVER: &str = "enable_local_server";
 pub const KEY_LOCAL_SERVER_PORT: &str = "local_server_port";
 /// 设置键：任务完成通知。
 pub const KEY_ENABLE_NOTIFICATIONS: &str = "enable_notifications";
-/// 插件私有设置键：代码托管平台。
-pub const KEY_GIT_PROVIDER: &str = "git_provider";
 /// 设置键：终端 Shell。
 pub const KEY_TERMINAL_SHELL: &str = "terminal_shell";
 
@@ -54,8 +52,11 @@ pub const KEY_MAX_DELEGATION_DEPTH: &str = "max_delegation_depth";
 /// 一次性迁移标记：宿主旧设置里的插件私有键已经搬进 `settings.json`。
 pub const KEY_LEGACY_MIGRATED: &str = "legacy_host_settings_migrated";
 
-/// 旧版由宿主托管、现已迁入插件私有文件的三个键。
-pub const LEGACY_HOST_KEYS: [&str; 3] = [KEY_DEFAULT_WORKSPACE, KEY_MAX_PARALLEL, KEY_GIT_PROVIDER];
+/// 旧版由宿主托管、现已迁入插件私有文件的两个键。
+///
+/// `git_provider` 曾经也在这份清单里，但仓库连接早已迁到 SQLite 独立管理，
+/// 没有任何生产消费者；保留它只会在设置页留下一个无效控件。
+pub const LEGACY_HOST_KEYS: [&str; 2] = [KEY_DEFAULT_WORKSPACE, KEY_MAX_PARALLEL];
 
 /// 插件持久化的设置文件名。
 pub const SETTINGS_FILE: &str = "settings.json";
@@ -65,6 +66,11 @@ pub fn settings_path(config_dir: &std::path::Path) -> std::path::PathBuf {
     config_dir.join(SETTINGS_FILE)
 }
 
+    config_dir
+        .join("plugins")
+        .join(plugin_id)
+        .join(SETTINGS_FILE)
+pub fn load_host_plugin_settings(config_dir: &std::path::Path, plugin_id: &str) -> SettingsValues {
 /// 看起来像密钥的键名（绝不写入 `settings.json`）。
 ///
 /// 插件的设置 Schema 目前没有 `secret` 类型的项，但「以后新增一个」不该以
@@ -143,13 +149,17 @@ pub struct LegacyMigration {
 /// 把旧版宿主设置里的插件私有键一次性搬进 `settings.json`。
 ///
 /// 规则（无损优先）：
+/// - 优先读宿主落盘的 `<config_root>/plugins/<plugin_id>/settings.json`：
+///   从 `plugin.toml` 删除的键不会出现在 `start` 帧里，只读快照会漏数据；
+/// - 文件里没有时再用 `start` 帧的旧快照兜底；
 /// - 私有文件里已经有该键的值时**不覆盖**：文件是用户后来在插件设置页改的，
 ///   宿主的旧快照更旧；
-/// - 只有宿主确实带了这个键（值非空）才搬；
+/// - 值非空、且不是 Schema 默认值才搬（默认值不算用户配置）；
 /// - 搬完写标记 [`KEY_LEGACY_MIGRATED`]，之后启动不再重复扫描；
-/// - 宿主没带旧键时不动标记：老版本升级路径可能晚一轮才把旧值送进来。
+/// - 两边都没有旧键时不动标记：老版本升级路径可能晚一轮才把旧值送进来。
 pub fn migrate_legacy_host_settings(
     config_dir: &std::path::Path,
+    plugin_id: &str,
     host: &SettingsValues,
 ) -> LegacyMigration {
     let mut persisted = load_persisted(config_dir);
@@ -163,23 +173,26 @@ pub fn migrate_legacy_host_settings(
             already_migrated: true,
         };
     }
+    let legacy_host_file = load_host_plugin_settings(config_dir, plugin_id);
+    let private_defaults = private_defaults();
+    let explicit = |value: &SettingValue, key: &str| {
+        !value_is_empty(value)
+            && !private_defaults
+                .iter()
+                .find(|(name, _)| *name == key)
+                .is_some_and(|(_, default)| value == default)
+    };
     let mut migrated = Vec::new();
     for key in LEGACY_HOST_KEYS {
-        let Some(value) = host.get(key).cloned() else {
+        // 宿主文件是最接近用户真实配置的来源：`start` 快照会丢已删除的键。
+        let value = legacy_host_file
+            .get(key)
+            .filter(|value| explicit(value, key))
+            .or_else(|| host.get(key).filter(|value| explicit(value, key)))
+            .cloned();
+        let Some(value) = value else {
             continue;
         };
-        if value_is_empty(&value) {
-            continue;
-        }
-        // 宿主每次启动都会回传 Schema 默认值；把默认值当成「用户配置」写进
-        // settings.json 会把它变成不可再被宿主覆盖的私有值，所以只迁移显式改过的项。
-        if private_defaults()
-            .into_iter()
-            .find(|(name, _)| *name == key)
-            .is_some_and(|(_, default)| value == default)
-        {
-            continue;
-        }
         if persisted
             .get(key)
             .is_some_and(|existing| !value_is_empty(existing))
@@ -239,16 +252,6 @@ pub fn headless_settings() -> SettingsValues {
     values
 }
 
-/// 托管的平台选项（与 `plugin.toml` 的 `options` 逐项一致）。
-fn git_provider_options() -> Vec<ViewSelectOption> {
-    vec![
-        option("github", "GitHub"),
-        option("gitlab", "GitLab"),
-        option("gitea", "Gitea"),
-        option("codeberg", "Codeberg"),
-    ]
-}
-
 /// 宿主设置页 Schema（顺序与 `plugin.toml` 的 `[[settings]]` 一致）。
 ///
 /// 只有宿主托管的 5 项策略/边界配置。纯插件域配置见 [`private_schema`]。
@@ -276,7 +279,7 @@ pub fn schema() -> Vec<SettingSpec> {
 
 /// 插件私有设置 Schema（宿主设置页不渲染，只存在 `settings.json`）。
 ///
-/// 与 [`schema`] 的区别是「谁来管」：这 3 项由插件自己的设置页编辑，改完立即
+/// 与 [`schema`] 的区别是「谁来管」：这几项由插件自己的设置页编辑，改完立即
 /// 落盘；宿主再发整份设置快照也不会覆盖它们。
 pub fn private_schema() -> Vec<SettingSpec> {
     vec![
@@ -288,13 +291,6 @@ pub fn private_schema() -> Vec<SettingSpec> {
                 min: 1.0,
                 max: 16.0,
                 step: 1.0,
-            },
-        ),
-        SettingSpec::new(
-            KEY_GIT_PROVIDER,
-            "代码托管平台",
-            SettingKind::Select {
-                options: git_provider_options(),
             },
         ),
         SettingSpec::new(
@@ -400,7 +396,6 @@ fn private_defaults() -> Vec<(&'static str, SettingValue)> {
     vec![
         (KEY_DEFAULT_WORKSPACE, SettingValue::Text(String::new())),
         (KEY_MAX_PARALLEL, SettingValue::Number(4.0)),
-        (KEY_GIT_PROVIDER, SettingValue::Text("github".to_string())),
         (
             KEY_BOARD_COLUMNS,
             SettingValue::Number(agents_ui::DEFAULT_BOARD_COLUMNS as f64),
@@ -628,16 +623,6 @@ impl Settings {
         self.boolean(KEY_ENABLE_NOTIFICATIONS, true)
     }
 
-    /// 托管平台 id。
-    pub fn git_provider(&self) -> String {
-        let value = self.text(KEY_GIT_PROVIDER);
-        if value.is_empty() {
-            "github".to_string()
-        } else {
-            value
-        }
-    }
-
     /// 终端 Shell（空串表示系统默认）。
     pub fn terminal_shell(&self) -> Option<String> {
         let value = self.text(KEY_TERMINAL_SHELL);
@@ -796,7 +781,6 @@ mod tests {
         assert!(!settings.enable_local_server());
         assert_eq!(settings.local_server_port(), 8790);
         assert!(settings.enable_notifications());
-        assert_eq!(settings.git_provider(), "github");
         assert!(settings.terminal_shell().is_none());
     }
 
@@ -807,15 +791,12 @@ mod tests {
             .set("nope", SettingValue::Text("x".to_string()))
             .is_err());
         assert!(settings
-            .set(
-                KEY_GIT_PROVIDER,
-                SettingValue::Text("sourcehut".to_string())
-            )
+            .set_private("nope", SettingValue::Text("x".to_string()))
             .is_err());
         assert!(settings
-            .set_private(KEY_GIT_PROVIDER, SettingValue::Text("gitlab".to_string()))
+            .set_private(KEY_MAX_PARALLEL, SettingValue::Number(6.0))
             .is_ok());
-        assert_eq!(settings.git_provider(), "gitlab");
+        assert_eq!(settings.max_parallel(), 6);
     }
 
     #[test]
@@ -853,19 +834,18 @@ mod tests {
     }
 
     #[test]
-    fn ui_schema_is_built_from_the_same_options() {
-        let schema = private_schema();
-        let provider = schema
-            .iter()
-            .find(|spec| spec.key == KEY_GIT_PROVIDER)
-            .map(|spec| &spec.kind);
-        match provider {
-            Some(SettingKind::Select { options }) => {
-                assert_eq!(options.len(), 4);
-                assert_eq!(options[0].value, "github");
-            }
-            other => panic!("git_provider 必须是 select：{other:?}"),
-        }
+    fn private_schema_has_no_dead_git_provider() {
+        let keys: Vec<String> = private_schema().into_iter().map(|spec| spec.key).collect();
+        assert_eq!(
+            keys,
+            vec![
+                KEY_DEFAULT_WORKSPACE.to_string(),
+                KEY_MAX_PARALLEL.to_string(),
+                KEY_BOARD_COLUMNS.to_string(),
+                KEY_MAX_DELEGATION_DEPTH.to_string()
+            ],
+            "仓库连接由 SQLite 独立管理，设置页不再有无效的 git_provider"
+        );
     }
 
     #[test]
@@ -939,14 +919,12 @@ mod tests {
             SettingValue::Text("/Users/me/code".to_string()),
         );
         host.insert(KEY_MAX_PARALLEL, SettingValue::Number(9.0));
-        host.insert(KEY_GIT_PROVIDER, SettingValue::Text("gitlab".to_string()));
-        let report = migrate_legacy_host_settings(dir.path(), &host);
+        let report = migrate_legacy_host_settings(dir.path(), "melody.agents", &host);
         assert_eq!(
             report.migrated,
             vec![
                 KEY_DEFAULT_WORKSPACE.to_string(),
-                KEY_MAX_PARALLEL.to_string(),
-                KEY_GIT_PROVIDER.to_string()
+                KEY_MAX_PARALLEL.to_string()
             ]
         );
         let persisted = load_persisted(dir.path());
@@ -972,7 +950,7 @@ mod tests {
         // 第二次启动：标记已迁移，不再重复搬；宿主旧值也不能覆盖文件里的值。
         let mut host_later = SettingsValues::new();
         host_later.insert(KEY_MAX_PARALLEL, SettingValue::Number(2.0));
-        let second = migrate_legacy_host_settings(dir.path(), &host_later);
+        let second = migrate_legacy_host_settings(dir.path(), "melody.agents", &host_later);
         assert!(second.already_migrated);
         assert!(second.migrated.is_empty());
         let settings = Settings::from_host_and_persisted(host_later, load_persisted(dir.path()));
@@ -985,7 +963,7 @@ mod tests {
         save_persisted(dir.path(), &private)?;
         let mut host_old = SettingsValues::new();
         host_old.insert(KEY_MAX_PARALLEL, SettingValue::Number(12.0));
-        let report = migrate_legacy_host_settings(dir.path(), &host_old);
+        let report = migrate_legacy_host_settings(dir.path(), "melody.agents", &host_old);
         assert!(report.migrated.is_empty(), "已有私有值优先，不覆盖");
         assert_eq!(
             load_persisted(dir.path())
@@ -997,11 +975,60 @@ mod tests {
     }
 
     #[test]
+    fn legacy_host_file_is_read_even_when_the_start_snapshot_dropped_its_keys(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let host_path = host_plugin_settings_path(dir.path(), "melody.agents");
+        if let Some(parent) = host_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut host_file = SettingsValues::new();
+        host_file.insert(
+            KEY_DEFAULT_WORKSPACE,
+            SettingValue::Text("/Users/me/legacy-code".to_string()),
+        );
+        host_file.insert(KEY_MAX_PARALLEL, SettingValue::Number(7.0));
+        std::fs::write(&host_path, serde_json::to_vec_pretty(&host_file)?)?;
+
+        // `start` 帧只剩新的 5 项：旧键在宿主 merge 时已被丢弃。
+        let report =
+            migrate_legacy_host_settings(dir.path(), "melody.agents", &SettingsValues::new());
+        assert_eq!(
+            report.migrated,
+            vec![
+                KEY_DEFAULT_WORKSPACE.to_string(),
+                KEY_MAX_PARALLEL.to_string()
+            ],
+            "必须从宿主旧插件设置文件里读到被 start 帧丢掉的键"
+        );
+        let persisted = load_persisted(dir.path());
+        assert_eq!(
+            persisted
+                .get(KEY_DEFAULT_WORKSPACE)
+                .and_then(SettingValue::as_text),
+            Some("/Users/me/legacy-code")
+        );
+        assert_eq!(
+            persisted
+                .get(KEY_MAX_PARALLEL)
+                .and_then(SettingValue::as_number),
+            Some(7.0)
+        );
+        assert_eq!(
+            persisted
+                .get(KEY_LEGACY_MIGRATED)
+                .and_then(SettingValue::as_bool),
+            Some(true)
+        );
+        Ok(())
+    }
+
+    #[test]
     fn empty_legacy_values_do_not_mark_migration_done() -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
         let mut host = SettingsValues::new();
         host.insert(KEY_DEFAULT_WORKSPACE, SettingValue::Text(String::new()));
-        let report = migrate_legacy_host_settings(dir.path(), &host);
+        let report = migrate_legacy_host_settings(dir.path(), "melody.agents", &host);
         assert!(report.migrated.is_empty());
         let persisted = load_persisted(dir.path());
         assert!(

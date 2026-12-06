@@ -1069,6 +1069,9 @@ pub struct GitFileStatusVm {
     /// 删除行数（拿不到时为空）。
     #[serde(default)]
     pub deletions: Option<u64>,
+    /// 是否是合并冲突文件（冲突路径禁止丢弃改动）。
+    #[serde(default)]
+    pub conflicted: bool,
 }
 
 /// 工作区逐文件 Git 状态：已暂存与未暂存/未跟踪两份列表。
