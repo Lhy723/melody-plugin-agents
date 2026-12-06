@@ -12,7 +12,9 @@ stdio 进程：daemon 用生产 ACP 客户端连它，路径与连 claude-code �
   断言 `session/load` 与 prompt 正文；
 - `FAKE_ACP_LOAD_SESSION=1`：声明并实现 `session/load`（默认不支持）；
 - `FAKE_ACP_REFUSE_LOAD=1`：声明支持但实际回 -32601，用来验证降级路径；
-- prompt 里含 `[slow]`：故意拉长回合，给 cancel 留出时间窗口。
+- prompt 里含 `[slow]`：故意拉长回合，给 cancel 留出时间窗口；
+- prompt 里含 `[hang:N]`：把回合拖满 N 秒（按 0.1 秒一步检查取消），用来验证
+  「委托已受理就返回、不必等 Agent 跑完」。
 
 退出条件：stdin 关闭（daemon 停机时关管道）或 SIGPIPE。
 """
@@ -109,8 +111,36 @@ def finish(turn, stop_reason):
     )
 
 
+def hang_seconds(text):
+    marker = "[hang:"
+    start = text.find(marker)
+    if start < 0:
+        return 0.0
+    end = text.find("]", start)
+    if end < 0:
+        return 0.0
+    try:
+        return max(0.0, float(text[start + len(marker):end]))
+    except ValueError:
+        return 0.0
+
+
 def run_turn(turn):
     slow = "[slow]" in turn.text
+    hang = 0.0 if slow else hang_seconds(turn.text)
+    if hang > 0:
+        # 慢慢磨 N 秒：调用方应当在这期间就拿到 task_id，而不是等回合结束。
+        steps = max(1, int(hang * 10))
+        for index in range(steps):
+            with _current_lock:
+                if turn.cancelled:
+                    finish(turn, "cancelled")
+                    return
+            if index % 10 == 0:
+                emit_chunk(turn.session_id, ".")
+            time.sleep(0.1)
+        finish(turn, "end_turn")
+        return
     pieces = ["收到：", turn.text]
     # 慢回合拆成很多小步，期间持续检查取消标记。
     steps = 100 if slow else len(pieces)

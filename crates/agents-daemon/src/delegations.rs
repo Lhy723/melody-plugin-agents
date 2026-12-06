@@ -581,6 +581,16 @@ impl Delegations {
     }
 
     /// 新→旧快照。
+    /// 单条委托的展示快照（`None` = 表里没有这个 id）。
+    pub fn vm_of(&self, task_id: &str) -> Option<DelegationVm> {
+        // 锁顺序与 `snapshot` / `admit` 一致：先表、后队列。
+        let rows = self.inner.lock().ok()?;
+        let positions = self.scheduler.positions();
+        rows.iter()
+            .find(|row| row.task_id == task_id)
+            .map(|row| row.vm(positions.get(&row.task_id).copied()))
+    }
+
     pub fn snapshot(&self) -> Vec<DelegationVm> {
         // 锁顺序与 `admit` 一致：先表、后队列。位次每次现算，取消一个排队任务
         // 之后其余任务的位次自然前移，不需要额外的重排逻辑。
@@ -660,7 +670,9 @@ pub async fn start(
     workspace_id: String,
     max_parallel: usize,
 ) {
-    start_with_parent(
+    // 效果驱动的委托不关心返回值（UI 会从 `Delegations` 的推送里看到结果），
+    // 但失败原因已经通过 `services.error` 落进界面。
+    let _ = start_with_parent(
         services,
         delegations,
         prompt,
@@ -676,6 +688,15 @@ pub async fn start(
 ///
 /// `parent_session_id` 会落进 `delegations.parent_session_id`：对话页据此把
 /// 这条委托的进度卡嵌进主对话流，而不是只在「委托」页里出现。
+///
+/// **拿到并发名额就返回**（`Admission::Started` 分支把执行体交给运行时，
+/// 不等它跑完）：调用方（`[[exports]]` 的 `agents.delegate_task`、UI 效果）
+/// 拿到的是一条已落库、已进任务表的委托，后续进度靠推送 / `agents.get_status`
+/// 观察。执行体自己被 `tokio::spawn` 出去，因此宿主主循环不会在 `invoke` 上
+/// 卡住，其他能力调用与 UI 帧照常处理。
+///
+/// 进程退出时执行体随运行时一起被丢弃：委托行仍是 `running`，下次启动由
+/// [`recover_interrupted`] 统一标成 `interrupted`，不会留下永远转圈的卡片。
 #[allow(clippy::too_many_arguments)]
 pub async fn start_with_parent(
     services: &Services,
@@ -685,34 +706,26 @@ pub async fn start_with_parent(
     workspace_id: String,
     max_parallel: usize,
     parent_session_id: Option<String>,
-) {
+) -> Result<DelegationVm, String> {
     let prompt = prompt.trim().to_string();
     if prompt.is_empty() {
-        services.error("委托提示词不能为空").await;
-        return;
+        return reject(services, "委托提示词不能为空".to_string()).await;
     }
     let max_parallel = max_parallel.clamp(1, 16);
     let preset = match services.registry.require(&agent_id) {
         Ok(preset) => preset.clone(),
         Err(error) => {
-            services
-                .error(format!("Agent `{agent_id}` 不可用：{error}"))
-                .await;
-            return;
+            return reject(services, format!("Agent `{agent_id}` 不可用：{error}")).await;
         }
     };
     let workspace = match crate::effects::load_workspace(services, &workspace_id).await {
         Ok(workspace) => workspace,
-        Err(error) => {
-            services.error(error).await;
-            return;
-        }
+        Err(error) => return reject(services, error).await,
     };
     let root = match services.workspace_root(&workspace.root_path) {
         Ok(root) => root,
         Err(error) => {
-            services.error(format!("工作区目录不可用：{error}")).await;
-            return;
+            return reject(services, format!("工作区目录不可用：{error}")).await;
         }
     };
 
@@ -744,10 +757,7 @@ pub async fn start_with_parent(
     };
     let admission = match delegations.admit(record, task.clone(), max_parallel) {
         Ok(admission) => admission,
-        Err(error) => {
-            services.error(error).await;
-            return;
-        }
+        Err(error) => return reject(services, error).await,
     };
     // 与 MCP 桥接任务共用任务表：排队中也可见、可取消。
     if let Some(tasks) = services.task_service() {
@@ -771,7 +781,51 @@ pub async fn start_with_parent(
                 )
                 .await;
         }
-        Admission::Started => run_admitted(services, delegations, task).await,
+        Admission::Started => {
+            if let Err(reason) = spawn_admitted(services, delegations, task) {
+                // 名额已经占了：标记失败并**把名额还回去**，否则后面的委托
+                // 永远排在一个不会执行的槽位后面。队列里还在等的那些也同样
+                // 收口（没有运行时，它们也没有机会再启动）。
+                let mut releasing = Some(task_id.clone());
+                while let Some(current) = releasing {
+                    delegations.finish(&current, "failed", reason.clone());
+                    releasing = delegations.release(&current).map(|next| next.task_id);
+                }
+                push(services, delegations).await;
+                return reject(services, reason).await;
+            }
+        }
+    }
+    delegations
+        .vm_of(&task_id)
+        .ok_or_else(|| format!("委托 {task_id} 受理后从表里消失了"))
+}
+
+/// 记录一次「受理前就失败」：界面照旧报错，调用方拿到同一句原因。
+async fn reject(services: &Services, message: String) -> Result<DelegationVm, String> {
+    services.error(message.clone()).await;
+    Err(message)
+}
+
+/// 把已拿到名额的执行体交给运行时，**不等待**它结束。
+///
+/// 与 [`advance_after_cancel`] 用同一套 `Handle::try_current` 兜底：daemon
+/// 主循环里一定在运行时上下文内，这个分支只是防御「有人从裸线程调用」。
+fn spawn_admitted(
+    services: &Services,
+    delegations: &Delegations,
+    task: QueuedTask,
+) -> Result<(), String> {
+    let services = services.clone();
+    let delegations = delegations.clone();
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => {
+            handle.spawn(async move {
+                run_admitted(&services, &delegations, task).await;
+            });
+            Ok(())
+        }
+        Err(_) => Err("没有可用的异步运行时，委托无法执行".to_string()),
     }
 }
 

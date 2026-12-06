@@ -184,8 +184,9 @@ async fn create_todo(services: &Services, params: &Value) -> Result<Value, Strin
 
 /// `agents.delegate_task`：派一个一次性委托。
 ///
-/// 委托是异步的：这里只等到「已受理 / 已排队」就返回任务 id，调用方再用
-/// `agents.get_status` 轮询（或直接看 UI 的进度卡）。
+/// 委托是异步的：这里只等到「已受理 / 已排队」就返回任务 id，**不等待**
+/// Agent 跑完 —— 执行体被 `tokio::spawn` 出去，调用方用 `agents.get_status`
+/// 轮询（或直接看 UI 的进度卡），宿主主循环也不会被这条 `invoke` 卡住。
 async fn delegate_task(services: &Services, params: &Value) -> Result<Value, String> {
     let workspace_id = required_str(params, "workspace_id")?;
     let prompt = required_str(params, "prompt")?;
@@ -194,46 +195,23 @@ async fn delegate_task(services: &Services, params: &Value) -> Result<Value, Str
         None => services.default_agent(),
     };
     let parent_session_id = optional_str(params, "parent_session_id")?;
-    services
-        .registry
-        .require(&agent_id)
-        .map_err(|error| format!("Agent `{agent_id}` 不可用：{error}"))?;
-    let workspace_label = workspace_id.clone();
-    let before: Vec<String> = services
-        .delegations
-        .snapshot()
-        .into_iter()
-        .map(|delegation| delegation.task_id)
-        .collect();
     let max_parallel = services.settings_hint().max_parallel();
-    crate::delegations::start_with_parent(
+    let delegation = crate::delegations::start_with_parent(
         services,
         &services.delegations,
         prompt,
-        agent_id.clone(),
+        agent_id,
         workspace_id,
         max_parallel,
         parent_session_id,
     )
-    .await;
-    // `start` 成功与否体现在表里有没有新任务：没有新任务就说明它在内部报了错
-    // （Agent 不可用 / 工作区目录失效），把原因捞回来当失败应答。
-    let created = services
-        .delegations
-        .snapshot()
-        .into_iter()
-        .find(|delegation| !before.contains(&delegation.task_id));
-    match created {
-        Some(delegation) => Ok(json!({
-            "task_id": delegation.task_id,
-            "agent": delegation.agent,
-            "status": delegation.status,
-            "queue_position": delegation.queue_position,
-        })),
-        None => Err(format!(
-            "委托未能受理（Agent `{agent_id}` 或工作区 `{workspace_label}` 不可用）"
-        )),
-    }
+    .await?;
+    Ok(json!({
+        "task_id": delegation.task_id,
+        "agent": delegation.agent,
+        "status": delegation.status,
+        "queue_position": delegation.queue_position,
+    }))
 }
 
 /// `agents.get_status`：按 id 查委托 / 待办 / 会话。

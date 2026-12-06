@@ -442,7 +442,8 @@ pub async fn execute(services: &Services, context: &EffectContext, effect: Effec
             agent_id,
             workspace_id,
         } => {
-            crate::delegations::start_with_parent(
+            // 返回值只对能力总线有用；界面靠推送，失败原因已经写进通知。
+            let _ = crate::delegations::start_with_parent(
                 services,
                 &services.delegations,
                 prompt,
@@ -8364,6 +8365,26 @@ pub fn effect_inventory() -> Vec<Effect> {
     ]
 }
 
+/// 等一条委托进入 `want` 里的任一状态（超时后返回当前状态，便于断言报错）。
+///
+/// `start` 现在只等到「已受理」就返回，执行体在后台跑，所以这些用例改成轮询。
+#[cfg(all(test, unix))]
+async fn wait_delegation_status(
+    table: &crate::delegations::Delegations,
+    task_id: &str,
+    want: &[&str],
+    budget: std::time::Duration,
+) -> String {
+    let deadline = std::time::Instant::now() + budget;
+    loop {
+        let status = table.status_of(task_id).unwrap_or_default();
+        if want.contains(&status.as_str()) || std::time::Instant::now() >= deadline {
+            return status;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -9587,22 +9608,16 @@ mod v2_tests {
         let workspace = rig.add_workspace_blocking("w", rig.authorized.path())?;
         let services = rig.services.clone();
         let table = rig.services.delegations.clone();
-        let runner = {
-            let services = services.clone();
-            let table = table.clone();
-            let workspace_id = workspace.id.clone();
-            tokio::spawn(async move {
-                crate::delegations::start(
-                    &services,
-                    &table,
-                    "[slow] 慢慢做".to_string(),
-                    "fake".to_string(),
-                    workspace_id,
-                    4,
-                )
-                .await;
-            })
-        };
+        // `start` 只等到「已受理」就返回，执行体在后台跑。
+        crate::delegations::start(
+            &services,
+            &table,
+            "[slow] 慢慢做".to_string(),
+            "fake".to_string(),
+            workspace.id.clone(),
+            4,
+        )
+        .await;
         let task_id = "delegation-1".to_string();
         // 等到真的进入 running（说明 ACP 已拉起、prompt 已发出）。
         let mut running = false;
@@ -9636,7 +9651,13 @@ mod v2_tests {
         );
         if receipt.contains("未送达") {
             // 回合在 steer 之前就结束了（并行负载下可能发生）。
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(10), runner).await;
+            wait_delegation_status(
+                &table,
+                &task_id,
+                &["done", "failed", "cancelled"],
+                std::time::Duration::from_secs(20),
+            )
+            .await;
             return Ok(());
         }
 
@@ -9647,19 +9668,25 @@ mod v2_tests {
             Some("done") | Some("failed")
         );
         if already_done {
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(10), runner).await;
-            let status = table.status_of(&task_id).unwrap_or_default();
+            let status = wait_delegation_status(
+                &table,
+                &task_id,
+                &["done", "failed"],
+                std::time::Duration::from_secs(20),
+            )
+            .await;
             assert!(status == "done" || status == "failed", "终态异常：{status}");
             return Ok(());
         }
         // cancel：终态必须是 cancelled。
         crate::delegations::cancel(&services, &table, &task_id).await;
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(10), runner).await;
-        let status = table
-            .snapshot()
-            .first()
-            .map(|vm| vm.status.clone())
-            .unwrap_or_default();
+        let status = wait_delegation_status(
+            &table,
+            &task_id,
+            &["cancelled"],
+            std::time::Duration::from_secs(20),
+        )
+        .await;
         assert_eq!(status, "cancelled", "取消后状态：{status}");
         Ok(())
     }
@@ -11386,22 +11413,16 @@ mod p1_tests {
         let workspace = rig.add_workspace_blocking("w", rig.authorized.path())?;
         let services = rig.services.clone();
         let table = rig.services.delegations.clone();
-        let first = {
-            let services = services.clone();
-            let table = table.clone();
-            let workspace_id = workspace.id.clone();
-            tokio::spawn(async move {
-                crate::delegations::start(
-                    &services,
-                    &table,
-                    "[slow] 第一单".to_string(),
-                    "fake".to_string(),
-                    workspace_id,
-                    1,
-                )
-                .await;
-            })
-        };
+        // `start` 只等到「已受理」就返回，执行体在后台跑。
+        crate::delegations::start(
+            &services,
+            &table,
+            "[slow] 第一单".to_string(),
+            "fake".to_string(),
+            workspace.id.clone(),
+            1,
+        )
+        .await;
         // 等第一单真正进入 running（ACP 已拉起、prompt 已发出）。
         let mut started = false;
         for _ in 0..200 {
@@ -11435,10 +11456,10 @@ mod p1_tests {
         assert_eq!(queued.queue_position, Some(1), "第二单应排在第一位");
         assert_eq!(queued.status, "queued");
 
-        // 第一单的执行体会就地拉起第二单；等第一个 start 返回即两单都结束。
-        tokio::time::timeout(std::time::Duration::from_secs(40), first).await??;
+        // 第一单的执行体会就地拉起第二单；两单都到 done 才算跑完。
         let mut finished = false;
-        for _ in 0..200 {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(40);
+        while std::time::Instant::now() < deadline {
             let snapshot = table.snapshot();
             let first_done = snapshot
                 .iter()
@@ -11450,7 +11471,7 @@ mod p1_tests {
                 finished = true;
                 break;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
         assert!(finished, "两单没有依次完成：{:?}", table.snapshot());
         assert_eq!(table.running_count(), 0, "全部结束后不应再占并发名额");
