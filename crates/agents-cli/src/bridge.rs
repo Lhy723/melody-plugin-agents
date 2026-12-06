@@ -1048,17 +1048,28 @@ mod tests {
         let captured = Arc::clone(&seen);
         let handle = std::thread::spawn(move || {
             let Ok((mut stream, _)) = listener.accept() else {
+                eprintln!("[fake-daemon] accept 失败");
                 return;
             };
             let Ok(read_half) = stream.try_clone() else {
+                eprintln!("[fake-daemon] try_clone 失败，立刻关闭连接");
                 return;
             };
             let mut reader = std::io::BufReader::new(read_half);
             let mut line = String::new();
-            if reader.read_line(&mut line).is_err() {
-                return;
+            match reader.read_line(&mut line) {
+                Ok(0) => {
+                    eprintln!("[fake-daemon] 客户端在我读到请求前就关闭了");
+                    return;
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    eprintln!("[fake-daemon] 读请求失败：{error}（{:?}）", error.kind());
+                    return;
+                }
             }
             let Ok(frame) = BridgeFrame::decode(&line) else {
+                eprintln!("[fake-daemon] 请求解码失败：{line:?}");
                 return;
             };
             if let Ok(mut guard) = captured.lock() {

@@ -61,22 +61,42 @@ impl FakeDaemon {
         let (sender, requests) = channel();
         let handle = thread::spawn(move || {
             let Ok((mut stream, _)) = listener.accept() else {
+                eprintln!("[fake-daemon] accept 失败");
                 return;
             };
             let Ok(mut reader) = stream.try_clone() else {
+                eprintln!("[fake-daemon] try_clone 失败，立刻关闭连接");
                 return;
             };
             let mut line = String::new();
-            if BufReader::new(&mut reader).read_line(&mut line).is_err() {
-                return;
+            match BufReader::new(&mut reader).read_line(&mut line) {
+                Ok(0) => {
+                    eprintln!("[fake-daemon] 客户端在我读到请求前就关闭了");
+                    return;
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    eprintln!("[fake-daemon] 读请求失败：{error}（{:?}）", error.kind());
+                    return;
+                }
             }
             let Ok(request) = serde_json::from_str::<Value>(&line) else {
+                eprintln!("[fake-daemon] 请求不是合法 JSON：{line:?}");
                 return;
             };
             if sender.send(line).is_err() {
+                eprintln!("[fake-daemon] 请求通道已被丢弃");
                 return;
             }
-            let _ = script(&mut stream, &request);
+            let started = Instant::now();
+            match script(&mut stream, &request) {
+                Ok(()) => eprintln!("[fake-daemon] 脚本结束于 {:?}", started.elapsed()),
+                Err(error) => eprintln!(
+                    "[fake-daemon] 脚本报错（{:?}）：{error}，结束于 {:?}",
+                    error.kind(),
+                    started.elapsed()
+                ),
+            }
         });
         Ok(Self {
             endpoint: address.to_string(),
@@ -126,9 +146,15 @@ fn hold_until_client_closes(stream: &mut TcpStream) -> io::Result<()> {
     let mut scratch = [0u8; 256];
     loop {
         match stream.read(&mut scratch) {
-            Ok(0) => return Ok(()),
+            Ok(0) => {
+                eprintln!("[hold] 客户端关闭（{:?}）", started.elapsed());
+                return Ok(());
+            }
             // 客户端还在说话（正常路径不会发生）：继续等它关。
-            Ok(_) => continue,
+            Ok(count) => {
+                eprintln!("[hold] 又读到 {count} 字节");
+                continue;
+            }
             Err(error)
                 if matches!(
                     error.kind(),
@@ -136,11 +162,18 @@ fn hold_until_client_closes(stream: &mut TcpStream) -> io::Result<()> {
                 ) =>
             {
                 if started.elapsed() >= HOLD_LIMIT {
+                    eprintln!("[hold] 到达上限（{:?}）主动收尾", started.elapsed());
                     return Ok(());
                 }
             }
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                eprintln!("[hold] 读被中断，继续");
+                continue;
+            }
+            Err(error) => {
+                eprintln!("[hold] 读失败（{:?}）：{error}", error.kind());
+                return Err(error);
+            }
         }
     }
 }
