@@ -1853,6 +1853,111 @@ fn invoke(
     Ok(response)
 }
 
+/// 回归：`agents.delegate_task` 拿到并发名额就返回，不能被 Agent 的整段执行拖住。
+///
+/// 这条 invoke 走宿主主循环（`App::handle_invoke`）。如果它在委托执行体上
+/// `await`，调用方拿不到承诺的 task_id，后续的能力调用与 UI 渲染帧也会一起排队。
+#[test]
+fn delegate_task_returns_while_the_agent_is_still_running() -> TestResult {
+    let config = tempfile::tempdir()?;
+    let authorized = tempfile::tempdir()?;
+    let plugin = tempfile::tempdir()?;
+    let root = authorized.path().join("ws");
+    std::fs::create_dir_all(&root)?;
+    let db_path = config.path().join("agents.db");
+    seed_fake_agent(&db_path)?;
+    let workspace_id = {
+        let db = Db::open(&db_path)?;
+        db.migrate()?;
+        let workspace = agents_db::Workspace::new("慢执行器", root.to_string_lossy().to_string());
+        agents_db::WorkspaceRepo::new(db.clone()).insert(&workspace)?;
+        workspace.id
+    };
+
+    let mut daemon = Daemon::spawn(config, authorized, plugin, &[])?;
+    daemon.start(serde_json::json!({ "default_agent": "fake" }))?;
+
+    // 1) 委托一个要磨 12 秒的回合：受理必须远早于回合结束。
+    let accepted_at = Instant::now();
+    let response = invoke(
+        &mut daemon,
+        70,
+        "agents.delegate_task",
+        serde_json::json!({
+            "workspace_id": workspace_id,
+            "prompt": "[hang:12] 慢慢来",
+            "agent_id": "fake",
+        }),
+    )?;
+    let accepted = accepted_at.elapsed();
+    assert_eq!(response["ok"], true, "delegate_task 失败：{response}");
+    let task_id = response["result"]["task_id"]
+        .as_str()
+        .ok_or("delegate_task 没有返回 task_id")?
+        .to_string();
+    assert!(task_id.starts_with("delegation-"), "{task_id}");
+    assert!(
+        accepted < Duration::from_secs(6),
+        "受理用掉 {accepted:?}：说明 invoke 还在等整个执行体"
+    );
+
+    // 2) 紧接着的能力调用不被阻塞：此刻回合才刚开始。
+    let queried_at = Instant::now();
+    let response = invoke(
+        &mut daemon,
+        71,
+        "agents.get_status",
+        serde_json::json!({ "id": task_id, "kind": "delegation" }),
+    )?;
+    let queried = queried_at.elapsed();
+    assert_eq!(response["ok"], true, "查委托失败：{response}");
+    let status = response["result"]["status"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        status == "queued" || status == "running",
+        "回合还在跑，状态不该是终态：{status}"
+    );
+    assert!(
+        queried < Duration::from_secs(4),
+        "第二条 invoke 用掉 {queried:?}：主循环被委托占住了"
+    );
+
+    // 3) HostFrame 同样不被阻塞：渲染请求照常立刻回应。
+    let rendered_at = Instant::now();
+    let view = daemon.render_view(72)?;
+    let rendered = rendered_at.elapsed();
+    assert!(
+        rendered < Duration::from_secs(4),
+        "渲染用掉 {rendered:?}：HostFrame 被委托占住了"
+    );
+    assert!(!view.is_null(), "渲染响应里应当有视图树");
+
+    // 4) 整串操作之后回合仍未结束：上面的「立刻返回」不是因为执行太快。
+    let response = invoke(
+        &mut daemon,
+        73,
+        "agents.get_status",
+        serde_json::json!({ "id": task_id, "kind": "delegation" }),
+    )?;
+    assert_eq!(response["ok"], true, "查委托失败：{response}");
+    let status = response["result"]["status"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        status == "queued" || status == "running",
+        "12 秒的回合此时不应结束：{status}"
+    );
+
+    // 停机不能被仍在执行的委托挂住：执行体随运行时一起丢弃，下次启动由
+    // `recover_interrupted` 统一收口。
+    let status = daemon.shutdown()?;
+    assert!(status.success(), "停机失败：{status:?}");
+    Ok(())
+}
+
 #[test]
 fn exported_capabilities_execute_against_real_services() -> TestResult {
     let config = tempfile::tempdir()?;

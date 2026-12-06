@@ -193,7 +193,7 @@
 - `./scripts/package.sh` → `dist/melody.agents-0.1.0-aarch64-apple-darwin.zip`，4,727,725 字节，sha256 `c2faa088223505ca73576fcdca10beadf5caec4da67d8528af2ec0ae18fa643e`。
 - 用宿主自己的 `SidecarPluginBackend`（`melody-plugin-host`，rev `07c22a2`）加载解包后的真实包跑完整链路：`load → start（v2 ready 协商）→ render → dispatch → 热授权 → pick_path → stop`。结果：首帧 `page`（10,983 字节）、3 条 shortcuts、切标签产生 `view_patched`、热授权后插件收到 `authorized_dirs_changed` 并推流、`pick_path{mode:Directory}` 到达宿主、stop 后 pid 确认消失 —— **零 fault、零孤儿进程**。
 
-**本版已对齐**：插件声明了 4 个 `[[exports]]`（`agents.list_sessions` / `agents.create_todo` / `agents.delegate_task` / `agents.get_status`），`invoke` 真实路由到 SQLite 与委托表，未知方法与非法参数回 `ok = false` + 中文原因（`crates/agents-daemon/src/exports.rs`，`plugin.toml` 与代码的方法列表由单测逐条钉住）。
+**本版已对齐**：插件声明了 4 个 `[[exports]]`（`agents.list_sessions` / `agents.create_todo` / `agents.delegate_task` / `agents.get_status`），`invoke` 真实路由到 SQLite 与委托表，未知方法与非法参数回 `ok = false` + 中文原因（`crates/agents-daemon/src/exports.rs`，`plugin.toml` 与代码的方法列表由单测逐条钉住）。`agents.delegate_task` 拿到并发名额就返回 `task_id` + 初始状态，执行体交给 `tokio::spawn`，**不占住宿主主循环**（e2e `delegate_task_returns_while_the_agent_is_still_running`：12 秒的回合未结束时受理已返回，随后的能力调用与渲染帧都不排队）。
 
 **仍未对齐**：`CodeEditor` 的脏标记仍由 UI 本地维护（宿主不提供独立的 dirty 事件）。
 
