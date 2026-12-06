@@ -355,8 +355,18 @@ mod tests {
 
     #[test]
     fn authorized_dirs_accepts_json_string_array() -> Result<(), EnvError> {
-        let dirs = parse_authorized_dirs(r#"["/tmp/a","/tmp/a","/tmp/b"]"#)?;
-        assert_eq!(dirs, vec![PathBuf::from("/tmp/a"), PathBuf::from("/tmp/b")]);
+        // 用真实的绝对路径：`/tmp/a` 在 Windows 上不是绝对路径，会被直接丢掉。
+        let first = std::env::temp_dir().join("melody-auth-a");
+        let second = std::env::temp_dir().join("melody-auth-b");
+        let dirs = parse_authorized_dirs(
+            &serde_json::json!([
+                first.to_string_lossy(),
+                first.to_string_lossy(),
+                second.to_string_lossy()
+            ])
+            .to_string(),
+        )?;
+        assert_eq!(dirs, vec![first, second]);
         Ok(())
     }
 
@@ -369,8 +379,11 @@ mod tests {
 
     #[test]
     fn relative_authorized_dirs_are_dropped() -> Result<(), EnvError> {
-        let dirs = parse_authorized_dirs(r#"["relative/path","/tmp/abs"]"#)?;
-        assert_eq!(dirs, vec![PathBuf::from("/tmp/abs")]);
+        let absolute = std::env::temp_dir().join("melody-auth-abs");
+        let dirs = parse_authorized_dirs(
+            &serde_json::json!(["relative/path", absolute.to_string_lossy()]).to_string(),
+        )?;
+        assert_eq!(dirs, vec![absolute]);
         Ok(())
     }
 

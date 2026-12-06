@@ -11056,9 +11056,18 @@ mod p1_tests {
 
         let rows = rig.services.repos.mcp.list_by_agent("builtin", 0, 10)?;
         assert_eq!(rows.len(), 2);
-        assert!(rows
+        // Windows 上临时目录可能以 8.3 短名出现，直接比字符串会假失败：走 canonicalize。
+        let expected = std::fs::canonicalize(&config)?;
+        let sources = rows
             .iter()
-            .all(|row| row.source.as_deref() == Some(config.to_string_lossy().as_ref())));
+            .map(|row| {
+                row.source
+                    .as_deref()
+                    .map(std::path::Path::new)
+                    .and_then(|path| std::fs::canonicalize(path).ok())
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(sources, vec![Some(expected.clone()), Some(expected)]);
 
         // 再扫一次：同名跳过，不重复插入。
         merge_scanned_mcp(&rig.services, home.path().to_path_buf()).await;
@@ -11999,18 +12008,32 @@ mod r4_tests {
     #[tokio::test]
     async fn install_command_success_and_failure_keep_the_stderr_tail() -> TestResult {
         let rig = TestRig::new()?;
-        let ok = InstallCommand::new("/bin/sh", ["-c", "echo installed"]);
+        // Windows 没有 /bin/sh；stderr 用 ASCII 标记，避免 cmd 的代码页把中文写坏。
+        let (shell, flag) = if cfg!(windows) {
+            ("cmd", "/C")
+        } else {
+            ("/bin/sh", "-c")
+        };
+        let ok = InstallCommand::new(shell, [flag, "echo installed"]);
         run_install_command(&rig.services, &ok, &std::collections::BTreeMap::new())
             .await
             .map_err(|error| format!("成功命令不应报错：{error}"))?;
 
-        let bad = InstallCommand::new("/bin/sh", ["-c", "echo '包下载失败' >&2; exit 7"]);
+        let failing = if cfg!(windows) {
+            "echo package-download-failed 1>&2 & exit /b 7"
+        } else {
+            "echo package-download-failed >&2; exit 7"
+        };
+        let bad = InstallCommand::new(shell, [flag, failing]);
         let error = run_install_command(&rig.services, &bad, &std::collections::BTreeMap::new())
             .await
             .err()
             .ok_or("失败命令必须返回错误")?;
         assert!(error.contains("退出码"), "{error}");
-        assert!(error.contains("包下载失败"), "要带 stderr 尾部：{error}");
+        assert!(
+            error.contains("package-download-failed"),
+            "要带 stderr 尾部：{error}"
+        );
         Ok(())
     }
 
@@ -12743,7 +12766,10 @@ mod r5_tests {
                 .path()
                 .join(agents_runtime::cdp::SCREENSHOT_DIR_NAME),
         )?;
-        browser_open_screenshot(&rig.services, "/etc/passwd").await;
+        // `/etc/passwd` 在 Windows 上不是绝对路径，会走「必须是绝对路径」的分支。
+        // 临时目录是截图目录的祖先，放在它下面的文件必然在授权根之外。
+        let outside = tempfile::NamedTempFile::new()?;
+        browser_open_screenshot(&rig.services, &outside.path().to_string_lossy()).await;
         let updates = rig.updates();
         assert!(
             errors(&updates).contains("不在允许的根目录"),

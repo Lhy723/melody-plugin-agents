@@ -521,8 +521,10 @@ mod tests {
     }
 
     #[test]
-    fn custom_agent_vm_uses_install_cache() {
-        let row = CustomAgent::new("本地助手", "/bin/sh");
+    fn custom_agent_vm_uses_install_cache() -> Result<(), Box<dyn std::error::Error>> {
+        // `/bin/sh` 在 Windows 上不存在；测试二进制本身两边都在。
+        let binary = std::env::current_exe()?.to_string_lossy().to_string();
+        let row = CustomAgent::new("本地助手", binary.as_str());
         let preset = crate::adapters::preset_from_custom_row(&row).ok();
         let status = AgentStatus {
             installed: true,
@@ -545,7 +547,8 @@ mod tests {
             "能力摘要应来自预设元数据：{:?}",
             vm.capabilities
         );
-        assert!(vm.installed, "/bin/sh 在本机一定存在");
+        assert!(vm.installed, "本机一定存在当前的测试二进制");
+        Ok(())
     }
 
     #[test]
