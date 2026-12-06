@@ -713,9 +713,8 @@ enum Recv {
 
 /// 一条已建立的桥接连接。
 ///
-/// 三个句柄指向同一个 socket：`control` 只用来改读超时，`writer` / `reader` 各管一个方向。
+/// `writer` / `reader` 各管一个方向；读超时直接设在读取端自身上（见 [`Connection::recv`]）。
 struct Connection {
-    control: TcpStream,
     writer: FrameWriter<TcpStream>,
     reader: FrameReader<BufReader<TcpStream>>,
     next_request: u64,
@@ -732,10 +731,8 @@ impl Connection {
         // 帧都是小包，关掉 Nagle 让进度即时到达。
         let _ = stream.set_nodelay(true);
         let read_half = stream.try_clone().map_err(connect_error)?;
-        let write_half = stream.try_clone().map_err(connect_error)?;
         Ok(Self {
-            control: stream,
-            writer: FrameWriter::new(write_half),
+            writer: FrameWriter::new(stream),
             reader: FrameReader::new(BufReader::new(read_half)),
             next_request: 1,
         })
@@ -755,7 +752,11 @@ impl Connection {
     fn recv(&mut self, wait: Duration) -> Result<Recv, BridgeError> {
         // `Duration::ZERO` 在部分平台表示「非阻塞」，这里抬到 1 毫秒。
         let wait = wait.max(MIN_READ_TIMEOUT);
-        self.control
+        // 必须设在读取端的那一个句柄上：Windows 的 `try_clone` 副本不共享
+        // `SO_RCVTIMEO`，设在别的句柄上读端照样会一直阻塞。
+        self.reader
+            .get_ref()
+            .get_ref()
             .set_read_timeout(Some(wait))
             .map_err(ProtocolError::Io)?;
         match self.reader.read_bridge_frame() {

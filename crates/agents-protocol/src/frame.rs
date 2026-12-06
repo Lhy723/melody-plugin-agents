@@ -732,6 +732,14 @@ impl<R> FrameReader<R> {
         }
     }
 
+    /// 底层读取端。
+    ///
+    /// 读超时必须在真正用来读的那一端设置：Windows 的 `TcpStream::try_clone` 生成的
+    /// 副本不共享 `SO_RCVTIMEO`，在别的副本上设置对这里不生效。
+    pub fn get_ref(&self) -> &R {
+        &self.inner
+    }
+
     /// 取出内部读取器。
     pub fn into_inner(self) -> R {
         self.inner
