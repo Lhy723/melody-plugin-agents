@@ -14,47 +14,67 @@ use agents_protocol::{ButtonStyle, ColorToken, ControlSize, Spacing, ViewNode};
 use super::*;
 
 impl AgentsView {
-    /// 自动化页根节点。
+    /// 自动化页根节点：左列表 + 右详情与执行历史。
     pub(crate) fn build_automations_page(&self) -> ViewNode {
-        let mut header = vec![text("定时把提示词交给 Agent 执行"), ViewNode::Spacer];
-        if !self.automations.is_empty() {
-            header.push(small_button(AUTOMATIONS_NEW, "新建自动化", Some("plus")));
-        }
-        vstack(vec![hstack(header), self.build_automations_body()])
+        vstack_fill(
+            Spacing::None,
+            vec![
+                boxed(
+                    AUTOMATIONS_HEADER,
+                    Spacing::Xs,
+                    hstack_gap(
+                        Spacing::Xs,
+                        vec![
+                            text("自动化"),
+                            ViewNode::Spacer,
+                            ViewNode::Button {
+                                id: AUTOMATIONS_NEW.to_string(),
+                                label: "新建自动化".to_string(),
+                                style: ButtonStyle::Primary,
+                                disabled: false,
+                                icon: Some("plus".to_string()),
+                                tooltip: Some("用 Cron 表达式定时执行一段提示词".to_string()),
+                                loading: false,
+                                size: ControlSize::Sm,
+                            },
+                        ],
+                    ),
+                ),
+                fill_box(Spacing::None, self.build_automations_body()),
+            ],
+        )
     }
 
     /// 自动化主体（带 id 的容器，补丁整块替换它）。
     pub(crate) fn build_automations_body(&self) -> ViewNode {
-        let body = if self.automations.is_empty() {
-            vstack_gap(
-                Spacing::Sm,
-                vec![
-                    empty(
+        if self.automations.is_empty() {
+            return boxed(
+                AUTOMATIONS_BODY,
+                Spacing::None,
+                vstack_gap(
+                    Spacing::Sm,
+                    vec![empty(
                         "还没有自动化任务",
-                        "用 Cron 表达式定时把一段提示词交给 Agent 执行",
-                    ),
-                    hstack(vec![small_button(
-                        AUTOMATIONS_NEW,
-                        "新建自动化",
-                        Some("plus"),
-                    )]),
-                ],
-            )
-        } else {
-            vstack_gap(
-                Spacing::Sm,
-                vec![
-                    automation_table(&self.automations),
-                    muted_text("行操作"),
-                    vstack_gap(Spacing::Xs, self.build_automation_actions()),
-                ],
-            )
+                        "点右上角「新建自动化」，用 Cron 定时把提示词交给 Agent",
+                    )],
+                ),
+            );
+        }
+        let content = ViewNode::Split {
+            fill: true,
+            id: Some(AUTOMATIONS_SPLIT.to_string()),
+            direction: agents_protocol::SplitDirection::Horizontal,
+            resizable: true,
+            first: Box::new(self.build_automation_list()),
+            second: Box::new(self.build_automation_detail()),
+            ratio: 0.38,
         };
-        boxed(AUTOMATIONS_BODY, Spacing::None, body)
+        boxed(AUTOMATIONS_BODY, Spacing::None, content)
     }
 
-    fn build_automation_actions(&self) -> Vec<ViewNode> {
-        let mut rows = Vec::new();
+    fn build_automation_list(&self) -> ViewNode {
+        let selected = self.selected_automation_id();
+        let mut rows: Vec<ViewNode> = Vec::new();
         for (index, automation) in self
             .automations
             .iter()
@@ -63,12 +83,16 @@ impl AgentsView {
         {
             let mut row = vec![
                 badge(
-                    if automation.enabled {
+                    if automation.running {
+                        "运行中"
+                    } else if automation.enabled {
                         "启用"
                     } else {
                         "停用"
                     },
-                    if automation.enabled {
+                    if automation.running {
+                        ColorToken::Primary
+                    } else if automation.enabled {
                         ColorToken::Success
                     } else {
                         ColorToken::Muted
@@ -76,59 +100,229 @@ impl AgentsView {
                 ),
                 ViewNode::Text {
                     id: None,
-                    content: crate::text::truncate_chars(&automation.name, 40),
+                    content: crate::text::truncate_chars(&automation.name, 32),
                     style: agents_protocol::TextStyle {
                         size: agents_protocol::TextSize::Sm,
                         ..agents_protocol::TextStyle::default()
                     },
                 },
+                ViewNode::Spacer,
             ];
-            // 运行中给一个独立角标：按钮变灰容易让用户以为「点不动了」，角标
-            // 说明的是「正在跑」。
-            if automation.running {
-                row.push(badge("运行中", ColorToken::Primary));
-            }
-            row.push(ViewNode::Spacer);
-            // 运行中不能再点：同一条自动化并行跑两遍会在同一份工作区里
-            // 互相覆盖产物。按钮禁用 + tooltip 说明原因，比点下去静默失败好。
             row.push(ViewNode::Button {
                 id: indexed(AUTOMATIONS_RUN_PREFIX, index),
-                label: "立即运行".to_string(),
-                style: ButtonStyle::Secondary,
+                label: String::new(),
+                style: agents_protocol::ButtonStyle::Ghost,
                 disabled: automation.running,
                 icon: Some("play".to_string()),
                 tooltip: Some(if automation.running {
                     "该自动化正在运行".to_string()
                 } else {
-                    "立刻触发一次，不等 Cron".to_string()
+                    "立即运行".to_string()
                 }),
                 loading: false,
-                size: ControlSize::Sm,
+                size: agents_protocol::ControlSize::Sm,
             });
-            row.push(small_button(
-                &indexed(AUTOMATIONS_HISTORY_PREFIX, index),
-                "历史",
-                Some("archive-restore"),
+            row.push(icon_button(
+                &indexed(AUTOMATION_TOGGLE_BTN_PREFIX, index),
+                if automation.enabled { "pause" } else { "play" },
+                if automation.enabled {
+                    "停用这条自动化"
+                } else {
+                    "启用这条自动化"
+                },
             ));
-            row.push(small_button(
+            row.push(icon_button(
                 &indexed(AUTOMATIONS_EDIT_PREFIX, index),
+                "pencil",
                 "编辑",
-                Some("pencil"),
             ));
-            row.push(small_button(
+            row.push(icon_button(
                 &indexed(AUTOMATIONS_DELETE_PREFIX, index),
+                "trash",
                 "删除",
-                Some("trash"),
             ));
-            rows.push(hstack(row));
+            let is_selected = selected.as_deref() == Some(automation.id.as_str());
+            let mut node = ViewNode::Box {
+                width: None,
+                max_height: None,
+                fill: false,
+                context_menu: Vec::new(),
+                id: Some(indexed(AUTOMATION_SELECT_PREFIX, index)),
+                padding: Spacing::Xs,
+                radius: agents_protocol::RadiusToken::Sm,
+                background: is_selected.then_some(ColorToken::Surface),
+                border: Some(if is_selected {
+                    ColorToken::Primary
+                } else {
+                    ColorToken::Border
+                }),
+                max_width: None,
+                clickable: true,
+                accept_drops: false,
+                child: Box::new(vstack_gap(
+                    Spacing::Xs,
+                    vec![
+                        hstack_wrap(row),
+                        muted_text(format!(
+                            "{} · 下次运行 {}",
+                            crate::text::truncate_chars(&automation.cron, 28),
+                            next_run_label(automation)
+                        )),
+                    ],
+                )),
+            };
+            if let ViewNode::Box { id, .. } = &mut node {
+                *id = Some(indexed(AUTOMATION_SELECT_PREFIX, index));
+            }
+            rows.push(node);
         }
         if self.automations.len() > MAX_AUTOMATION_ROWS {
             rows.push(muted_text(format!(
-                "另有 {} 条自动化未展示",
+                "另有 {} 条未展示",
                 self.automations.len() - MAX_AUTOMATION_ROWS
             )));
         }
-        rows
+        ViewNode::Box {
+            width: None,
+            max_height: None,
+            fill: true,
+            context_menu: Vec::new(),
+            id: Some(AUTOMATIONS_LIST.to_string()),
+            padding: Spacing::Xs,
+            radius: agents_protocol::RadiusToken::Sm,
+            background: None,
+            border: Some(ColorToken::Border),
+            max_width: None,
+            clickable: false,
+            accept_drops: false,
+            child: Box::new(scroll_fill(vstack_gap(Spacing::Xs, rows))),
+        }
+    }
+
+    fn build_automation_detail(&self) -> ViewNode {
+        let Some(automation) = self.automations.iter().find(|automation| {
+            Some(automation.id.as_str()) == self.selected_automation_id().as_deref()
+        }) else {
+            return boxed(
+                AUTOMATIONS_DETAIL,
+                Spacing::None,
+                empty("选择一条自动化", "左侧列表里点一条查看详情与执行历史"),
+            );
+        };
+        let index = self
+            .automations
+            .iter()
+            .position(|item| item.id == automation.id)
+            .unwrap_or(0);
+        let mut children = vec![
+            hstack_wrap(vec![
+                text(crate::text::truncate_chars(&automation.name, 60)),
+                badge(
+                    if automation.running {
+                        "运行中"
+                    } else if automation.enabled {
+                        "启用"
+                    } else {
+                        "停用"
+                    },
+                    if automation.running {
+                        ColorToken::Primary
+                    } else if automation.enabled {
+                        ColorToken::Success
+                    } else {
+                        ColorToken::Muted
+                    },
+                ),
+                ViewNode::Spacer,
+            ]),
+            hstack_wrap(vec![
+                muted_text("Cron"),
+                text(crate::text::truncate_chars(&automation.cron, 60)),
+                ViewNode::Spacer,
+                muted_text(next_run_label(automation)),
+            ]),
+            hstack_wrap(vec![
+                icon_button(
+                    &indexed(AUTOMATION_DETAIL_RUN_PREFIX, index),
+                    "play",
+                    "立即运行",
+                ),
+                icon_button(
+                    &indexed(AUTOMATION_DETAIL_HISTORY_PREFIX, index),
+                    "archive-restore",
+                    "加载执行历史",
+                ),
+                icon_button(
+                    &indexed(AUTOMATION_DETAIL_EDIT_PREFIX, index),
+                    "pencil",
+                    "编辑",
+                ),
+                icon_button(
+                    &indexed(AUTOMATION_DETAIL_DELETE_PREFIX, index),
+                    "trash",
+                    "删除",
+                ),
+            ]),
+        ];
+        if let Some(prompt) = automation
+            .prompt
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+        {
+            children.push(muted_text("提示词"));
+            children.push(muted_text(crate::text::truncate_chars(prompt, 600)));
+        }
+        children.push(divider());
+        children.push(hstack(vec![text("执行历史"), ViewNode::Spacer]));
+        match self.automation_history.get(&automation.id) {
+            None => children.push(muted_text("点击「加载执行历史」拉取最近记录")),
+            Some(runs) if runs.is_empty() => children.push(muted_text("还没有执行记录")),
+            Some(runs) => {
+                let rows: Vec<Vec<String>> = runs
+                    .iter()
+                    .take(40)
+                    .map(|run| {
+                        vec![
+                            crate::text::truncate_chars(
+                                &crate::text::format_unix_minute(run.started_at),
+                                24,
+                            ),
+                            status_label(&run.status),
+                            crate::text::truncate_chars(&run.summary, 80),
+                        ]
+                    })
+                    .collect();
+                children.push(ViewNode::Table {
+                    headers: vec![
+                        "开始时间".to_string(),
+                        "状态".to_string(),
+                        "摘要".to_string(),
+                    ],
+                    rows,
+                });
+            }
+        }
+        boxed(
+            AUTOMATIONS_DETAIL,
+            Spacing::Sm,
+            scroll_fill(vstack_gap(Spacing::Xs, children)),
+        )
+    }
+
+    /// 当前选中的自动化 id（失效时回落到第一条）。
+    fn selected_automation_id(&self) -> Option<String> {
+        self.automation_selected
+            .clone()
+            .filter(|id| {
+                self.automations
+                    .iter()
+                    .any(|automation| &automation.id == id)
+            })
+            .or_else(|| {
+                self.automations
+                    .first()
+                    .map(|automation| automation.id.clone())
+            })
     }
 
     /// 新建 / 编辑自动化的模态。
@@ -241,38 +435,6 @@ impl AgentsView {
             )),
         }
     }
-}
-
-fn automation_table(automations: &[AutomationVm]) -> ViewNode {
-    let headers = vec![
-        "名称".to_string(),
-        "Cron".to_string(),
-        "启用".to_string(),
-        "上次状态".to_string(),
-        "下次运行".to_string(),
-    ];
-    let rows: Vec<Vec<String>> = automations
-        .iter()
-        .take(MAX_AUTOMATION_ROWS)
-        .map(|automation| {
-            vec![
-                crate::text::truncate_chars(&automation.name, 40),
-                crate::text::truncate_chars(&automation.cron, 40),
-                if automation.enabled {
-                    "启用".to_string()
-                } else {
-                    "停用".to_string()
-                },
-                if automation.last_status.trim().is_empty() {
-                    "未运行".to_string()
-                } else {
-                    status_label(&automation.last_status)
-                },
-                next_run_label(automation),
-            ]
-        })
-        .collect();
-    ViewNode::Table { headers, rows }
 }
 
 /// 「下次运行」列：停用的自动化不会跑，直接说明，而不是显示一个过去的时刻。

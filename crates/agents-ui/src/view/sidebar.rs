@@ -1,105 +1,87 @@
 //! 侧栏（`Page::sidebar`）。
 //!
-//! 结构对齐 Codeg 左栏：工作区下拉 → 检索行 → 标签胶囊 → 分组会话树 → 用量与
-//! 看板入口。侧栏是宿主给的固定宽度列（默认 240px），所以这里只用「单列 + 一行
-//! 若干小控件」的版式，不放大表格。
+//! Codeg 风格左栏：单行图标头 → 独立检索框 → 紧凑作用域筛选 → 多工作区会话
+//! 折叠树（节点自带状态角标、行尾操作与右键菜单）→ 贴底精简用量栏。侧栏宽度
+//! 由宿主 `Page.sidebar_width` 固定（260px），整列只滚动会话树本身。
 
 use agents_protocol::{
-    ColorToken, Spacing, StackAlign, StackJustify, TextStyle, TreeNode, ViewNode,
+    ButtonStyle, ColorToken, ControlSize, RadiusToken, Spacing, TextSize, TextStyle, TextWeight,
+    TreeNode, ViewNode,
 };
 
 use super::*;
 
 impl AgentsView {
-    /// 侧栏根节点。
+    /// 侧栏根节点（固定宽度列，内部纵向撑满）。
     pub(crate) fn build_sidebar(&self) -> ViewNode {
-        ViewNode::VStack {
-            gap: Spacing::Sm,
-            align: StackAlign::Stretch,
-            justify: StackJustify::Start,
-            children: vec![
-                hstack(vec![
-                    self.build_workspace_select(),
-                    ViewNode::Button {
-                        id: SIDEBAR_WORKSPACE_REMOVE.to_string(),
-                        label: String::new(),
-                        style: agents_protocol::ButtonStyle::Ghost,
-                        disabled: self.active_workspace.is_none(),
-                        icon: Some("trash".to_string()),
-                        tooltip: Some("从列表移除当前工作区（不删磁盘文件）".to_string()),
-                        loading: false,
-                        size: agents_protocol::ControlSize::Sm,
-                    },
-                ]),
-                hstack(vec![
-                    ViewNode::Input {
-                        id: SIDEBAR_SEARCH_INPUT.to_string(),
-                        value: self.search.clone(),
-                        label: None,
-                        placeholder: Some("检索会话与消息".to_string()),
-                        secret: false,
-                    },
-                    select(
-                        SIDEBAR_SEARCH_SCOPE,
-                        None,
-                        search_scope_options(),
-                        self.search_scope.as_value(),
-                    ),
-                    icon_button(SIDEBAR_SEARCH_SUBMIT, "search", "检索"),
-                ]),
+        vstack_fill(
+            Spacing::Sm,
+            vec![
+                self.build_sidebar_header(),
+                // 检索框独占整行：不再和下拉挤在一行被截断。
+                ViewNode::Input {
+                    id: SIDEBAR_SEARCH_INPUT.to_string(),
+                    value: self.search.clone(),
+                    label: None,
+                    placeholder: Some("检索会话与消息".to_string()),
+                    secret: false,
+                },
+                self.build_sidebar_filters(),
                 self.build_search_hits(),
-                hstack(vec![
-                    small_button(SIDEBAR_NEW_SESSION, "会话", Some("plus")),
-                    small_button(SIDEBAR_NEW_WORKSPACE, "工作区", Some("folder-plus")),
-                    // 原生目录选择：宿主 `pick_path` → `authorize_dir`，免手输路径。
-                    small_button(SIDEBAR_PICK_WORKSPACE, "选目录", Some("folder-open")),
-                    icon_button(SIDEBAR_SETTINGS, "settings", "设置"),
-                ]),
-                // 这两个入口都会在磁盘上留痕（生成目录 / 写入历史），所以都弹模态。
-                hstack_wrap(vec![
-                    small_button(SIDEBAR_NEW_PROJECT, "新建项目", Some("package-plus")),
-                    small_button(SIDEBAR_IMPORT_HISTORY, "导入历史", Some("archive-restore")),
-                ]),
-                self.build_tag_chips(),
-                self.build_session_tree(),
+                // 会话树占满剩余高度并独立滚动；顶部操作栏与底部用量栏始终可见。
+                scroll_fill(self.build_session_tree()),
                 divider(),
-                self.build_usage_card(),
-                hstack(vec![
-                    small_button(SIDEBAR_BOARD, "看板与待办", Some("layout-dashboard")),
-                    small_button(SIDEBAR_RESET_LAYOUT, "重置布局", Some("rotate-ccw")),
-                ]),
+                self.build_sidebar_footer(),
             ],
-        }
+        )
     }
 
-    /// 工作区下拉。
-    ///
-    /// 没有任何工作区时也保留 `Select`（禁用一个只有占位项的版本），而不是换成
-    /// `Empty`：侧栏第一行的位置感不能因为数据为空就跳变，否则用户每加一个
-    /// 工作区，整列都会往下挪一格。
-    fn build_workspace_select(&self) -> ViewNode {
-        if self.workspaces.is_empty() {
-            return ViewNode::Select {
-                id: SIDEBAR_WORKSPACE_SELECT.to_string(),
-                label: None,
-                placeholder: Some("选择工作区".to_string()),
-                options: vec![option(NO_WORKSPACE_VALUE, "尚未添加工作区")],
-                selected: Some(NO_WORKSPACE_VALUE.to_string()),
-                disabled: true,
-            };
+    /// 顶部紧凑单行头：标题 + 一排纯图标操作（全部带 tooltip）。
+    fn build_sidebar_header(&self) -> ViewNode {
+        hstack_gap(
+            Spacing::Xs,
+            vec![
+                ViewNode::Text {
+                    id: None,
+                    content: "多智能体工作台".to_string(),
+                    style: TextStyle {
+                        size: TextSize::Sm,
+                        weight: TextWeight::Medium,
+                        color: ColorToken::Foreground,
+                        ..TextStyle::default()
+                    },
+                },
+                ViewNode::Spacer,
+                icon_button(SIDEBAR_NEW_SESSION, "plus", "在当前工作区新建会话"),
+                icon_button(SIDEBAR_PICK_WORKSPACE, "folder-plus", "添加目录工作区"),
+                icon_button(SIDEBAR_NEW_PROJECT, "package-plus", "新建项目"),
+                icon_button(SIDEBAR_IMPORT_HISTORY, "archive-restore", "导入历史会话"),
+                icon_button(SIDEBAR_REFRESH, "refresh-cw", "刷新工作区与会话"),
+                icon_button(SIDEBAR_SETTINGS, "settings", "设置"),
+            ],
+        )
+    }
+
+    /// 检索作用域 + 标签筛选（单行紧凑下拉，标签胶囊换行在下）。
+    fn build_sidebar_filters(&self) -> ViewNode {
+        let mut rows = vec![hstack_gap(
+            Spacing::Xs,
+            vec![
+                select_compact(
+                    SIDEBAR_SEARCH_SCOPE,
+                    Some("范围"),
+                    search_scope_options(),
+                    self.search_scope.as_value(),
+                ),
+                ViewNode::Spacer,
+                small_button(SIDEBAR_SEARCH_SUBMIT, "检索", Some("search")),
+            ],
+        )];
+        let chips = self.build_tag_chips();
+        if !chips.is_empty() {
+            rows.push(hstack_wrap(chips));
         }
-        let options: Vec<ViewSelectOption> = self
-            .workspaces
-            .iter()
-            .map(|workspace| option(workspace.id.clone(), workspace.name.clone()))
-            .collect();
-        let selected = self.active_workspace.clone().unwrap_or_else(|| {
-            options
-                .first()
-                .map(|option| option.value.clone())
-                .unwrap_or_default()
-        });
-        select(SIDEBAR_WORKSPACE_SELECT, None, options, &selected)
+        vstack_gap(Spacing::Xs, rows)
     }
 
     /// 检索命中面板（始终存在以便整块替换）。
@@ -108,7 +90,7 @@ impl AgentsView {
             ViewNode::Spacer
         } else {
             let mut rows = Vec::new();
-            for (index, hit) in self.hits.iter().take(6).enumerate() {
+            for (index, hit) in self.hits.iter().take(5).enumerate() {
                 rows.push(clickable_box(
                     &indexed(SIDEBAR_HIT_PREFIX, index),
                     Spacing::Sm,
@@ -127,11 +109,8 @@ impl AgentsView {
     }
 
     /// 标签胶囊：可点击切换筛选。
-    fn build_tag_chips(&self) -> ViewNode {
+    fn build_tag_chips(&self) -> Vec<ViewNode> {
         let tags = self.all_tags();
-        if tags.is_empty() {
-            return muted_text("暂无标签");
-        }
         let mut chips = Vec::new();
         for (index, tag) in tags.iter().enumerate() {
             let selected = self.tag_selected.contains(tag);
@@ -141,10 +120,13 @@ impl AgentsView {
                 ColorToken::Muted
             };
             chips.push(ViewNode::Box {
+                width: None,
+                max_height: None,
+                fill: false,
                 context_menu: Vec::new(),
                 id: Some(indexed(SIDEBAR_TAG_PREFIX, index)),
                 padding: Spacing::None,
-                radius: agents_protocol::RadiusToken::Full,
+                radius: RadiusToken::Full,
                 background: None,
                 border: None,
                 max_width: None,
@@ -153,16 +135,16 @@ impl AgentsView {
                 child: Box::new(badge(tag.clone(), tone)),
             });
         }
-        hstack_wrap(chips)
+        chips
     }
 
-    /// 分组会话树。
-    ///
-    /// 选了标签胶囊之后只显示带这些标签的会话 —— 胶囊点了必须真的筛，不能只是
-    /// 换个颜色。筛选后一条都不剩时给 `Empty`，并提示怎么取消。
+    /// 多工作区 / 会话折叠树（节点自带角标、行尾操作与右键菜单）。
     fn build_session_tree(&self) -> ViewNode {
-        if self.sessions.is_empty() {
-            return empty("暂无会话", "点「会话」按钮在当前工作区新开一个");
+        if self.workspaces.is_empty() && self.sessions.is_empty() {
+            return empty(
+                "暂无会话",
+                "点左栏的 folder-plus 添加目录工作区后即可新建会话",
+            );
         }
 
         let visible: Vec<&SessionVm> = self
@@ -176,50 +158,60 @@ impl AgentsView {
                         .any(|tag| self.tag_selected.contains(tag))
             })
             .collect();
+
         if visible.is_empty() {
-            return empty("没有匹配标签的会话", "再点一次标签胶囊可以取消筛选");
+            return empty(
+                "暂无会话",
+                "当前标签下没有匹配的会话，换一个标签或从工作区行尾新建会话",
+            );
         }
 
-        let mut used: BTreeSet<String> = BTreeSet::new();
+        let mut used: BTreeSet<String> = self.session_node_ids.clone();
         let mut groups: Vec<TreeNode> = Vec::new();
         for workspace in &self.workspaces {
-            let sessions: Vec<&SessionVm> = visible
+            let mut sessions: Vec<&SessionVm> = visible
                 .iter()
                 .filter(|session| session.workspace_id == workspace.id)
                 .copied()
                 .collect();
-            if sessions.is_empty() {
-                continue;
-            }
+            // 置顶会话排在组内最前。
+            sessions.sort_by_key(|session| !self.pinned_sessions.contains(&session.id));
             let children: Vec<TreeNode> = sessions
                 .iter()
-                .map(|session| {
-                    let node_id =
-                        self.session_nodes
-                            .get(&session.id)
-                            .cloned()
-                            .unwrap_or_else(|| {
-                                unique_id(SIDEBAR_SESSION_PREFIX, &session.id, &mut used)
-                            });
-                    TreeNode {
-                        id: node_id.clone(),
-                        label: session_tree_label(session),
-                        icon: Some("message-square".to_string()),
-                        expanded: self.tree_expanded.get(&node_id).copied().unwrap_or(false),
-                        children: Vec::new(),
-                    }
-                })
+                .map(|session| self.build_session_tree_node(session, &mut used))
                 .collect();
-            let group_id = unique_id(SIDEBAR_GROUP_PREFIX, &workspace.id, &mut used);
+            let group_id = self
+                .workspace_nodes
+                .get(&workspace.id)
+                .cloned()
+                .unwrap_or_else(|| unique_id(SIDEBAR_GROUP_PREFIX, &workspace.id, &mut used));
             // 分组默认展开：会话树是侧栏的主要信息，收起来等于把它藏了。
             let expanded = self.tree_expanded.get(&group_id).copied().unwrap_or(true);
-            groups.push(TreeNode {
-                id: group_id,
-                label: workspace.name.clone(),
-                icon: Some("folder".to_string()),
+            let mut node = tree_node(
+                group_id,
+                workspace.name.clone(),
+                Some("folder"),
                 expanded,
                 children,
-            });
+            );
+            if self.active_workspace.as_deref() == Some(workspace.id.as_str()) {
+                node.badge = Some("当前".to_string());
+            }
+            node.actions = vec![tree_action(
+                TREE_ACTION_NEW_SESSION,
+                "plus",
+                Some("在这个工作区新建会话"),
+            )];
+            node.context_menu = vec![
+                menu_item(CTX_NEW_SESSION, "新建会话", false),
+                menu_item(
+                    CTX_REVEAL_WORKSPACE,
+                    "在访达中显示",
+                    workspace.root_path.trim().is_empty(),
+                ),
+                menu_item(CTX_REMOVE_WORKSPACE, "移除工作区", false),
+            ];
+            groups.push(node);
         }
 
         // 会话所属工作区可能已被移除（daemon 还没推送新的工作区列表），这些
@@ -237,43 +229,22 @@ impl AgentsView {
         if !orphaned.is_empty() {
             let children = orphaned
                 .iter()
-                .map(|session| {
-                    let node_id =
-                        self.session_nodes
-                            .get(&session.id)
-                            .cloned()
-                            .unwrap_or_else(|| {
-                                unique_id(SIDEBAR_SESSION_PREFIX, &session.id, &mut used)
-                            });
-                    TreeNode {
-                        id: node_id.clone(),
-                        label: session_tree_label(session),
-                        icon: Some("message-square".to_string()),
-                        expanded: self.tree_expanded.get(&node_id).copied().unwrap_or(false),
-                        children: Vec::new(),
-                    }
-                })
+                .map(|session| self.build_session_tree_node(session, &mut used))
                 .collect();
-            groups.push(TreeNode {
-                id: unique_id(SIDEBAR_GROUP_PREFIX, "orphaned", &mut used),
-                label: "未归属工作区".to_string(),
-                icon: Some("folder".to_string()),
-                expanded: true,
+            groups.push(tree_node(
+                unique_id(SIDEBAR_GROUP_PREFIX, "orphaned", &mut used),
+                "未归属工作区",
+                Some("folder"),
+                true,
                 children,
-            });
+            ));
         }
 
         let selected = self
             .active_session
             .as_ref()
             .and_then(|id| self.session_nodes.get(id))
-            .cloned()
-            .filter(|node| {
-                groups
-                    .iter()
-                    .any(|group| group.children.iter().any(|child| &child.id == node))
-            });
-
+            .cloned();
         ViewNode::Tree {
             id: SIDEBAR_SESSION_TREE.to_string(),
             nodes: groups,
@@ -281,71 +252,147 @@ impl AgentsView {
         }
     }
 
-    /// 今日用量卡片。
+    /// 单个会话节点：状态角标 + 行尾置顶 / 关闭 + 右键菜单。
+    fn build_session_tree_node(
+        &self,
+        session: &SessionVm,
+        used: &mut BTreeSet<String>,
+    ) -> TreeNode {
+        let node_id = self
+            .session_nodes
+            .get(&session.id)
+            .cloned()
+            .unwrap_or_else(|| unique_id(SIDEBAR_SESSION_PREFIX, &session.id, used));
+        let pinned = self.pinned_sessions.contains(&session.id);
+        let mut node = tree_node(
+            node_id.clone(),
+            session_tree_label(session),
+            Some(if pinned { "pin" } else { "message-square" }),
+            self.tree_expanded.get(&node_id).copied().unwrap_or(false),
+            Vec::new(),
+        );
+        node.badge = session_badge(session, pinned);
+        node.actions = vec![
+            tree_action(
+                if pinned {
+                    TREE_ACTION_UNPIN
+                } else {
+                    TREE_ACTION_PIN
+                },
+                if pinned { "pin-off" } else { "pin" },
+                Some(if pinned {
+                    "取消置顶"
+                } else {
+                    "置顶会话"
+                }),
+            ),
+            tree_action(TREE_ACTION_CLOSE_SESSION, "x", Some("关闭会话")),
+        ];
+        node.context_menu = vec![
+            menu_item(CTX_POPOUT_SESSION, "独立窗口", false),
+            menu_item(CTX_FORK_SESSION, "分叉会话", false),
+            menu_item(
+                CTX_PIN_SESSION,
+                if pinned {
+                    "取消置顶"
+                } else {
+                    "置顶会话"
+                },
+                false,
+            ),
+            menu_item(CTX_DELETE_SESSION, "删除会话", false),
+        ];
+        node
+    }
+
+    /// 用量文本（`UsageUpdated` 会按 id 局部替换）。
     pub(crate) fn build_usage_card(&self) -> ViewNode {
         let usage = &self.usage_today;
-        boxed(
-            SIDEBAR_USAGE,
-            Spacing::Sm,
-            vstack_gap(
-                Spacing::Xs,
-                vec![
-                    ViewNode::Text {
-                        id: None,
-                        content: "今日用量".to_string(),
-                        style: TextStyle {
-                            size: agents_protocol::TextSize::Sm,
-                            weight: agents_protocol::TextWeight::Medium,
-                            color: ColorToken::Foreground,
-                            ..TextStyle::default()
-                        },
-                    },
-                    muted_text(format!(
-                        "输入 {} · 输出 {}",
-                        crate::text::format_count(usage.input_tokens),
-                        crate::text::format_count(usage.output_tokens)
-                    )),
-                    muted_text(format!(
-                        "缓存 {}",
-                        crate::text::format_count(usage.cache_tokens)
-                    )),
-                ],
+        ViewNode::Text {
+            id: Some(SIDEBAR_USAGE.to_string()),
+            content: format!(
+                "今日 {} 入 / {} 出",
+                crate::text::format_count(usage.input_tokens),
+                crate::text::format_count(usage.output_tokens)
             ),
+            style: TextStyle {
+                size: TextSize::Sm,
+                color: ColorToken::Muted,
+                ..TextStyle::default()
+            },
+        }
+    }
+
+    /// 贴底精简用量 / 布局栏。
+    fn build_sidebar_footer(&self) -> ViewNode {
+        // 工作区切换保留成紧凑下拉：树是按工作区分组展开的，但「切当前工作区」
+        // 仍需要一个明确的入口（会话、文件树、终端都跟着它走）。
+        let options: Vec<ViewSelectOption> = if self.workspaces.is_empty() {
+            vec![option("none", "未选择工作区")]
+        } else {
+            self.workspaces
+                .iter()
+                .map(|workspace| option(workspace.id.clone(), workspace.name.clone()))
+                .collect()
+        };
+        vstack_gap(
+            Spacing::Xs,
+            vec![
+                select_compact_disabled(
+                    SIDEBAR_WORKSPACE_SELECT,
+                    Some("工作区"),
+                    options,
+                    self.active_workspace.as_deref().unwrap_or(""),
+                    self.workspaces.is_empty(),
+                ),
+                hstack_gap(
+                    Spacing::Xs,
+                    vec![
+                        self.build_usage_card(),
+                        ViewNode::Button {
+                            id: SIDEBAR_RESET_LAYOUT.to_string(),
+                            label: String::new(),
+                            style: ButtonStyle::Ghost,
+                            disabled: false,
+                            icon: Some("rotate-ccw".to_string()),
+                            tooltip: Some("重置布局与分栏比例".to_string()),
+                            loading: false,
+                            size: ControlSize::Sm,
+                        },
+                    ],
+                ),
+            ],
         )
     }
 }
 
-/// 没有说话区时下拉里的占位值（必须非空，宿主会拒绝空 `value`）。
-pub(crate) const NO_WORKSPACE_VALUE: &str = "none";
-
-/// 会话在树上的文案：忙碌态直接写进标签。
-///
-/// `TreeNode` 没有角标字段（宿主的角标只挂在 `Tabs` / `Badge` 上），所以状态用
-/// 文案后缀表达，而不是伪造一个并不存在的字段。
+/// 会话在树上的标题：状态改用 `badge` 表达，文案只放标题与导入标记。
 fn session_tree_label(session: &SessionVm) -> String {
     let title = if session.title.trim().is_empty() {
         "新会话"
     } else {
         session.title.as_str()
     };
-    let mut suffix: Vec<&str> = Vec::new();
-    if session.status != SessionStatus::Idle {
-        suffix.push(session.status.label());
-    }
     if session.imported {
-        suffix.push(if session.history_alive {
-            "历史"
-        } else {
-            "历史·源失效"
-        });
-    }
-    if suffix.is_empty() {
-        crate::text::truncate_chars(title, 40)
+        format!("{} · 历史", crate::text::truncate_chars(title, 32))
     } else {
-        format!(
-            "{} · {}",
-            crate::text::truncate_chars(title, 32),
-            suffix.join(" · ")
-        )
+        crate::text::truncate_chars(title, 40)
+    }
+}
+
+/// 会话状态角标：运行态优先，其次置顶 / 历史。
+fn session_badge(session: &SessionVm, pinned: bool) -> Option<String> {
+    match session.status {
+        SessionStatus::Running => Some("运行中".to_string()),
+        SessionStatus::WaitingApproval => Some("待审批".to_string()),
+        SessionStatus::Error => Some("出错".to_string()),
+        SessionStatus::Idle if pinned => Some("置顶".to_string()),
+        SessionStatus::Idle if session.imported && !session.history_alive => {
+            Some("历史回放 · 源已失效 · 续接将用历史种子".to_string())
+        }
+        SessionStatus::Idle if session.imported => {
+            Some("历史回放 · 源可用 · 可原地续接".to_string())
+        }
+        SessionStatus::Idle => None,
     }
 }

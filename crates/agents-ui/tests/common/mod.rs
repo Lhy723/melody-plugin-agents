@@ -605,7 +605,7 @@ pub fn node_ids(node: &ViewNode, out: &mut Vec<String>) {
             node_ids(first, out);
             node_ids(second, out);
         }
-        ViewNode::Scroll { child } | ViewNode::Card { child, .. } => node_ids(child, out),
+        ViewNode::Scroll { child, .. } | ViewNode::Card { child, .. } => node_ids(child, out),
         ViewNode::Transition { child, .. } => node_ids(child, out),
         ViewNode::Page {
             sidebar, content, ..
@@ -673,7 +673,7 @@ pub fn walk_all<F: FnMut(&ViewNode)>(node: &ViewNode, visit: &mut F) {
             }
         }
         ViewNode::Box { child, .. }
-        | ViewNode::Scroll { child }
+        | ViewNode::Scroll { child, .. }
         | ViewNode::Card { child, .. }
         | ViewNode::Transition { child, .. }
         | ViewNode::Presence { child, .. } => walk_all(child, visit),
@@ -719,7 +719,7 @@ pub fn find<'a>(node: &'a ViewNode, id: &str) -> Option<&'a ViewNode> {
         ViewNode::Split { first, second, .. } => {
             return find(first, id).or_else(|| find(second, id));
         }
-        ViewNode::Scroll { child } | ViewNode::Card { child, .. } => return find(child, id),
+        ViewNode::Scroll { child, .. } | ViewNode::Card { child, .. } => return find(child, id),
         ViewNode::Transition { child, .. } => return find(child, id),
         ViewNode::Page {
             sidebar, content, ..
@@ -781,7 +781,7 @@ pub fn ui_copy(node: &ViewNode, out: &mut Vec<String>) {
             }
         }
         ViewNode::Box { child, .. }
-        | ViewNode::Scroll { child }
+        | ViewNode::Scroll { child, .. }
         | ViewNode::Transition { child, .. }
         | ViewNode::Presence { child, .. } => ui_copy(child, out),
         ViewNode::Card { title, child } => {
@@ -916,6 +916,11 @@ pub fn ui_copy(node: &ViewNode, out: &mut Vec<String>) {
 fn collect_tree_copy(nodes: &[agents_protocol::TreeNode], out: &mut Vec<String>) {
     for node in nodes {
         out.push(node.label.clone());
+        // 树节点的角标就是用户可见的状态文案，平铺文本必须带上它，
+        // 否则「运行中 / 待审批 / 历史回放」这类断言会漏掉。
+        if let Some(badge) = &node.badge {
+            out.push(badge.clone());
+        }
         collect_tree_copy(&node.children, out);
     }
 }

@@ -5,8 +5,8 @@
 //! 把「常用组合」收成一行、保证颜色一律走 [`ColorToken`]（本文件不出现任何色值）。
 
 use agents_protocol::{
-    AccordionItem, ButtonStyle, ColorToken, ControlSize, RadiusToken, Spacing, StackAlign,
-    StackJustify, TabSpec, TextSize, TextStyle, ViewNode,
+    AccordionItem, ButtonStyle, ColorToken, ContextMenuItem, ControlSize, RadiusToken, Spacing,
+    StackAlign, StackJustify, TabSpec, TextSize, TextStyle, TreeAction, TreeNode, ViewNode,
 };
 
 use crate::model::{option, ViewSelectOption};
@@ -14,6 +14,7 @@ use crate::model::{option, ViewSelectOption};
 /// 纵向堆叠（默认间距、拉伸对齐）。
 pub(crate) fn vstack(children: Vec<ViewNode>) -> ViewNode {
     ViewNode::VStack {
+        fill: false,
         gap: Spacing::Md,
         align: StackAlign::Stretch,
         justify: StackJustify::Start,
@@ -24,6 +25,7 @@ pub(crate) fn vstack(children: Vec<ViewNode>) -> ViewNode {
 /// 指定间距的纵向堆叠。
 pub(crate) fn vstack_gap(gap: Spacing, children: Vec<ViewNode>) -> ViewNode {
     ViewNode::VStack {
+        fill: false,
         gap,
         align: StackAlign::Stretch,
         justify: StackJustify::Start,
@@ -31,10 +33,46 @@ pub(crate) fn vstack_gap(gap: Spacing, children: Vec<ViewNode>) -> ViewNode {
     }
 }
 
+/// 撑满剩余高度的纵向堆叠（`fill` = `flex_1` + `min_h_0`）。
+pub(crate) fn vstack_fill(gap: Spacing, children: Vec<ViewNode>) -> ViewNode {
+    ViewNode::VStack {
+        fill: true,
+        gap,
+        align: StackAlign::Stretch,
+        justify: StackJustify::Start,
+        children,
+    }
+}
+
+/// 撑满剩余宽度的横向堆叠（单行工具条用）。
+pub(crate) fn hstack_fill(children: Vec<ViewNode>) -> ViewNode {
+    ViewNode::HStack {
+        fill: true,
+        gap: Spacing::Sm,
+        align: StackAlign::Center,
+        justify: StackJustify::Start,
+        wrap: false,
+        children,
+    }
+}
+
 /// 横向堆叠（垂直居中）。
 pub(crate) fn hstack(children: Vec<ViewNode>) -> ViewNode {
     ViewNode::HStack {
+        fill: false,
         gap: Spacing::Sm,
+        align: StackAlign::Center,
+        justify: StackJustify::Start,
+        wrap: false,
+        children,
+    }
+}
+
+/// 指定间距的横向堆叠（单行紧凑工具条 / 侧栏标题行）。
+pub(crate) fn hstack_gap(gap: Spacing, children: Vec<ViewNode>) -> ViewNode {
+    ViewNode::HStack {
+        fill: false,
+        gap,
         align: StackAlign::Center,
         justify: StackJustify::Start,
         wrap: false,
@@ -45,6 +83,7 @@ pub(crate) fn hstack(children: Vec<ViewNode>) -> ViewNode {
 /// 横向堆叠（垂直居中 + 可换行）。
 pub(crate) fn hstack_wrap(children: Vec<ViewNode>) -> ViewNode {
     ViewNode::HStack {
+        fill: false,
         gap: Spacing::Sm,
         align: StackAlign::Center,
         justify: StackJustify::Start,
@@ -114,6 +153,9 @@ pub(crate) fn icon_button(id: &str, icon: &str, tooltip: &str) -> ViewNode {
 /// 带 id 的容器（用于整块替换）。
 pub(crate) fn boxed(id: &str, padding: Spacing, child: ViewNode) -> ViewNode {
     ViewNode::Box {
+        width: None,
+        max_height: None,
+        fill: false,
         context_menu: Vec::new(),
         id: Some(id.to_string()),
         padding,
@@ -130,6 +172,9 @@ pub(crate) fn boxed(id: &str, padding: Spacing, child: ViewNode) -> ViewNode {
 /// 可点击的卡片容器（id 必填，宿主靠它路由 `BoxClick`）。
 pub(crate) fn clickable_box(id: &str, padding: Spacing, child: ViewNode) -> ViewNode {
     ViewNode::Box {
+        width: None,
+        max_height: None,
+        fill: false,
         context_menu: Vec::new(),
         id: Some(id.to_string()),
         padding,
@@ -146,6 +191,9 @@ pub(crate) fn clickable_box(id: &str, padding: Spacing, child: ViewNode) -> View
 /// 无 id 的普通容器。
 pub(crate) fn plain_box(padding: Spacing, child: ViewNode) -> ViewNode {
     ViewNode::Box {
+        width: None,
+        max_height: None,
+        fill: false,
         context_menu: Vec::new(),
         id: None,
         padding,
@@ -159,19 +207,68 @@ pub(crate) fn plain_box(padding: Spacing, child: ViewNode) -> ViewNode {
     }
 }
 
-/// 可接收文件拖放的容器：宿主在它上面松手时回 `files_dropped{target_id}`。
-pub(crate) fn drop_boxed(id: &str, padding: Spacing, child: ViewNode) -> ViewNode {
+/// 撑满父容器的透明盒子（给分栏 / 滚动区当外壳）。
+pub(crate) fn fill_box(padding: Spacing, child: ViewNode) -> ViewNode {
     ViewNode::Box {
+        width: None,
+        max_height: None,
+        fill: true,
         context_menu: Vec::new(),
-        id: Some(id.to_string()),
+        id: None,
         padding,
         radius: RadiusToken::None,
         background: None,
         border: None,
         max_width: None,
         clickable: false,
-        accept_drops: true,
+        accept_drops: false,
         child: Box::new(child),
+    }
+}
+
+/// 撑满区域、内部独立滚动的容器。
+pub(crate) fn scroll_fill(child: ViewNode) -> ViewNode {
+    ViewNode::Scroll {
+        fill: true,
+        child: Box::new(child),
+    }
+}
+
+/// 树节点（不带行尾操作与菜单）。
+pub(crate) fn tree_node(
+    id: impl Into<String>,
+    label: impl Into<String>,
+    icon: Option<&str>,
+    expanded: bool,
+    children: Vec<TreeNode>,
+) -> TreeNode {
+    TreeNode {
+        id: id.into(),
+        label: label.into(),
+        icon: icon.map(str::to_string),
+        expanded,
+        children,
+        badge: None,
+        actions: Vec::new(),
+        context_menu: Vec::new(),
+    }
+}
+
+/// 树节点行尾操作（宿主上限 4 个）。
+pub(crate) fn tree_action(id: &str, icon: &str, tooltip: Option<&str>) -> TreeAction {
+    TreeAction {
+        id: id.to_string(),
+        icon: icon.to_string(),
+        tooltip: tooltip.map(str::to_string),
+    }
+}
+
+/// 右键菜单项。
+pub(crate) fn menu_item(id: &str, label: &str, disabled: bool) -> ContextMenuItem {
+    ContextMenuItem {
+        id: id.to_string(),
+        label: label.to_string(),
+        disabled,
     }
 }
 
@@ -247,12 +344,76 @@ pub(crate) fn select(
             None => String::new(),
         });
     ViewNode::Select {
+        compact: false,
+        prefix: None,
         id: id.to_string(),
         label: label.map(str::to_string),
         placeholder: None,
         options,
         selected: Some(selected),
         disabled: false,
+    }
+}
+
+/// 单行紧凑下拉：`prefix` 是内联前缀（如「工作区」），可在一行里并排多个。
+/// 紧凑下拉，可显式禁用（例如没有工作区时的占位下拉）。
+pub(crate) fn select_compact_disabled(
+    id: &str,
+    prefix: Option<&str>,
+    options: Vec<ViewSelectOption>,
+    selected: &str,
+    disabled: bool,
+) -> ViewNode {
+    match select_compact(id, prefix, options, selected) {
+        ViewNode::Select {
+            compact,
+            prefix,
+            id,
+            label,
+            placeholder,
+            options,
+            selected,
+            ..
+        } => ViewNode::Select {
+            compact,
+            prefix,
+            id,
+            label,
+            placeholder,
+            options,
+            selected,
+            disabled,
+        },
+        other => other,
+    }
+}
+
+pub(crate) fn select_compact(
+    id: &str,
+    prefix: Option<&str>,
+    options: Vec<ViewSelectOption>,
+    selected: &str,
+) -> ViewNode {
+    match select(id, None, options, selected) {
+        ViewNode::Select {
+            id,
+            label,
+            placeholder,
+            options,
+            selected,
+            disabled,
+            ..
+        } => ViewNode::Select {
+            compact: true,
+            prefix: prefix.map(str::to_string),
+            id,
+            label,
+            placeholder,
+            options,
+            selected,
+            disabled,
+        },
+        other => other,
     }
 }
 

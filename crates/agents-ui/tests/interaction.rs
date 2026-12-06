@@ -79,7 +79,10 @@ fn tab_selection_only_changes_local_state() {
     });
     assert!(effects.is_empty());
     let tree = view.render();
-    assert!(find(&tree, "board-load").is_some(), "切到看板后应渲染看板");
+    assert!(
+        find(&tree, "board-column-todo").is_some(),
+        "切到看板后应渲染多列看板"
+    );
 }
 
 #[test]

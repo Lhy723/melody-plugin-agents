@@ -30,12 +30,20 @@ fn root_is_page_and_content_is_the_three_column_split() {
     let tree = view.render();
 
     let ViewNode::Page {
-        sidebar, content, ..
+        sidebar,
+        content,
+        fill_viewport,
+        padding,
+        sidebar_width,
+        ..
     } = &tree
     else {
         panic!("根节点必须是 Page");
     };
     assert!(sidebar.is_some(), "侧栏不能是 None（三栏骨架的第一栏）");
+    assert!(*fill_viewport, "IDE 骨架必须撑满宿主视口");
+    assert_eq!(*padding, Some(0.0), "撑满视口后不应再有外框 padding");
+    assert_eq!(*sidebar_width, Some(260.0));
 
     let ViewNode::Split {
         id,
@@ -44,28 +52,27 @@ fn root_is_page_and_content_is_the_three_column_split() {
         ..
     } = content.as_ref()
     else {
-        panic!("content 必须是 Split");
+        panic!("有终端时 content 必须是纵向 Split");
     };
     assert_eq!(id.as_deref(), Some("content-vsplit"));
     assert_eq!(*direction, SplitDirection::Vertical);
 
+    // 顶部导航固定在主区最上方，下面才是可收展的三栏。
+    assert!(find(first, "top-nav").is_some(), "必须有顶部导航");
     let ViewNode::Split {
         id: inner_id,
         direction: inner_direction,
         second: drawer,
         ratio,
         ..
-    } = first.as_ref()
+    } = some(find(first, "content-hsplit"), "水平三栏 Split")
     else {
-        panic!("first 必须是水平 Split");
+        panic!("主区必须有水平 Split");
     };
     assert_eq!(inner_id.as_deref(), Some("content-hsplit"));
     assert_eq!(*inner_direction, SplitDirection::Horizontal);
-    // 默认中间:右 = 0.72:0.28。
     assert!((*ratio - 0.72).abs() < 0.001, "默认右抽屉占比 0.28");
-    // 右抽屉里有文件树标签页。
     assert!(find(drawer, "right-tabs").is_some());
-    // 中间区有五个标签页。
     assert!(find(first, "center-tabs").is_some());
 }
 
@@ -173,7 +180,7 @@ fn virtual_list_drops_the_oldest_message_at_the_cap() {
 }
 
 #[test]
-fn board_page_draws_a_real_canvas_within_the_command_budget() {
+fn board_page_renders_status_columns() {
     let mut view = fixture();
     view.handle(agents_ui::UiEvent::TabSelected {
         id: "center-tabs".to_string(),
@@ -182,17 +189,13 @@ fn board_page_draws_a_real_canvas_within_the_command_budget() {
     let tree = view.render();
     must(tree.validate());
 
-    let canvas = some(find(&tree, "board-load"), "看板柱状图");
-    let ViewNode::Canvas { commands, .. } = canvas else {
-        panic!("看板必须有 Canvas");
-    };
-    assert!(!commands.is_empty(), "画布不能是空的（必须真实绘制）");
-    assert!(commands.len() <= 4096, "指令数超过宿主上限");
+    assert!(find(&tree, "board-header").is_some());
+    for id in ["board-column-todo", "board-column-running"] {
+        assert!(find(&tree, id).is_some(), "看板缺少状态列 {id}");
+    }
     assert!(
-        commands
-            .iter()
-            .any(|command| matches!(command, agents_protocol::DrawCmd::Rect { .. })),
-        "柱状图必须真的画出矩形"
+        find(&tree, "board-load").is_none(),
+        "看板已改为真实多列卡片，不应再有旧 Canvas"
     );
 }
 
@@ -274,15 +277,20 @@ fn sidebar_groups_sessions_by_workspace_and_shows_status() {
     else {
         panic!("会话列表必须是 Tree");
     };
-    assert_eq!(nodes.len(), 1, "两个会话都属于 w1，应只有一个分组");
-    assert!(nodes[0].id.starts_with("sidebar-group-"));
-    assert_eq!(nodes[0].children.len(), 2);
-    assert!(
-        nodes[0].children[0].label.contains("运行中"),
-        "运行中的会话要在标签上标出来"
+    assert_eq!(nodes.len(), 2, "侧栏根级展示全部工作区");
+    let group = some(
+        nodes.iter().find(|node| node.label == "melody-alpha"),
+        "w1 工作区分组",
+    );
+    assert!(group.id.starts_with("sidebar-group-"));
+    assert_eq!(group.children.len(), 2);
+    assert_eq!(
+        group.children[0].badge.as_deref(),
+        Some("运行中"),
+        "运行中的会话要在行尾角标标出来"
     );
     let selected = some(selected.clone(), "会话树选中项");
-    assert!(nodes[0].children.iter().any(|node| node.id == selected));
+    assert!(group.children.iter().any(|node| node.id == selected));
 }
 
 #[test]

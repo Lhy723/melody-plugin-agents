@@ -25,10 +25,7 @@ impl AgentsView {
             .map(|file| file.dirty)
             .unwrap_or(false);
 
-        let mut header = vec![
-            muted_text(crate::text::truncate_chars(&path, 80)),
-            ViewNode::Spacer,
-        ];
+        let mut header = vec![self.build_path_breadcrumb(scope, &path), ViewNode::Spacer];
         if dirty {
             header.push(badge("未保存", ColorToken::Warning));
         }
@@ -44,16 +41,26 @@ impl AgentsView {
             Some(_) => "写回磁盘".to_string(),
         };
         header.push(save_button(scope, save_enabled, &save_tooltip));
-        header.push(small_button(
+        header.push(icon_button(
             &format!("{scope}-quicklook"),
-            "预览",
-            Some("eye"),
+            "eye",
+            "系统预览",
         ));
         if window_controls {
             header.extend(self.window_controls(&WindowContent::Editor));
         }
 
-        vstack(vec![hstack(header), self.build_code_body(scope)])
+        vstack_fill(
+            Spacing::None,
+            vec![
+                boxed(
+                    &format!("{scope}-code-header"),
+                    Spacing::Xs,
+                    hstack_gap(Spacing::Xs, header),
+                ),
+                fill_box(Spacing::None, self.build_code_body(scope)),
+            ],
+        )
     }
 
     /// 文件标签条：一排 chip（文件名 + 关闭）。
@@ -171,28 +178,48 @@ impl AgentsView {
         boxed(&id, Spacing::None, body)
     }
 
-    /// 差异页：模式下拉 + 暂存/提交 + `diff-view`。
+    /// 路径面包屑：每一段一个节点，截至打开的文件名。
+    fn build_path_breadcrumb(&self, scope: &str, path: &str) -> ViewNode {
+        let mut items = Vec::new();
+        for (index, segment) in path.split('/').filter(|part| !part.is_empty()).enumerate() {
+            items.push(agents_protocol::host_api::BreadcrumbItem {
+                id: format!("{scope}-crumb-{index}"),
+                label: crate::text::truncate_chars(segment, 32),
+            });
+        }
+        if items.is_empty() {
+            items.push(agents_protocol::host_api::BreadcrumbItem {
+                id: format!("{scope}-crumb-0"),
+                label: "未打开文件".to_string(),
+            });
+        }
+        ViewNode::Breadcrumb {
+            id: format!("{scope}-path"),
+            items,
+        }
+    }
+
+    /// 差异页：紧凑工具条 + 「已暂存 / 未暂存」两区文件列表 + 选中文件差异。
+    ///
+    /// 列表在上、差异在下：右抽屉只有 320px 宽，左右分栏会把两边都挤成一条；
+    /// 中间区全宽时上下结构同样成立。
     pub(crate) fn build_diff_pane(&self, scope: &str) -> ViewNode {
         let mut header = vec![
-            select(
+            select_compact(
                 &format!("{scope}-diff-mode"),
-                None,
+                Some("视图"),
                 diff_mode_options(),
                 self.diff_mode.as_prop(),
             ),
+            badge(
+                if self.git_status.branch.trim().is_empty() {
+                    "detached".to_string()
+                } else {
+                    self.git_status.branch.clone()
+                },
+                ColorToken::Muted,
+            ),
             ViewNode::Spacer,
-            small_button(
-                &format!("{scope}-diff-refresh"),
-                "刷新差异",
-                Some("refresh-cw"),
-            ),
-            small_button(&format!("{scope}-stage"), "暂存", Some("plus")),
-            small_button(&format!("{scope}-unstage"), "取消暂存", Some("minus")),
-            small_button(
-                &format!("{scope}-commit-open"),
-                "提交",
-                Some("git-commit-horizontal"),
-            ),
         ];
         if let Some(diff) = &self.diff {
             if diff.hunk_count > 0 {
@@ -202,14 +229,145 @@ impl AgentsView {
                 ));
             }
         }
-        vstack(vec![hstack_wrap(header), self.build_diff_body(scope)])
+        header.push(icon_button(
+            &format!("{scope}-diff-refresh"),
+            "refresh-cw",
+            "刷新差异",
+        ));
+        header.push(icon_button(
+            &format!("{scope}-stage"),
+            "plus",
+            "暂存全部改动",
+        ));
+        header.push(icon_button(
+            &format!("{scope}-unstage"),
+            "minus",
+            "取消暂存全部改动",
+        ));
+        header.push(icon_button(
+            &format!("{scope}-commit-open"),
+            "git-commit-horizontal",
+            "提交已暂存改动",
+        ));
+
+        vstack_fill(
+            Spacing::None,
+            vec![
+                boxed(
+                    &format!("{scope}-diff-header"),
+                    Spacing::Xs,
+                    hstack_gap(Spacing::Xs, header),
+                ),
+                boxed(
+                    &format!("{scope}-diff-files"),
+                    Spacing::Xs,
+                    self.build_diff_file_lists(scope),
+                ),
+                fill_box(Spacing::None, self.build_diff_body(scope)),
+            ],
+        )
+    }
+
+    /// 「已暂存 (N)」与「未暂存 / 未跟踪 (N)」两段；每行状态码 + 路径 + 行尾操作。
+    fn build_diff_file_lists(&self, scope: &str) -> ViewNode {
+        let staged = &self.git_status.staged;
+        let unstaged = &self.git_status.unstaged;
+        if staged.is_empty() && unstaged.is_empty() {
+            return muted_text("工作区没有改动");
+        }
+        let sections = vec![
+            self.build_diff_section(scope, "已暂存", staged, 0, true),
+            self.build_diff_section(scope, "未暂存 / 未跟踪", unstaged, staged.len(), false),
+        ];
+        ViewNode::Scroll {
+            fill: false,
+            child: Box::new(vstack_gap(Spacing::Xs, sections)),
+        }
+    }
+
+    fn build_diff_section(
+        &self,
+        scope: &str,
+        title: &str,
+        files: &[GitFileStatusVm],
+        open_offset: usize,
+        staged_side: bool,
+    ) -> ViewNode {
+        let mut rows = vec![hstack_gap(
+            Spacing::Xs,
+            vec![
+                text(format!("{title} ({})", files.len())),
+                ViewNode::Spacer,
+                // 全量暂存 / 取消暂存是工具条里的全局动作，这里只留段标题。
+            ],
+        )];
+        if files.is_empty() {
+            rows.push(muted_text("无"));
+        }
+        for (index, file) in files.iter().enumerate() {
+            let open_index = open_offset + index;
+            let path = if file.path.trim().is_empty() {
+                "（未命名）".to_string()
+            } else {
+                crate::text::truncate_chars(&file.path, 60)
+            };
+            let mut row = vec![
+                badge(file.status.clone(), diff_status_tone(&file.status)),
+                ViewNode::Button {
+                    id: indexed(GIT_FILE_OPEN_PREFIX, open_index),
+                    label: path,
+                    style: ButtonStyle::Ghost,
+                    disabled: false,
+                    icon: Some("file-diff".to_string()),
+                    tooltip: Some("在下方查看这个文件的差异".to_string()),
+                    loading: false,
+                    size: ControlSize::Sm,
+                },
+                ViewNode::Spacer,
+            ];
+            if staged_side {
+                row.push(icon_button(
+                    &indexed(GIT_FILE_UNSTAGE_PREFIX, index),
+                    "minus",
+                    "取消暂存这个文件",
+                ));
+            } else {
+                row.push(icon_button(
+                    &indexed(GIT_FILE_STAGE_PREFIX, index),
+                    "plus",
+                    "暂存这个文件",
+                ));
+                row.push(icon_button(
+                    &indexed(GIT_FILE_DISCARD_PREFIX, index),
+                    "trash",
+                    "丢弃这个文件的未暂存改动",
+                ));
+            }
+            rows.push(boxed(
+                &format!("{scope}-diff-file-{open_index}"),
+                Spacing::Xs,
+                hstack_gap(Spacing::Xs, row),
+            ));
+        }
+        boxed(
+            &format!(
+                "{scope}-diff-section-{}",
+                if open_offset == 0 {
+                    "staged"
+                } else {
+                    "unstaged"
+                }
+            ),
+            Spacing::Xs,
+            vstack_gap(Spacing::Xs, rows),
+        )
     }
 
     /// 差异面板主体（带 id 的容器）。
     pub(crate) fn build_diff_body(&self, scope: &str) -> ViewNode {
         let id = format!("{scope}-diff-pane");
         let body = match &self.diff {
-            None => empty("没有差异", "在「文件」页选中一个改动文件后点「刷新差异」"),
+            None => empty("没有差异", "在上面点一个改动文件查看差异"),
             Some(diff) if diff.diff.trim().is_empty() => {
                 empty("这个文件没有差异", "工作区已干净，或该文件还没产生改动")
             }
@@ -234,7 +392,17 @@ impl AgentsView {
                 vstack_gap(Spacing::Xs, children)
             }
         };
-        boxed(&id, Spacing::None, body)
+        boxed(&id, Spacing::None, scroll_fill(body))
+    }
+}
+
+/// 逐文件状态码的颜色：新增绿、删除红、修改黄、未跟踪灰。
+fn diff_status_tone(status: &str) -> ColorToken {
+    match status.trim() {
+        "A" | "??" | "?" => ColorToken::Success,
+        "D" => ColorToken::Danger,
+        "M" | "R" => ColorToken::Warning,
+        _ => ColorToken::Muted,
     }
 }
 

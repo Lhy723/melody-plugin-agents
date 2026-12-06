@@ -29,22 +29,39 @@ impl AgentsView {
     /// 文件页：过滤框 + 文件树。
     pub(crate) fn build_files_pane(&self) -> ViewNode {
         // 文件区也能把「当前文件」弹成独立窗（双屏对代码时，对话窗留在主屏）。
-        let mut header = vec![muted_text("文件"), ViewNode::Spacer];
+        let mut header = vec![
+            muted_text("文件"),
+            ViewNode::Spacer,
+            icon_button(RIGHT_FILE_NEW, "file-plus", "新建文件"),
+            icon_button(RIGHT_FILE_NEW_DIR, "folder-plus", "新建目录"),
+            icon_button(RIGHT_FILES_REFRESH, "refresh-cw", "重新扫描文件树"),
+        ];
         header.extend(self.window_controls_with(
             &WindowContent::Editor,
             (FILES_POPOUT, FILES_FLOAT, FILES_RECALL),
         ));
-        vstack(vec![
-            hstack(header),
-            ViewNode::Input {
-                id: RIGHT_FILE_FILTER.to_string(),
-                value: self.file_filter.clone(),
-                label: None,
-                placeholder: Some("过滤文件".to_string()),
-                secret: false,
-            },
-            self.build_files_body(),
-        ])
+        vstack_fill(
+            Spacing::None,
+            vec![
+                boxed(
+                    RIGHT_FILES_HEADER,
+                    Spacing::Xs,
+                    hstack_gap(Spacing::Xs, header),
+                ),
+                boxed(
+                    RIGHT_FILE_FILTER_ROW,
+                    Spacing::Xs,
+                    ViewNode::Input {
+                        id: RIGHT_FILE_FILTER.to_string(),
+                        value: self.file_filter.clone(),
+                        label: None,
+                        placeholder: Some("过滤文件".to_string()),
+                        secret: false,
+                    },
+                ),
+                fill_box(Spacing::None, self.build_files_body()),
+            ],
+        )
     }
 
     /// 文件面板主体（带 id 的容器）。
@@ -84,6 +101,9 @@ impl AgentsView {
         // 右键菜单挂在容器上：文件树节点本身不支持 `context_menu`，但容器可以。
         // 菜单项的动作按「当前选中的文件」解析（见 `on_context_menu`）。
         ViewNode::Box {
+            width: None,
+            max_height: None,
+            fill: true,
             id: Some(RIGHT_FILES_BODY.to_string()),
             padding: Spacing::None,
             radius: agents_protocol::RadiusToken::None,
@@ -93,25 +113,31 @@ impl AgentsView {
             clickable: false,
             accept_drops: true,
             context_menu: file_context_menu(self.file_selected.is_some()),
-            child: Box::new(body),
+            child: Box::new(scroll_fill(body)),
         }
     }
 
     /// 仓库页：议题 / 拉取请求 / 检查。
     pub(crate) fn build_repo_pane(&self) -> ViewNode {
-        vstack(vec![
-            hstack(vec![
-                ViewNode::Text {
-                    id: None,
-                    content: "仓库".to_string(),
-                    style: agents_protocol::TextStyle::default(),
-                },
-                ViewNode::Spacer,
-                small_button(REPO_REFRESH, "刷新", Some("refresh-cw")),
-                small_button(REPO_NEW_ISSUE, "新建议题", Some("plus")),
-            ]),
-            self.build_repo_body(),
-        ])
+        vstack_fill(
+            Spacing::None,
+            vec![
+                boxed(
+                    RIGHT_REPO_HEADER,
+                    Spacing::Xs,
+                    hstack_gap(
+                        Spacing::Xs,
+                        vec![
+                            muted_text("仓库"),
+                            ViewNode::Spacer,
+                            icon_button(REPO_REFRESH, "refresh-cw", "刷新分支与提交"),
+                            icon_button(REPO_NEW_ISSUE, "circle-plus", "新建议题"),
+                        ],
+                    ),
+                ),
+                fill_box(Spacing::None, self.build_repo_body()),
+            ],
+        )
     }
 
     /// 仓库面板主体（带 id 的容器）。

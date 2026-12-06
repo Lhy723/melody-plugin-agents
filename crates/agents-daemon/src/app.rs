@@ -3343,8 +3343,9 @@ mod tests {
         let (mut app, _rig, recorder) = app_with_active_session()?;
         app.handle(Msg::Host(agents_protocol::HostFrame::Dispatch {
             request_id: 7,
-            event: UiEvent::ButtonClick {
-                id: "sidebar-board".to_string(),
+            event: UiEvent::TabSelected {
+                id: "center-tabs".to_string(),
+                tab_id: "center-tab-board".to_string(),
             },
             settings: agents_protocol::SettingsValues::default(),
             window_id: None,
@@ -3356,7 +3357,10 @@ mod tests {
             recorder.text()
         );
         let rendered = serde_json::to_string(&app.render())?;
-        assert!(rendered.contains("board-load"), "应当切到看板：{rendered}");
+        assert!(
+            rendered.contains("board-column-todo"),
+            "应当切到看板：{rendered}"
+        );
         Ok(())
     }
 

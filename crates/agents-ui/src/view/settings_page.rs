@@ -15,6 +15,9 @@ impl AgentsView {
     /// 独立设置页。
     pub(crate) fn build_settings_page(&self) -> ViewNode {
         ViewNode::Page {
+            fill_viewport: true,
+            padding: None,
+            sidebar_width: None,
             shortcuts: Vec::new(),
             sidebar: None,
             drop_target: None,
@@ -149,6 +152,8 @@ impl AgentsView {
                     .unwrap_or_default()
                     .to_string();
                 ViewNode::Select {
+                    compact: false,
+                    prefix: None,
                     id: node_id.to_string(),
                     label: Some(spec.label.clone()),
                     placeholder: None,
