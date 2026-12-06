@@ -1,12 +1,12 @@
-# 03. 宿主通信与原生组件契约真源（对齐 `melody-alpha` `d4b0ce2` · 旁路协议 v2）
+# 03. 宿主通信与原生组件契约真源（对齐 `melody-alpha` 协议 `d4b0ce2` · 宿主 `461e643` · 旁路协议 v2）
 
-`melody-alpha` 的插件系统升级（旁路协议 **v2**，含 PR #1 自由度升级 + PR #2 文件拖放与多窗口/独立浮窗，协议 crate `melody-plugin-api` 提交至 `main` `d4b0ce2`）**已全部落地**，`melody-plugin-agents` 已通过 `Cargo.lock` 固定对齐该提交；宿主侧交互与运行时行为已同步对齐至 `melody-alpha` PR #4（`461e643`）。
+`melody-alpha` 的插件系统升级（旁路协议 **v2**，含 PR #1 自由度升级 + PR #2 文件拖放与多窗口/独立浮窗）**已全部落地**，`melody-plugin-agents` 的 `Cargo.lock` 当前仍 pin `melody-plugin-api` 于 `d4b0ce2`（`d4b0ce2..461e643` 间协议 crate 零改动），宿主运行时与交互行为已同步对齐至 `melody-alpha#4`（`461e643`）。
 
 本文档直接从以下真实源码核对，作为插件开发与维护的唯一接口真源：
 
 - 宿主协议底座：`melody-alpha/crates/melody-plugin-api/src/`（`lib.rs`、`manifest.rs`、`permission.rs`、`view.rs`、`event.rs`、`patch.rs`、`window.rs`）
 - 宿主旁路后端：`melody-alpha/crates/melody-plugin-host/src/`（`backend.rs`、`sidecar_backend.rs`）
-- 宿主插件运行时、子窗口管理与原生 Widget 槽：`melody-alpha/crates/melody-app/src/plugins/`（`manager.rs`、`pages.rs`、`window_manager.rs`、`widgets/`）
+- 宿主插件运行时、渲染与子窗口管理：`melody-alpha/crates/melody-app/src/plugins/`（`manager.rs`、`pages.rs`、`renderer.rs`、`window_manager.rs`、`widgets/`）与 `melody-alpha/crates/melody-app/src/shell/mod.rs`
 - 本插件协议真源：`crates/agents-protocol/src/`（`lib.rs`、`frame.rs`、`pane.rs`、`bridge.rs`、`error.rs`）
 
 ---
@@ -139,15 +139,16 @@ input_schema = { type = "object", properties = { workspace_id = { type = "string
 | `fault` | **v2** | 插件自认故障 | `message: String`（宿主计入熔断阈值） |
 | `log` | v1+ | 结构化日志 | `level`（`error`/`warn`/`info`/`debug`/`trace`）, `message` |
 
-- **`pick_path` 进程级单面板并发锁与冲突回填**（`melody-app/src/plugins/pages.rs`）：
-  - 宿主对原生文件/目录选择器使用进程级单面板互斥锁（`PathPickGuard`，插件 `pick_path` 与宿主设置页路径选择器共用），并在打开系统选择器前将应用窗口置前（`cx.activate(true)`），避免面板被主窗口遮挡导致看似无响应；
-  - 若已有系统选择器处于打开状态，新的 `pick_path` 不会叠加第二个面板，而是立即收到 `host_action_result`（`ok: false`，`error: "已有系统文件选择面板打开，请先完成或取消它"`）；待在途面板完成或取消后，互斥锁随守卫释放自动解除。
+- **`pick_path` 进程级单面板并发锁与冲突回填**（`melody-alpha/crates/melody-app/src/plugins/pages.rs`）：
+  - 宿主对原生文件/目录选择器使用**跨插件进程内全局**互斥锁（静态锁 `PATH_PICK_IN_FLIGHT` + RAII 守卫 `PathPickGuard`）：同一时刻整个宿主进程只允许打开一个系统选择器，A 插件的 `pick_path` 会同时阻塞 B 插件的 `pick_path` 与宿主设置页路径选择器；打开系统面板前宿主调用 `cx.activate(true)` 将应用窗口置前，避免面板被主窗口遮挡导致看似无响应；
+  - 若已有系统选择器处于打开状态，新的 `pick_path` 不会叠加第二个面板，而是立即收到 `host_action_result`（`ok: false`，`error: "已有系统文件选择面板打开，请先完成或取消它"`）；待在途面板完成或取消后，互斥锁随守卫释放自动解除；
+  - **插件侧处理建议**：收到 `host_action_result` 且 `ok == false` 时应读取或向用户透出 `error` 字段，不要把所有 `!ok` 一概当作用户主动取消（例如统一提示「未选择路径」），避免将锁冲突误报为取消操作。
 
 ---
 
 ## 三、`ViewPatchOp` 增量补丁与视图推流校验契约
 
-- 源码真源：`melody-plugin-api/src/patch.rs`、`melody-plugin-host/src/sidecar_backend.rs`、`melody-app/src/plugins/manager.rs`、`pages.rs`
+- 源码真源：`melody-alpha/crates/melody-plugin-api/src/patch.rs`、`melody-alpha/crates/melody-plugin-host/src/sidecar_backend.rs`、`melody-alpha/crates/melody-app/src/plugins/manager.rs`、`melody-alpha/crates/melody-app/src/plugins/pages.rs`
 - 原子性：`apply_patches` 在克隆树上顺序应用全部操作，末尾再跑整树 `ViewNode::validate()`；任意一步失败时原树保持不变。
 - 标签：`#[serde(tag = "op", rename_all = "snake_case")]`
   - `replace_node { id, node }`（可替换根节点）
@@ -158,7 +159,8 @@ input_schema = { type = "object", properties = { workspace_id = { type = "string
 - 可定位节点：除所有必填 `id` 的交互/高阶节点（含 `CodeEditor`、`Presence`）外，`Box`、`Split`、`Text`、`Image` 提供可选 `id: Some(...)` 后均可被补丁直接定位（例如本插件流式助手气泡通过 `Text.id = "msg-stream-<stem>"` 定点更新）。
 - **视图推流校验或应用失败时的非破坏提示**：
   - 当 Sidecar 主动推送的 `view_replaced` 未通过 `ViewNode::validate()`（传输层作为 `PluginPush::ViewRejected` 上报或管理层校验失败），或 `view_patched` 应用失败时，宿主仍保持插件为 `Running` 状态（**不计入故障熔断**，也不会替换为故障占位页），并保留上一次有效视图；
-  - 同时，宿主会在插件页面顶部展示非破坏性警告条（`Alert::warning`，id 为 `plugin-view-warning`）并附带具体的校验或补丁失败原因，避免界面停留在旧视图上看似静默无响应；
+  - **单向内部消化（无回传帧）**：校验或补丁失败的拒绝**只在宿主内部消化，不会向插件回传任何帧**；插件侧无法感知当次推流被丢弃，只能依靠宿主页头提示定位并等待下一次有效推流恢复；
+  - **页头非破坏警告条与固定文案**：宿主会在插件页面顶部展示非破坏性警告条（`Alert::warning`，id 为 `plugin-view-warning`），固定文案前缀为 `「插件推来的视图未通过校验，正在显示上一次有效视图：{reason}」`（`view_patched` 应用失败同样走这一固定前缀），避免界面停留在旧视图上看似静默无响应；
   - 当下一次有效的 `view_replaced` 或 `view_patched` 到达并成功应用后，该警告条自动清除。
 
 ---
@@ -223,6 +225,19 @@ input_schema = { type = "object", properties = { workspace_id = { type = "string
 | `terminal` | `{"pane_id": "melody.agents:<local>", "title"?: String, "cols"?: u16, "rows"?: u16}` | 输出走 `terminal_output` 帧；输入/缩放走 `terminal_input` / `terminal_resize` 帧 |
 
 > **关键防踩坑提示**：`terminal` 槽的 `props.pane_id` **必须**包含插件前缀（`"melody.agents:<local>"`），而 Sidecar 发出的 `terminal_output` 与收到的 `terminal_input` / `terminal_resize` 帧里的 `pane_id` 是**局部名 `<local>`**（由宿主 `sidecar_backend.rs` 自动加/剥前缀；对应工具函数见 `crates/agents-protocol/src/pane.rs`）。
+
+### 4.5 `Modal` 单弹窗与 `Esc` 兜底运行时契约（PR #4）
+
+- 源码真源：`melody-alpha/crates/melody-app/src/plugins/renderer.rs`（`topmost_open_modal`、`pin_topmost_modal`）、`melody-alpha/crates/melody-app/src/plugins/pages.rs`、`melody-alpha/crates/melody-app/src/shell/mod.rs`（`on_rail_menu_key_down`、`close_topmost_plugin_modal`）
+- **同帧单弹窗选择与渲染约束**：
+  - 宿主在渲染前调用 `pin_topmost_modal` 对整棵 `ViewNode` 树（跨 `Page.sidebar` 与 `Page.content`）选出唯一顶层弹窗，同一帧仅渲染 **DFS 最后一个可见且 `open: true` 的 `Modal`**，压制其余同帧 `open` 弹窗以防遮罩叠加；
+  - DFS 先遍历 `Page.sidebar` 再遍历 `Page.content`，因此 `Page.content` 内的打开弹窗优先于 `Page.sidebar`；
+  - 嵌套 `open: true` 的 `Modal` 停在最外层（不继续下钻内层 `Modal`，避免压制父弹窗导致整片空白）；
+  - 仅下钻可见子树：关闭的父弹窗（`open: false`）、不可见的 `Presence`（`visible: false`）与收起的 `Accordion` 条目（`expanded: false`）内的弹窗均不参与选择。
+- **壳层 `Esc` 兜底关闭顺序**（捕获阶段原始按键事件）：
+  1. 若侧栏 `...` 菜单处于展开状态，优先关闭菜单（插件弹窗保持）；
+  2. 若命令面板当前可见，壳层不介入（交由命令面板自行处理 `Esc`）；
+  3. 否则若当前路由在插件页且 `topmost_open_modal` 命中打开的 `Modal`，宿主向该最顶层 `Modal` 派发 `UiEvent::ModalClosed { id }` 并调用 `stop_propagation`（阻止底层输入框等控件同时收到本次 `Esc`）。
 
 ---
 
