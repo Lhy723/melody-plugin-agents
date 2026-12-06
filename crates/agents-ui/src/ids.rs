@@ -39,7 +39,6 @@ pub(crate) const SIDEBAR_SESSION_TREE: &str = "sidebar-session-tree";
 /// 侧栏：今日用量卡片。
 pub(crate) const SIDEBAR_USAGE: &str = "sidebar-usage";
 /// 侧栏：看板与待办入口。
-pub(crate) const SIDEBAR_BOARD: &str = "sidebar-board";
 /// 侧栏：重置布局（分栏比例 / 动态标签 / 持久化标签一起回到默认）。
 pub(crate) const SIDEBAR_RESET_LAYOUT: &str = "sidebar-reset-layout";
 

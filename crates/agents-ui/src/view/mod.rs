@@ -497,6 +497,8 @@ enum DeleteTarget {
     },
     /// 删除工作区里的文件或目录（相对路径）。
     File(String),
+    /// 丢弃待办 worktree 里的全部改动（不可逆）。
+    Todo(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -878,8 +880,6 @@ pub struct AgentsView {
     delegation_cards_open: bool,
     /// 左侧会话树上被置顶的会话（纯前端排序 / 角标，不改后端数据）。
     pinned_sessions: BTreeSet<String>,
-    /// 工作区 id → 树节点 id（树行操作要反查）。
-    workspace_nodes: BTreeMap<String, String>,
 
     // —— 终端 ——
     /// 用户是否把终端抽屉折叠成贴底单行（PTY 与缓冲都保留）。
@@ -1152,7 +1152,6 @@ impl AgentsView {
             conv_tags_open: true,
             delegation_cards_open: true,
             pinned_sessions: BTreeSet::new(),
-            workspace_nodes: BTreeMap::new(),
 
             terminal_collapsed: false,
             terminals: Vec::new(),
@@ -2349,10 +2348,6 @@ impl AgentsView {
                     }
                 }
             }
-            SIDEBAR_BOARD => {
-                self.center_tab = CenterTab::Board;
-                self.center_active_dynamic = None;
-            }
             SIDEBAR_RESET_LAYOUT => {
                 self.reset_layout();
                 effects.push(Effect::ResetLayout);
@@ -2668,6 +2663,7 @@ impl AgentsView {
                             root: String::new(),
                             path,
                         }),
+                        DeleteTarget::Todo(id) => effects.push(Effect::DiscardTodo { id }),
                     }
                 }
             }
@@ -3549,7 +3545,18 @@ impl AgentsView {
         }
         if let Some(rest) = id.strip_prefix(BOARD_TODO_DISCARD_PREFIX) {
             if let Some(todo_id) = self.todo_id_at(rest) {
-                effects.push(Effect::DiscardTodo { id: todo_id });
+                if self.begin_modal() {
+                    let label = self
+                        .todos
+                        .iter()
+                        .find(|todo| todo.id == todo_id)
+                        .map(|todo| format!("丢弃「{}」的改动", todo.title))
+                        .unwrap_or_else(|| format!("丢弃待办 {todo_id} 的改动"));
+                    self.confirm_delete = Some(DeleteConfirm {
+                        label,
+                        target: DeleteTarget::Todo(todo_id),
+                    });
+                }
             }
             return;
         }
@@ -4360,15 +4367,8 @@ impl AgentsView {
         }
     }
 
-    /// 工作区 id ↔ 树节点 id 反查（缓存缺失时按与构建相同的规则重算）。
+    /// 工作区 id ↔ 树节点 id 反查（与构建用同一套 `unique_id` 规则重算）。
     fn workspace_for_node(&self, node_id: &str) -> Option<String> {
-        if let Some((id, _)) = self
-            .workspace_nodes
-            .iter()
-            .find(|(_, node)| node.as_str() == node_id)
-        {
-            return Some(id.clone());
-        }
         let mut used = BTreeSet::new();
         self.workspaces
             .iter()
@@ -4441,7 +4441,9 @@ impl AgentsView {
                         self.begin_file_op(FileOpKind::Rename, &path);
                     }
                     TREE_ACTION_FILE_DELETE => {
-                        self.begin_modal();
+                        if !self.begin_modal() {
+                            return;
+                        }
                         self.confirm_delete = Some(DeleteConfirm {
                             label: format!("删除 {}", file_name(&path)),
                             target: DeleteTarget::File(path),
@@ -4818,6 +4820,7 @@ impl AgentsView {
                 self.full_render_required.set(true);
             }
             ViewUpdate::SessionRemoved { id } => {
+                self.pinned_sessions.remove(&id);
                 self.sessions.retain(|session| session.id != id);
                 self.messages.remove(&id);
                 self.messages_has_more.remove(&id);
@@ -5270,6 +5273,13 @@ impl AgentsView {
                     runs.truncate(MAX_AUTOMATION_RUNS);
                 }
                 self.automation_history.insert(automation_id, runs);
+                if self.was_rendered(AUTOMATIONS_DETAIL) {
+                    let detail = self.build_automation_detail();
+                    ops.push(ViewPatchOp::ReplaceNode {
+                        id: AUTOMATIONS_DETAIL.to_string(),
+                        node: detail,
+                    });
+                }
                 if self.was_rendered(MODAL_AUTOMATION_HISTORY) {
                     let modal = self.build_automation_history_modal();
                     ops.push(ViewPatchOp::ReplaceNode {

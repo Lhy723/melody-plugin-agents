@@ -1065,11 +1065,15 @@ fn a_todo_that_is_not_in_review_cannot_be_merged() {
 }
 
 #[test]
-fn discarding_a_todo_emits_discard_todo() {
+fn discarding_a_todo_requires_confirmation_then_emits_discard_todo() {
     let mut view = fixture();
     open_tab(&mut view, "center-tabs", "center-tab-board");
     rendered(&view);
-    let effects = view.handle(click("board-todo-discard-0"));
+    // 丢弃会强删 worktree 与分支，先弹二次确认，不再点一下就执行。
+    assert!(view.handle(click("board-todo-discard-0")).is_empty());
+    let tree = rendered(&view);
+    assert!(find(&tree, "modal-confirm-delete").is_some());
+    let effects = view.handle(click("confirm-delete-ok"));
     assert_eq!(
         effects,
         vec![Effect::DiscardTodo {

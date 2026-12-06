@@ -199,7 +199,7 @@ impl AgentsView {
         }
     }
 
-    fn build_automation_detail(&self) -> ViewNode {
+    pub(crate) fn build_automation_detail(&self) -> ViewNode {
         let Some(automation) = self.automations.iter().find(|automation| {
             Some(automation.id.as_str()) == self.selected_automation_id().as_deref()
         }) else {

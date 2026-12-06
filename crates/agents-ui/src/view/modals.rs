@@ -111,6 +111,10 @@ impl AgentsView {
                 "删除文件",
                 "文件或目录会被删除，无法从回收站恢复；未提交的改动也会一起消失。",
             ),
+            DeleteTarget::Todo(_) => (
+                "丢弃改动",
+                "该待办 worktree 里的未提交改动会被永久丢弃，worktree 与分支也会删除，无法找回。",
+            ),
         };
         let children = vec![
             alert(

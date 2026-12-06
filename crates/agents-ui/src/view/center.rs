@@ -8,6 +8,11 @@ use agents_protocol::{ButtonStyle, ColorToken, ControlSize, Spacing, ViewNode};
 
 use super::*;
 
+/// 每组差异列表的展示上限；超出部分在组尾给出提示。
+const MAX_DIFF_FILES: usize = 100;
+/// 差异文件列表的最大高度，避免大改动把下方 diff 区挤没。
+const DIFF_FILES_MAX_HEIGHT: f32 = 240.0;
+
 impl AgentsView {
     /// 代码页：路径条 + 保存/预览 + 编辑器（或只读 code-view）。
     ///
@@ -178,25 +183,11 @@ impl AgentsView {
         boxed(&id, Spacing::None, body)
     }
 
-    /// 路径面包屑：每一段一个节点，截至打开的文件名。
+    /// 路径条：只读纯文本。宿主面包屑的中间段是响应按钮，这里没有目录跳转
+    /// 语义，渲染成按钮只会给人「点了没反应」的错觉。
     fn build_path_breadcrumb(&self, scope: &str, path: &str) -> ViewNode {
-        let mut items = Vec::new();
-        for (index, segment) in path.split('/').filter(|part| !part.is_empty()).enumerate() {
-            items.push(agents_protocol::host_api::BreadcrumbItem {
-                id: format!("{scope}-crumb-{index}"),
-                label: crate::text::truncate_chars(segment, 32),
-            });
-        }
-        if items.is_empty() {
-            items.push(agents_protocol::host_api::BreadcrumbItem {
-                id: format!("{scope}-crumb-0"),
-                label: "未打开文件".to_string(),
-            });
-        }
-        ViewNode::Breadcrumb {
-            id: format!("{scope}-path"),
-            items,
-        }
+        let _ = scope;
+        muted_text(crate::text::truncate_chars(path, 80))
     }
 
     /// 差异页：紧凑工具条 + 「已暂存 / 未暂存」两区文件列表 + 选中文件差异。
@@ -258,11 +249,21 @@ impl AgentsView {
                     Spacing::Xs,
                     hstack_gap(Spacing::Xs, header),
                 ),
-                boxed(
-                    &format!("{scope}-diff-files"),
-                    Spacing::Xs,
-                    self.build_diff_file_lists(scope),
-                ),
+                ViewNode::Box {
+                    width: None,
+                    max_height: Some(DIFF_FILES_MAX_HEIGHT),
+                    fill: false,
+                    context_menu: Vec::new(),
+                    id: Some(format!("{scope}-diff-files")),
+                    padding: Spacing::Xs,
+                    radius: agents_protocol::RadiusToken::None,
+                    background: None,
+                    border: None,
+                    max_width: None,
+                    clickable: false,
+                    accept_drops: false,
+                    child: Box::new(self.build_diff_file_lists(scope)),
+                },
                 fill_box(Spacing::None, self.build_diff_body(scope)),
             ],
         )
@@ -304,7 +305,7 @@ impl AgentsView {
         if files.is_empty() {
             rows.push(muted_text("无"));
         }
-        for (index, file) in files.iter().enumerate() {
+        for (index, file) in files.iter().take(MAX_DIFF_FILES).enumerate() {
             let open_index = open_offset + index;
             let path = if file.path.trim().is_empty() {
                 "（未命名）".to_string()
@@ -348,6 +349,12 @@ impl AgentsView {
                 Spacing::Xs,
                 hstack_gap(Spacing::Xs, row),
             ));
+        }
+        if files.len() > MAX_DIFF_FILES {
+            rows.push(muted_text(format!(
+                "另有 {} 个未展示",
+                files.len() - MAX_DIFF_FILES
+            )));
         }
         boxed(
             &format!(

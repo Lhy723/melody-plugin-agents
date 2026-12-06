@@ -151,20 +151,15 @@ impl AgentsView {
             .sessions
             .iter()
             .filter(|session| {
+                // 多选标签取交集：选中「前端 + 重构」时没有会话同时命中，
+                // 空树仍然保留工作区分组，用户可继续在行尾 + 新建会话。
                 self.tag_selected.is_empty()
-                    || session
-                        .tags
+                    || self
+                        .tag_selected
                         .iter()
-                        .any(|tag| self.tag_selected.contains(tag))
+                        .all(|tag| session.tags.contains(tag))
             })
             .collect();
-
-        if visible.is_empty() {
-            return empty(
-                "暂无会话",
-                "当前标签下没有匹配的会话，换一个标签或从工作区行尾新建会话",
-            );
-        }
 
         let mut used: BTreeSet<String> = self.session_node_ids.clone();
         let mut groups: Vec<TreeNode> = Vec::new();
@@ -180,11 +175,7 @@ impl AgentsView {
                 .iter()
                 .map(|session| self.build_session_tree_node(session, &mut used))
                 .collect();
-            let group_id = self
-                .workspace_nodes
-                .get(&workspace.id)
-                .cloned()
-                .unwrap_or_else(|| unique_id(SIDEBAR_GROUP_PREFIX, &workspace.id, &mut used));
+            let group_id = unique_id(SIDEBAR_GROUP_PREFIX, &workspace.id, &mut used);
             // 分组默认展开：会话树是侧栏的主要信息，收起来等于把它藏了。
             let expanded = self.tree_expanded.get(&group_id).copied().unwrap_or(true);
             let mut node = tree_node(
@@ -240,15 +231,28 @@ impl AgentsView {
             ));
         }
 
+        // 筛选可能把当前会话藏起来；`Tree.selected` 指向不存在的节点会被宿主
+        // 整树拒收，因此只有选中项仍在可见树里时才带上它。
         let selected = self
             .active_session
             .as_ref()
+            .filter(|id| visible.iter().any(|session| &session.id == *id))
             .and_then(|id| self.session_nodes.get(id))
             .cloned();
-        ViewNode::Tree {
+        let tree = ViewNode::Tree {
             id: SIDEBAR_SESSION_TREE.to_string(),
             nodes: groups,
             selected,
+        };
+        if visible.is_empty() {
+            let hint = if self.sessions.is_empty() {
+                "暂无会话：点工作区行尾的 + 新建会话"
+            } else {
+                "无匹配会话：换一个标签，或点工作区行尾的 + 新建会话"
+            };
+            vstack_gap(Spacing::Xs, vec![tree, muted_text(hint)])
+        } else {
+            tree
         }
     }
 
@@ -300,7 +304,7 @@ impl AgentsView {
                 },
                 false,
             ),
-            menu_item(CTX_DELETE_SESSION, "删除会话", false),
+            menu_item(CTX_DELETE_SESSION, "关闭会话", false),
         ];
         node
     }
@@ -366,18 +370,14 @@ impl AgentsView {
     }
 }
 
-/// 会话在树上的标题：状态改用 `badge` 表达，文案只放标题与导入标记。
+/// 会话在树上的标题：导入态交给 badge，标题独占整行宽度。
 fn session_tree_label(session: &SessionVm) -> String {
     let title = if session.title.trim().is_empty() {
         "新会话"
     } else {
         session.title.as_str()
     };
-    if session.imported {
-        format!("{} · 历史", crate::text::truncate_chars(title, 32))
-    } else {
-        crate::text::truncate_chars(title, 40)
-    }
+    crate::text::truncate_chars(title, 40)
 }
 
 /// 会话状态角标：运行态优先，其次置顶 / 历史。
@@ -388,11 +388,9 @@ fn session_badge(session: &SessionVm, pinned: bool) -> Option<String> {
         SessionStatus::Error => Some("出错".to_string()),
         SessionStatus::Idle if pinned => Some("置顶".to_string()),
         SessionStatus::Idle if session.imported && !session.history_alive => {
-            Some("历史回放 · 源已失效 · 续接将用历史种子".to_string())
+            Some("历史 · 源失效".to_string())
         }
-        SessionStatus::Idle if session.imported => {
-            Some("历史回放 · 源可用 · 可原地续接".to_string())
-        }
+        SessionStatus::Idle if session.imported => Some("历史 · 源可用".to_string()),
         SessionStatus::Idle => None,
     }
 }
