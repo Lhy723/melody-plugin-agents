@@ -1,10 +1,11 @@
 # 08. 交付状态与验收说明（melody.agents 0.1.0）
 
-> 基线：`460f77d`（`origin/main`，已合入 PR #1 与 PR #2），版本 `0.1.0`，宿主协议依赖 `melody-plugin-api` 对齐 `Lhy723/melody-alpha` `main`（`d4b0ce2`）。
+> 基线：`2ee83f8`（`origin/main`，已合入 PR #1、PR #2、PR #3 与 PR #4），版本 `0.1.0`，宿主协议依赖 `melody-plugin-api` 对齐 `Lhy723/melody-alpha` `main`（`d4b0ce2`）。
 >
-> Wave 2 已全部合入 `main`：
+> Wave 2 与首轮实机 GUI 修复已合入 `main`：
 > - **PR #1（`4af81ed`）**：委托持久化与对话流进度卡、能力总线 `[[exports]]`、远程 MCP（`http`/`sse`）注入、Cron 离线漏跑检测与逐条补跑、Token 四维筛选与分页、导入历史原地续接、本地 HTTP Bearer token 认证与 Docker headless 部署、Office 新建与基础编辑；
-> - **PR #2（`460f77d`）**：宿主文件拖放附件 / 页面级拖放边界校验与多窗口独立浮窗（会话 / 文件编辑器 / 终端）。
+> - **PR #2（`460f77d`）**：宿主文件拖放附件 / 页面级拖放边界校验与多窗口独立浮窗（会话 / 文件编辑器 / 终端）；
+> - **PR #4（`2ee83f8`）**：首轮真实宿主 GUI 排查与修复——事件统一置脏立即整树推流、消息窗口线性批量裁剪、选目录授权直切/创建工作区、单弹窗互斥、可关闭去重横幅（上限 2 条）、Composer 去重与取消、无终端自动折叠为单行、Lucide 图标对齐与主区 7 项中心标签收敛。
 >
 > 判定口径（三档）：
 > - **可用（关键行为 PASS）**：docs/07 该域核心用户路径可达，且有真实断言测试；
@@ -35,33 +36,34 @@
 
 ## 二、交付数字
 
-### 2.1 测试（`cargo test --workspace`，基线 `main` `460f77d` 实测）
+### 2.1 测试（`cargo test --workspace`，基线 `main` `2ee83f8` 实测）
 
 | crate | passed | 备注 |
 | :--- | ---: | :--- |
 | agents-acp | 116 | 另 1 条 `lib.rs` doc-test 标 `ignore` |
 | agents-cli | 48 | — |
-| agents-daemon | 260 | 含子窗口与能力总线端到端用例 |
+| agents-daemon | 263 | 含子窗口、能力总线端到端及 PR #4 推流/裁剪/切工作区用例 |
 | agents-db | 76 | 75 单元/集成 + 1 doc-test |
 | agents-git | 119 | 另 1 条 `lib.rs` doc-test 标 `ignore` |
 | agents-mcp | 57 | — |
 | agents-protocol | 39 | 另 1 条 `lib.rs` doc-test 标 `ignore` |
 | agents-runtime | 171 | — |
-| agents-ui | 267 | 另 1 条 `lib.rs` doc-test 标 `ignore` |
-| **合计** | **1153 passed / 0 failed / 4 ignored** | 单元与集成 **1152 passed / 0 failed / 0 ignored** |
+| agents-ui | 277 | 含 `gui_interactions.rs` 回归用例；另 1 条 `lib.rs` doc-test 标 `ignore` |
+| **合计** | **1166 passed / 0 failed / 4 ignored** | 单元与集成 **1165 passed / 0 failed / 0 ignored** |
 
 增量明细：
 - **PR #1（Wave 2 核心能力）**：较上版 1063 增加 69 → 1132（`delegations` 表与仓储、`[[exports]]` 能力总线、远程 MCP 序列化、Cron 漏跑检测、Token 四维筛选与分页、导入原地续接、Bearer 认证、Office 写入）；
-- **PR #2（文件拖放与多窗口/独立浮窗）**：较 1132 再增 21 → **1153**（`agents-protocol` +2 子窗口/拖放帧校验、`agents-ui` +9 拖放路径边界/页面级与输入框拖放/多窗口状态机、`agents-daemon` +10 子窗口注册表与 `open_window`/`update_window`/`close_window`/`WindowClosed` 端到端回路）。
+- **PR #2（文件拖放与多窗口/独立浮窗）**：较 1132 再增 21 → 1153（`agents-protocol` +2 子窗口/拖放帧校验、`agents-ui` +9 拖放路径边界/页面级与输入框拖放/多窗口状态机、`agents-daemon` +10 子窗口注册表与 `open_window`/`update_window`/`close_window`/`WindowClosed` 端到端回路）；
+- **PR #4（首轮实机 GUI 交互与布局修复）**：较 1153 再增 13 → **1166**（`agents-ui` +10：`crates/agents-ui/tests/gui_interactions.rs` 覆盖本地事件置脏重绘、单弹窗互斥与关闭重绘、设置弹窗去重关闭按钮、通知去重/上限 2 条/可关闭、错误单次展示、Composer 去重与无会话隐藏标签行、终端区折叠与展开、Select 选中值合法性、主区 7 项中心标签收敛及标准 Lucide 图标名校验；`agents-daemon` +3：`app.rs` 覆盖本地 UI 事件立即推流、消息窗口线性批量裁剪 `proportional_keep` 与选目录授权后直切已有工作区）。
 
-### 2.2 四条门禁（基线 `main` `460f77d` 实测）
+### 2.2 四条门禁（基线 `main` `2ee83f8` 实测）
 
 | 命令 | 结果 |
 | :--- | :--- |
 | `cargo fmt --all --check` | 退出码 0，全绿 |
 | `cargo clippy --workspace --all-targets -- -D warnings` | 退出码 0，0 warning |
-| `cargo test --workspace` | 退出码 0，1153 passed / 0 failed / 4 ignored（单元与集成 1152/0/0） |
-| `./scripts/package.sh` | PR #1 / PR #2 合入后尚未重打包（发版前需重新打包并由 `release.yml` 构建双平台包） |
+| `cargo test --workspace` | 退出码 0，1166 passed / 0 failed / 4 ignored（单元与集成 1165/0/0） |
+| `./scripts/package.sh` | PR #1 / PR #2 / PR #4 合入后尚未重打包（发版前需重打最新 zip 并由 `release.yml` 构建双平台包） |
 
 ### 2.3 仓库与提交里程碑
 
@@ -71,12 +73,14 @@
 | Stage 2 基线 | `93f3eb6`（宿主 v2 协议对接完成） |
 | Wave 2 PR #1 | `4af81ed`（`Merge pull request #1 from Lhy723/feat/wave2-core-capabilities`） |
 | Wave 2 PR #2 | `460f77d`（`Merge pull request #2 from Lhy723/feat/wave2-drop-and-multiwindow`，`melody-plugin-api` 切回 `melody-alpha` `main` `d4b0ce2`） |
+| 文档同步 PR #3 | `990d5ca`（`Merge pull request #3 from Lhy723/docs/wave2-docs-sync`） |
+| GUI 修复 PR #4 | `2ee83f8`（`Merge pull request #4 from Lhy723/fix/gui-interactions-and-polish`，提交 `27b9b7e`） |
 | CI 状态 | `.github/workflows/ci.yml` 已启用（`macos-26` + `windows-latest` 双平台跑 fmt / clippy / test；纯文档改动命中 `paths-ignore`） |
 | 发布状态 | **未打 tag、未发 Release** |
 
 ## 三、产物（上一打包基线参考）
 
-> 注意：下表为 PR #1 / PR #2 合入前的 macOS arm64 打包基线数据；当前 `plugin.toml` 已新增 4 个 `[[exports]]`（7,275 B），PR #1 / PR #2 后尚未重跑 `./scripts/package.sh`，正式发版前需重新打包并刷新包体与 SHA-256。
+> 注意：下表为 PR #1 / PR #2 / PR #4 合入前的 macOS arm64 打包基线数据；当前 `plugin.toml` 已新增 4 个 `[[exports]]`（7,275 B），主区中心标签已于 PR #4 收敛为 7 项，尚未重跑 `./scripts/package.sh`，正式发版前需重打最新 zip、刷新包体与 SHA-256 并重新执行验收。
 
 | 项 | 值（上一打包基线） |
 | :--- | :--- |
@@ -126,7 +130,7 @@
 
 ## 五、18 域状态
 
-按 docs/07 域顺序。判定为**关键行为口径**；PASS 域仍有少量 docs/07 条目未满足，所以严格口径仍是 0 PASS。以下逐条对照 `origin/main`（`460f77d`）真实源码核对更新。可用 13 个为：富结构化对话（2）、委托（4）、Git（6）、终端（7）、布局（8）、待办（10）、Automations（11）、仓库（12）、看板（13）、MCP（14）、Token（15）、Office（16）、Browser（17）。
+按 docs/07 域顺序。判定为**关键行为口径**；PASS 域仍有少量 docs/07 条目未满足，所以严格口径仍是 0 PASS。以下逐条对照 `origin/main`（`2ee83f8`）真实源码核对更新。可用 13 个为：富结构化对话（2）、委托（4）、Git（6）、终端（7）、布局（8）、待办（10）、Automations（11）、仓库（12）、看板（13）、MCP（14）、Token（15）、Office（16）、Browser（17）。
 
 | # | 域 | 判定 | 当前现状与仍缺项（按真实源码核对） |
 | :-: | :--- | :--- | :--- |
@@ -137,7 +141,7 @@
 | 5 | 代码编辑器/文件标签 | 部分 | 已接入宿主 `CodeEditor`（编辑上限 256 KiB，`>256 KiB` 截断只读、`>8 MiB` 拒绝打开）、动态可关闭 Tab 与独立窗口/浮窗弹出；仍缺大文件行分页；关闭标签后中心面板仍显示内容但保存被拒（保守取向）；脏标记由 UI 本地维护 |
 | 6 | Git/Worktree/冲突 | **可用** | 最近 20 条提交历史、删除 Worktree/分支二次确认与冲突写回均已落地；仍缺交互式 rebase/cherry-pick 与行级 hunk 暂存 |
 | 7 | 集成终端 | **可用** | 已支持 `cmd+k` 快捷键（`Page.shortcuts`）与工具条清屏按钮，以及独立窗口/浮窗弹出；Windows ConPTY 回显与 `close` 句柄问题未打通（终端用例仅 Unix 运行） |
-| 8 | 多栏分屏/布局 | **可用** | 已有「重置布局」（含 `cmd+shift+r` 快捷键）与独立原生子窗口/置顶浮窗（会话 / 文件编辑器 / 终端）；仍缺窄窗自适应、抽屉/终端折叠按钮 |
+| 8 | 多栏分屏/布局 | **可用** | 已有「重置布局」（含 `cmd+shift+r` 快捷键）、独立原生子窗口/置顶浮窗（会话 / 文件编辑器 / 终端）以及「无终端或关闭最后一个终端时底部自动折叠为单行」（PR #4 落地，不占纵向 Split）；主区中心标签条已收敛为 7 项（代码 / 差异 / 仓库由右栏承载，单页路由仍可直达）；仍缺窄窗自适应、右抽屉手动折叠按钮以及有活跃终端时的手动折叠开关 |
 | 9 | 项目脚手架 | 部分 | 缺空白/Next.js 模板；dry-run 预览未接 UI；无流式日志/取消 |
 | 10 | To-do 队列与 Worktree 执行 | **可用** | 暂停/继续、重启恢复（启动时把 running 退回 queued 并提示）及 `[[exports]]` `agents.create_todo` 外部入队均已接通 |
 | 11 | Automations | **可用** | 已补离线漏跑检测（写 `skipped` 审计记录）与逐条 `catch_up_missed` 补跑（启动后补跑最近一次）、手动/到点重叠守卫及通知点击回跳会话（`Notification.action_id`） |
@@ -160,7 +164,7 @@
 3. **IM 渠道死代码清理**：删除 `agents-runtime/src/channels.rs`（626 行）及模块声明/文档入口；全仓无 Telegram/飞书/企微与无限画布残留。
 4. **Git 最近提交 + 删除二次确认**：仓库页展示最近 20 条提交（短 sha / 说明 / 作者 / 时间），提交后与刷新时重拉；删除 Worktree 与删除分支先弹 `Modal` 二次确认。
 5. **Skills 真正生效**：每个新拉起的 ACP 会话注入一次「已启用技能（名称 + 路径 + 版本）」；同会话不重复注入，重连/新会话重新注入。
-6. **动态可关闭 Tab + 重置布局**：中间区在 10 个固定页之外增加会话/文件动态 Tab（`closable = true`），关闭后焦点落到同类标签，没有同类则回对话页；侧栏「重置布局」清空分栏比例与持久化打开标签。`plugin.toml` 移除未使用的 `kv` 权限。
+6. **动态可关闭 Tab + 重置布局**：中间区在固定页（PR #4 后主区收敛为 7 项，单页路由仍保留全量 10 项）之外增加会话/文件动态 Tab（`closable = true`），关闭后焦点落到同类标签，没有同类则回对话页；侧栏「重置布局」清空分栏比例与持久化打开标签。`plugin.toml` 移除未使用的 `kv` 权限。
 
 ## 五点六、Stage 2：宿主 v2 协议对接（已合入）
 
@@ -183,7 +187,7 @@
 
 **仍未对齐**：`CodeEditor` 的脏标记仍由 UI 本地维护（宿主不提供独立的 dirty 事件）。
 
-## 五点七、Wave 2（PR #1 与 PR #2 已合入 `main`）
+## 五点七、Wave 2 与首轮实机 GUI 修复（PR #1 / PR #2 / PR #4 已合入 `main`）
 
 1. **委托持久化 + 主对话流进度卡 + 能力总线（PR #1）**：
    - 迁移 v5 新增 `delegations` 表，daemon 重启时把残留运行态标为 `interrupted`；主对话流按 `parent_session_id` 渲染内嵌委托进度卡；
@@ -198,10 +202,15 @@
 3. **宿主文件拖放与多窗口/独立浮窗（PR #2）**：
    - 聊天输入框（`MentionInput.accept_drops`）、输入区容器与整页（`Page.drop_target`）接入 `UiEvent::FilesDropped`；UI 与 daemon 复用 `crates/agents-ui/src/dropped_paths.rs` 统一边界（单条 ≤512 字符、附件 ≤16 条、页面级 ≤64 条、去重，超长/超量给出中文提示，被拒路径不进入授权或文件系统访问）；
    - `crates/agents-daemon/src/windows.rs` 与 `app.rs` 接入宿主 v2 子窗口协议（`open_window` / `update_window` / `close_window` / `dispatch.window_id` / `WindowClosed`），会话 / 文件编辑器 / 终端支持「独立窗口 / 置顶浮窗 / 收回窗口」，单插件上限 `MAX_PLUGIN_WINDOWS = 8`（超限先在插件侧给中文提示）。
+4. **首轮实机 GUI 交互与布局修复（PR #4）**：
+   - **响应与性能**：本地 UI 事件统一置脏并由 daemon 立即整树推流（候选词查询 `MentionQuery` 不触发整树重绘）；超限消息裁剪改为线性批量裁剪（`proportional_keep`），选目录授权后直接切换已有工作区或创建新工作区；
+   - **弹窗与通知**：弹窗单实例互斥（任意时刻最多渲染一个弹窗、`ModalClosed` 触发重绘、设置弹窗去除重复关闭按钮）；顶栏通知按内容去重、上限 2 条（`MAX_NOTICES = 2`）、每条带唯一 id 可单独关闭，错误统一归入通知横幅不再重复叠加；
+   - **对话与输入区**：移除与宿主 `MentionInput` 重复的发送/中止按钮（忙碌时收到 `ComposerCancelled` 触发 `Effect::CancelTurn`，仅补宿主没有的「引导」按钮）；未选择会话时整行隐藏会话标签输入栏；
+   - **布局与图标**：无终端或关闭最后一个终端时底部自动折叠为单行「终端 + 新建终端」（不占纵向 Split）；主区中心标签条（`CenterTab::STRIP`）收敛为 7 项（对话 / 看板 / 统计 / 自动化 / 预览 / 浏览器 / 委托），「代码 / 差异 / 仓库」由右栏承载（单页路由 `CenterTab::ALL` 仍可直达）；全仓图标对齐标准 Lucide kebab-case 命名。
 
 ## 六、已知阻断 / 边界
 
-1. **未做真实宿主 GUI 安装验收**：只做了临时目录解包 + 进程级冒烟及 `SidecarPluginBackend` 接口级联调，尚未经真实 melody-alpha GUI 安装、逐页人工点验；Modal/Table/Terminal/Presence/子窗口/拖放等版式与交互需装入真实宿主肉眼验收（见 §七）。
+1. **已完成首轮真实宿主 GUI 排查与修复，待新一轮全量复验**：PR #4 已针对首轮实机宿主排查暴露的问题落地单弹窗互斥、可关闭去重横幅、Composer 去重与取消、无终端自动折叠、Lucide 图标对齐与主区 7 项中心标签收敛等修复；但尚未重打最新 zip 并在最新宿主上按 §七 对 Modal / Table / Terminal / Presence / 子窗口 / 拖放等完整路径完成新一轮复验。
 2. **Browser / CDP 边界**：CDP 已实现（只接受 `ws://` + 环回地址、DOM 快照深度 4 / 1500 节点、console 环形 200 条、截图 15 MiB 上限并保留 20 张），CUA 执行后端已在启动时注入；截图已通过宿主 `Image` 节点（`file:` 授权路径）内嵌预览，「用系统预览打开」保留为放大/标注补充入口。仍存边界：DOM 选择器不转义 class 里的特殊字符；`CdpClient` 空闲时每 10ms 轮询一次；console 事件只在 client 存在时缓冲。
 3. **IM 渠道本版明确不做（2026-12-05 决定）**：`channels.rs`（Telegram/飞书/企微）已删除；`plugin.toml` 的 `http_domains` 不含三家域名，也不再声明未使用的 `kv` 权限。后续若要接线，需新增模块并同时恢复白名单与「测试发送」路径。
 4. **MCP 安装预览不含远端包内容**：已实现 Registry 搜索（分页）、本地 6 个常见配置位置扫描、安装前权限清单、原子写回与每次写前备份（保留 10 份、回滚需二次确认）；但 Registry 的 env 清单把可选变量也列出来（未按 `isRequired` 过滤），也不展示远端包内容与许可证。
@@ -218,8 +227,8 @@
 | :-: | :--- | :--- |
 | 1 | 解压 `melody.agents-0.1.0-aarch64-apple-darwin.zip` | 根级 `plugin.toml` + `bin/`，5 个条目；3 个二进制保留 0755 |
 | 2 | 安装：把解压目录放到 `<config_root>/plugins/melody.agents/`，插件中心「重新扫描」后启用；或走插件市场条目安装 | 插件中心显示「多智能体工作台」0.1.0；侧栏出现「智能体」入口 |
-| 3 | 打开「智能体」 | 首帧为三栏 `Page`；`agents.db`（v5）生成，运行期出现 `bridge.json`；10 个中心页加载 |
-| 4 | 依次点 10 个中心页：对话 / 代码 / 差异 / 看板 / 统计 / 自动化 / 仓库 / 预览 / 浏览器 / 委托 | 每页渲染为 `Page`，无 fault、无英文 UI 词（专有名词除外）；看板/统计/预览有各自的空态文案 |
+| 3 | 打开「智能体」 | 首帧为三栏 `Page`；`agents.db`（v5）生成，运行期出现 `bridge.json`；主区 7 个中心标签加载（「代码 / 差异 / 仓库」由右栏承载，单页路由仍可直达）；无终端时底部折叠为单行「终端 + 新建终端」 |
+| 4 | 依次点 7 个主区中心标签：对话 / 看板 / 统计 / 自动化 / 预览 / 浏览器 / 委托（并在右栏核验文件 / 代码 / 差异 / 仓库） | 每页渲染为 `Page`，无 fault、无英文 UI 词（专有名词除外）、图标均为正常 Lucide 图标；看板/统计/预览有各自的空态文案；「代码 / 差异 / 仓库」由右栏承载，单页路由仍可直达 |
 | 5 | 底部「新建终端」→ 输入 `echo hello` → 按 `Cmd+K` | 终端回显 `hello`；`Cmd+K` 与清屏按钮均可清屏；关闭最后一个终端 Tab 后底部区折叠，退出时显示退出码 |
 | 6 | 拖拽本地文件到聊天输入框 / 整页，并在会话/文件/终端点「独立窗口」「置顶浮窗」「收回窗口」 | 拖入输入框自动添加附件并授权目录；子窗口正常弹出、同步更新，用户关闭或点「收回窗口」后主窗口按钮即时恢复 |
 | 7 | 侧栏「导入历史」→ 选来源 Agent（默认全部）→ 开始导入 | 进度/通知汇总会话数、消息数、跳过数；重复导入 0 新增；上限 500 文件 / 单会话 20,000 条消息；支持原地续接 |
@@ -234,7 +243,7 @@
 
 | # | 优先级 | 项 | 完成标准 |
 | :-: | :---: | :--- | :--- |
-| 1 | P1 | 真实宿主 GUI 安装验收 | 装进真实 melody-alpha（含拖放与多窗口），按 §七 逐页点验并肉眼验收 |
+| 1 | P1 | 真实宿主 GUI 新一轮复验 | 已于 PR #4 完成首轮真实宿主 GUI 排查与修复；待重打最新 zip 并在最新 melody-alpha 上按 §七 完成新一轮全量复验 |
 | 2 | P1 | 大文件行分页 | 打开 `>256 KiB`（`≤8 MiB`）的文件可分页只读浏览（当前 `CodeEditor` 上限 256 KiB、只读 `code-view` 上限 16 KiB），保存链路维持现有只读/拒绝策略 |
 | 3 | P2 | Windows 包构建 | `release.yml` 在 `windows-latest` 产出 `melody-agents-windows-x86_64.exe` 并随包分发 |
 | 4 | P2 | Windows ConPTY 打通 | 修复 Windows ConPTY 输入回显与 `close` 句柄问题，恢复 Windows 终端集成测试并完成验收 |
@@ -243,8 +252,8 @@
 
 - **版本仍是 `0.1.0`**：`plugin.toml` 与 workspace `Cargo.toml` 一致；发版前确认两处同步升级。
 - **本版不含 IM 渠道**：Telegram / 飞书 / 企微的 `channels.rs` 已删除，`plugin.toml` 不声明三家域名。
-- **远端与 CI 已就绪，尚未发版**：远端仓库为 `Lhy723/melody-plugin-agents`，PR #1 与 PR #2 已合入 `main`，CI（`ci.yml`）在 `macos-26` 与 `windows-latest` 正常运行；**尚未打 `v*` tag、未触发 `release.yml`、未重打最新本地 zip**。
+- **远端与 CI 已就绪，尚未发版**：远端仓库为 `Lhy723/melody-plugin-agents`，PR #1 / PR #2 / PR #3 / PR #4 已合入 `main`，CI（`ci.yml`）在 `macos-26` 与 `windows-latest` 正常运行；**尚未打 `v*` tag、未触发 `release.yml`、未重打最新本地 zip**。
 - **Windows 必须走 CI**：`release.yml` 在 `macos-26` + `windows-latest` 双平台打包；在拿到 Windows zip 与补齐 Windows 终端验收之前，不要把单平台产物当作双平台发布。
-- **发版前必须完成**：真实宿主 GUI 安装验收（§七）；docs/07 的状态列尚未打 ✅，以本文判定为准。
+- **发版前必须完成**：重打最新 zip 并在最新宿主上完成新一轮 GUI 复验（§七）；docs/07 的状态列尚未打 ✅，以本文判定为准。
 
 DOCS_DONE
