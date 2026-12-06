@@ -9519,6 +9519,15 @@ mod p1_tests {
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
+    /// 授权校验会对已存在的路径 `canonicalize`（macOS 的 `/var` 会变成
+    /// `/private/var`），断言必须用同一形态，否则在 macOS 上必然假失败。
+    fn canonical(path: &Path) -> String {
+        std::fs::canonicalize(path)
+            .unwrap_or_else(|_| path.to_path_buf())
+            .to_string_lossy()
+            .into_owned()
+    }
+
     /// 改进程环境变量的测试必须串行：环境是进程全局的，并行跑会互相覆盖。
     ///
     /// 用 `tokio::sync::Mutex` 而不是 `std`：这几个用例要在持锁期间 `await`
@@ -9719,7 +9728,7 @@ mod p1_tests {
         let updates = rig.updates();
         assert_eq!(
             last_file_path(&updates).as_deref(),
-            Some(path.to_string_lossy().as_ref()),
+            Some(canonical(&path).as_str()),
             "应当推 FileContent：{updates:?}"
         );
         let (tabs, active) = match file_tabs(&updates) {
@@ -9727,7 +9736,7 @@ mod p1_tests {
             None => return Err(format!("没有 FileTabs：{updates:?}").into()),
         };
         assert_eq!(tabs.len(), 1);
-        assert_eq!(active.as_deref(), Some(path.to_string_lossy().as_ref()));
+        assert_eq!(active.as_deref(), Some(canonical(&path).as_str()));
 
         // 持久化：数据库里能看到这条标签。
         let row = rig
@@ -9755,10 +9764,10 @@ mod p1_tests {
         let updates = rig.updates();
         let (tabs, active) = file_tabs(&updates).ok_or("没有 FileTabs")?;
         assert_eq!(tabs.len(), 2, "两个文件都要有标签：{tabs:?}");
-        assert_eq!(active.as_deref(), Some(second.to_string_lossy().as_ref()));
+        assert_eq!(active.as_deref(), Some(canonical(&second).as_str()));
         assert_eq!(
             last_file_path(&updates).as_deref(),
-            Some(second.to_string_lossy().as_ref())
+            Some(canonical(&second).as_str())
         );
 
         // 再打开一次已存在的文件：不新增标签，只切 active。
@@ -9766,17 +9775,17 @@ mod p1_tests {
         let updates = rig.updates();
         let (tabs, active) = file_tabs(&updates).ok_or("没有 FileTabs")?;
         assert_eq!(tabs.len(), 2, "重复打开不应新增标签");
-        assert_eq!(active.as_deref(), Some(first.to_string_lossy().as_ref()));
+        assert_eq!(active.as_deref(), Some(canonical(&first).as_str()));
 
         // 关掉激活项：顺延到相邻标签并重读内容。
         crate::file_tabs::close(&rig.services, &ctx, &first.to_string_lossy()).await;
         let updates = rig.updates();
         let (tabs, active) = file_tabs(&updates).ok_or("没有 FileTabs")?;
-        assert_eq!(tabs, vec![second.to_string_lossy().to_string()]);
-        assert_eq!(active.as_deref(), Some(second.to_string_lossy().as_ref()));
+        assert_eq!(tabs, vec![canonical(&second)]);
+        assert_eq!(active.as_deref(), Some(canonical(&second).as_str()));
         assert_eq!(
             last_file_path(&updates).as_deref(),
-            Some(second.to_string_lossy().as_ref()),
+            Some(canonical(&second).as_str()),
             "关掉激活项后要把顺延到的内容读过来"
         );
         Ok(())
@@ -9837,8 +9846,8 @@ mod p1_tests {
         crate::file_tabs::restore(&rig.services, &workspace.id).await;
         let updates = rig.updates();
         let (tabs, active) = file_tabs(&updates).ok_or("没有 FileTabs")?;
-        assert_eq!(tabs, vec![keep.to_string_lossy().to_string()]);
-        assert_eq!(active.as_deref(), Some(keep.to_string_lossy().as_ref()));
+        assert_eq!(tabs, vec![canonical(&keep)]);
+        assert_eq!(active.as_deref(), Some(canonical(&keep).as_str()));
         let message = errors(&updates);
         assert!(message.contains("未能恢复"), "缺失标签要说明：{message}");
         assert!(message.contains("gone.md"), "缺失清单要点名：{message}");
@@ -10292,8 +10301,8 @@ mod p1_tests {
         crate::file_tabs::restore(&rig.services, &workspace.id).await;
         let updates = rig.updates();
         let (restored, active) = file_tabs(&updates).ok_or("没有 FileTabs")?;
-        assert_eq!(restored, vec![keep.to_string_lossy().to_string()]);
-        assert_eq!(active.as_deref(), Some(keep.to_string_lossy().as_ref()));
+        assert_eq!(restored, vec![canonical(&keep)]);
+        assert_eq!(active.as_deref(), Some(canonical(&keep).as_str()));
         let message = errors(&updates);
         assert!(message.contains("超过 8 MiB"), "超限说明缺失：{message}");
         assert!(message.contains("big.bin"), "超限清单要点名：{message}");
