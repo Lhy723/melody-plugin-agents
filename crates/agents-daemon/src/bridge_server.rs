@@ -15,7 +15,10 @@
 //! - 连接断开不影响任务；任务结束帧写不出去只会让写线程退出。
 
 use std::collections::BTreeMap;
-use std::io::{BufReader, Write};
+use std::io::BufReader;
+// `write_all` 只在 unix 分支里用（Windows 走 `std::fs::write`）。
+#[cfg(unix)]
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};

@@ -6799,18 +6799,19 @@ fn is_executable_file(path: &Path) -> bool {
     let Ok(metadata) = std::fs::metadata(path) else {
         return false;
     };
-    if !metadata.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        metadata.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
+    metadata.is_file() && has_execute_bit(&metadata)
+}
+
+/// 是否带任一执行位（Windows 没有 POSIX 权限位，文件存在即视为可执行）。
+#[cfg(unix)]
+fn has_execute_bit(metadata: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    metadata.permissions().mode() & 0o111 != 0
+}
+
+#[cfg(not(unix))]
+fn has_execute_bit(_metadata: &std::fs::Metadata) -> bool {
+    true
 }
 
 /// 跑一次 `command --version`（5 秒超时），成功时返回一行版本信息。
@@ -9641,6 +9642,7 @@ mod p1_tests {
         })
     }
 
+    #[cfg(unix)]
     fn custom_agent_items(updates: &[ViewUpdate]) -> Option<Vec<agents_ui::CustomAgentVm>> {
         updates.iter().rev().find_map(|update| match update {
             ViewUpdate::CustomAgents { items } => Some(items.clone()),
@@ -9660,6 +9662,7 @@ mod p1_tests {
         })
     }
 
+    #[cfg(unix)]
     fn notice_levels(updates: &[ViewUpdate]) -> Vec<(agents_ui::NoticeLevel, String)> {
         updates
             .iter()

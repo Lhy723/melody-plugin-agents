@@ -758,18 +758,34 @@ fn prompt_turn_streams_and_persists_the_turn() -> TestResult {
     assert_eq!(view["view"]["type"], "page");
 
     // 直接查库：助手消息正文、token 用量都应写入。
+    //
+    // 视图里出现流式文本**不等于**回合已收尾：正文与用量的落库发生在
+    // `TurnFinished` 之后。这里轮询到「助手消息有正文且用量已记」为止，
+    // 而不是一次性读库 —— 否则在慢一点的机器上必然假失败。
     let db = Db::open(&db_path)?;
     let sessions = agents_db::SessionRepo::new(db.clone()).list(0, 10)?;
     assert!(!sessions.is_empty(), "会话没有落库");
-    let messages = agents_db::MessageRepo::new(db.clone()).list_page(&sessions[0].id, 0, 50)?;
-    assert!(
-        messages
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let messages = agents_db::MessageRepo::new(db.clone()).list_page(&sessions[0].id, 0, 50)?;
+        let usage_input = agents_db::TokenUsageRepo::new(db.clone())
+            .summary()?
+            .input_tokens;
+        let persisted = messages
             .iter()
-            .any(|message| message.content_md.contains("收到：你好，Agent")),
-        "助手消息没有落库：{messages:?}"
-    );
-    let usage = agents_db::TokenUsageRepo::new(db).summary()?;
-    assert!(usage.input_tokens > 0, "token 用量没有写入");
+            .any(|message| message.content_md.contains("收到：你好，Agent"));
+        if persisted && usage_input > 0 {
+            break;
+        }
+        if Instant::now() >= deadline {
+            return Err(daemon
+                .attach_stderr(format!(
+                    "回合收尾后的落库超时：messages={messages:?} usage_input={usage_input}"
+                ))
+                .into());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 
     let pids = read_pids(&pid_file);
     let stderr_text = daemon.stderr_text();
