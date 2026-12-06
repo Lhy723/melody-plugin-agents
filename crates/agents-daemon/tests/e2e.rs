@@ -2185,10 +2185,26 @@ fn popout_window_round_trip_updates_and_closes() -> TestResult {
         "窗口内新建的终端要出现在子窗口视图里：{updated}"
     );
 
-    // 3) 宿主关窗：插件清注册表，不留下悬挂的窗口状态。
+    // 3) 插件内主动收回：子窗口的「收回」按钮发 close_window，主窗口按钮复原。
+    dispatch_click_in_window(&mut daemon, 54, "win-1", "window-recall")?;
+    let closed = daemon
+        .recv_any(&["close_window"], Duration::from_secs(10))
+        .map_err(|error| daemon.attach_stderr(error))?;
+    assert_eq!(closed["window_id"], "win-1", "收回的是这个窗口：{closed}");
+    if let Some(request_id) = closed["request_id"].as_u64() {
+        daemon.send(&serde_json::json!({
+            "type": "host_action_result",
+            "request_id": request_id,
+            "ok": true,
+        }))?;
+    }
+    wait_render_contains(&mut daemon, "terminal-popout", Duration::from_secs(10))
+        .map_err(|error| daemon.attach_stderr(error))?;
+
+    // 4) 宿主的 window_closed 对已收回的窗口是幂等的。
     daemon.send(&serde_json::json!({
         "type": "dispatch",
-        "request_id": 52,
+        "request_id": 55,
         "event": { "type": "window_closed", "window_id": "win-1" },
         "settings": {},
     }))?;
@@ -2199,8 +2215,8 @@ fn popout_window_round_trip_updates_and_closes() -> TestResult {
     wait_render_contains(&mut daemon, "terminal-popout", Duration::from_secs(10))
         .map_err(|error| daemon.attach_stderr(error))?;
 
-    // 4) 再弹一次：窗口 id 不复用，说明旧窗口确实被清掉了。
-    dispatch_click(&mut daemon, 53, "terminal-popout")?;
+    // 5) 再弹一次：窗口 id 不复用，说明旧窗口确实被清掉了。
+    dispatch_click(&mut daemon, 56, "terminal-popout")?;
     let reopened = daemon
         .recv_any(&["open_window"], Duration::from_secs(10))
         .map_err(|error| daemon.attach_stderr(error))?;
