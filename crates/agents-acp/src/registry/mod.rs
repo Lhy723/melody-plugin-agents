@@ -1000,6 +1000,10 @@ mod tests {
     }
 
     /// 临时目录（不引 tempfile：acp 的 dev 依赖里没有它）。
+    ///
+    /// 只有 unix 的「可执行文件」用例会用到：Windows 没有 POSIX 执行位，
+    /// `is_installed` 的分支走不到这里。
+    #[cfg(unix)]
     fn temp_dir(tag: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1029,6 +1033,7 @@ mod tests {
     }
 
     /// 一个 command 显式、distribution 为 binary 的预设。
+    #[cfg(unix)]
     fn command_preset(command: &str) -> AgentPreset {
         AgentPreset {
             id: "fake".to_string(),
