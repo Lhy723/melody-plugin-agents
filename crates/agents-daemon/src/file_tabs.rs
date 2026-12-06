@@ -562,17 +562,18 @@ mod tests {
             "/repo/README.md".to_string(),
         ];
         let renames = renamed_tabs(&tabs, "/repo/src", "/repo/lib");
+        // 用 Path::join 生成期望值：Windows 的路径分隔符是 `\`。
+        let after = |rel: &str| {
+            Path::new("/repo/lib")
+                .join(rel)
+                .to_string_lossy()
+                .into_owned()
+        };
         assert_eq!(
             renames,
             vec![
-                (
-                    "/repo/src/main.rs".to_string(),
-                    "/repo/lib/main.rs".to_string()
-                ),
-                (
-                    "/repo/src/deep/lib.rs".to_string(),
-                    "/repo/lib/deep/lib.rs".to_string()
-                )
+                ("/repo/src/main.rs".to_string(), after("main.rs")),
+                ("/repo/src/deep/lib.rs".to_string(), after("deep/lib.rs"))
             ],
             "按目录前缀批量改名，且不能误伤同前缀的兄弟目录"
         );
