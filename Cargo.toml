@@ -34,7 +34,7 @@ toml = "0.8"
 # 宿主的本地检出存在。跟随 `branch = "main"`：协议真源由宿主 main 分支推进，
 # 具体 commit 仍由 `Cargo.lock` 钉死，宿主改动协议后必须显式
 # `cargo update -p melody-plugin-api` 才能升级。
-melody-plugin-api = { git = "https://github.com/Lhy723/melody-alpha", rev = "fa1ab3a5b1834e1d631525979fb43be48f52f1e6" }
+melody-plugin-api = { git = "https://github.com/Lhy723/melody-alpha", branch = "main" }
 
 [workspace.lints.rust]
 # 全工作区红线：插件侧不出现任何 `unsafe`。
