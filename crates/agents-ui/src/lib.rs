@@ -36,6 +36,7 @@
 #![forbid(unsafe_code)]
 
 mod canvas;
+pub mod dropped_paths;
 pub mod effect;
 pub(crate) mod ids;
 pub mod model;
@@ -45,6 +46,7 @@ pub(crate) mod ui_render;
 pub mod update;
 mod view;
 
+pub use dropped_paths::{sanitize_dropped_paths, sanitize_with_limit, DroppedPaths};
 pub use effect::{Effect, WindowContent};
 pub use model::*;
 pub use setting::{SettingKind, SettingSpec, SettingsDraft, UiError};

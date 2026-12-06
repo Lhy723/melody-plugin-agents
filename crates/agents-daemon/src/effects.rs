@@ -919,6 +919,15 @@ async fn authorize_dropped(services: &Services, paths: &[String]) -> Vec<PathBuf
 /// - 文件：走文件标签打开（与点文件树同一套流程）；
 /// - 不存在 / 不可读：一条中文提示，不静默吞掉。
 async fn drop_paths(services: &Services, context: &EffectContext, paths: Vec<String>) {
+    // 第二层边界：effect 也可能来自别的 UI 版本或手动构造，数量 / 长度 / 去重
+    // 必须在**授权与任何文件系统访问之前**收敛，被拒绝的路径不碰授权目录。
+    let filtered = agents_ui::sanitize_dropped_paths(paths, &[]);
+    if let Some(reason) = filtered.reason() {
+        services
+            .notice("warning", "有路径没有加入工作区", reason)
+            .await;
+    }
+    let paths = filtered.accepted;
     if paths.is_empty() {
         return;
     }
@@ -13905,6 +13914,102 @@ mod drop_tests {
             )
         });
         assert!(noticed, "要有一条中文提示告诉用户下一步");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn page_drop_rejects_excess_and_overlong_paths_before_authorizing() -> TestResult {
+        let mut rig = TestRig::new()?;
+        let root = tempfile::tempdir()?;
+        let limit = agents_protocol::host_api::MAX_DROPPED_PATHS;
+        let mut paths = Vec::new();
+        for index in 0..limit {
+            let dir = root.path().join(format!("keep-{index:02}"));
+            std::fs::create_dir_all(&dir)?;
+            paths.push(dir.to_string_lossy().to_string());
+        }
+        let mut rejected = Vec::new();
+        for index in 0..3 {
+            let dir = root.path().join(format!("drop-{index}"));
+            std::fs::create_dir_all(&dir)?;
+            let text = dir.to_string_lossy().to_string();
+            rejected.push(text.clone());
+            paths.push(text);
+        }
+        // 超长路径：必须在 metadata 之前被拒绝，父目录也不能被授权。
+        paths.push(format!("{}/{}", root.path().display(), "x".repeat(600)));
+        let before = rig.services.authorized_dirs();
+
+        execute(&rig.services, &context(), Effect::DropPaths { paths }).await;
+
+        let after = rig.services.authorized_dirs();
+        for dir in &rejected {
+            assert!(
+                !after
+                    .iter()
+                    .any(|authorized| std::path::Path::new(dir).starts_with(authorized)),
+                "被拒绝的目录不该进授权目录：{dir} / {after:?}"
+            );
+        }
+        assert_eq!(
+            after.len(),
+            before.len() + limit,
+            "只授权通过过滤的 {limit} 个目录：{after:?}"
+        );
+
+        let messages = drain(&mut rig);
+        let rejected_notices = messages
+            .iter()
+            .filter(|message| {
+                matches!(message, Msg::Notice { title, .. } if title == "有路径没有加入工作区")
+            })
+            .count();
+        assert_eq!(rejected_notices, 1, "超量 / 超长合成一条提示");
+        let filled = messages
+            .iter()
+            .filter(|message| matches!(message, Msg::Notice { title, .. } if title == "新建工作区"))
+            .count();
+        assert_eq!(filled, limit, "只有通过的路径会走工作区匹配");
+        assert!(
+            !messages.iter().any(
+                |message| matches!(message, Msg::Notice { title, .. } if title == "拖入的路径不可用")
+            ),
+            "被拒绝的路径不能做 metadata"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn overlong_page_drop_touches_nothing() -> TestResult {
+        let mut rig = TestRig::new()?;
+        let root = tempfile::tempdir()?;
+        let before = rig.services.authorized_dirs();
+        let long = format!("{}/{}", root.path().display(), "x".repeat(600));
+
+        execute(
+            &rig.services,
+            &context(),
+            Effect::DropPaths { paths: vec![long] },
+        )
+        .await;
+
+        assert_eq!(
+            rig.services.authorized_dirs(),
+            before,
+            "全部被拒绝时授权目录不能变"
+        );
+        let messages = drain(&mut rig);
+        assert!(messages.iter().any(
+            |message| matches!(message, Msg::Notice { title, .. } if title == "有路径没有加入工作区")
+        ));
+        assert!(
+            !messages.iter().any(|message| matches!(
+                message,
+                Msg::Update(ViewUpdate::PickedPath { .. })
+                    | Msg::Update(ViewUpdate::FileTabs { .. })
+            )),
+            "被拒绝的路径不能匹配工作区或打开标签"
+        );
         Ok(())
     }
 

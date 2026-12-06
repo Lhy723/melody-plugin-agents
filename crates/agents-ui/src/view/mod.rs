@@ -1733,7 +1733,20 @@ impl AgentsView {
             }
             return effects;
         }
-        vec![Effect::DropPaths { paths }]
+        // 页面级落点同样要先过统一边界（数量 / 长度 / 去重），否则一次拖放
+        // 就能把无界路径送进授权目录与文件系统访问。
+        let filtered = crate::dropped_paths::sanitize_dropped_paths(paths, &[]);
+        let reason = filtered.reason();
+        let mut effects = Vec::new();
+        if !filtered.accepted.is_empty() {
+            effects.push(Effect::DropPaths {
+                paths: filtered.accepted,
+            });
+        }
+        if let Some(reason) = reason {
+            effects.push(Effect::DroppedPathsRejected { reason });
+        }
+        effects
     }
 
     /// 弹出 / 浮窗 / 收回三连按钮；该内容已弹出时只给「收回」。
@@ -5942,41 +5955,16 @@ fn attach_dropped_paths(
     composer: &mut ComposerState,
     paths: Vec<String>,
 ) -> (Vec<String>, Option<String>) {
-    let mut added = Vec::new();
-    let mut too_long = 0usize;
-    let mut overflow = 0usize;
-    for raw in paths {
-        let path = raw.trim().to_string();
-        if path.is_empty()
-            || composer
-                .attachments
-                .iter()
-                .any(|existing| existing == &path)
-        {
-            continue;
-        }
-        if path.chars().count() > agents_protocol::host_api::MAX_MENTION_ATTACHMENT_LEN {
-            too_long += 1;
-            continue;
-        }
-        if composer.attachments.len() >= agents_protocol::host_api::MAX_MENTION_ATTACHMENTS {
-            overflow += 1;
-            continue;
-        }
-        composer.attachments.push(path.clone());
-        added.push(path);
-    }
-    let mut parts = Vec::new();
-    if too_long > 0 {
-        parts.push(format!("{too_long} 个路径超过长度上限，已跳过"));
-    }
-    if overflow > 0 {
-        parts.push(format!(
-            "{overflow} 个路径超出附件上限 {} 条，已跳过",
-            agents_protocol::host_api::MAX_MENTION_ATTACHMENTS
-        ));
-    }
-    (added, (!parts.is_empty()).then(|| parts.join("；")))
+    let filtered = crate::dropped_paths::sanitize_with_limit(
+        paths,
+        &composer.attachments,
+        agents_protocol::host_api::MAX_MENTION_ATTACHMENTS,
+    );
+    composer
+        .attachments
+        .extend(filtered.accepted.iter().cloned());
+    let reason = filtered.reason();
+    (filtered.accepted, reason)
 }
 
 fn page_shortcuts() -> Vec<agents_protocol::host_api::ShortcutSpec> {
@@ -6144,13 +6132,20 @@ mod tests {
     fn composer_attachments_stop_at_the_host_limit() {
         let mut view = AgentsView::default();
         let paths: Vec<String> = (0..30).map(|index| format!("/tmp/{index}.rs")).collect();
-        view.handle(UiEvent::FilesDropped {
+        let effects = view.handle(UiEvent::FilesDropped {
             target_id: COMPOSER.to_string(),
             paths,
         });
         assert_eq!(
             view.composer.attachments.len(),
             agents_protocol::host_api::MAX_MENTION_ATTACHMENTS
+        );
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                Effect::DroppedPathsRejected { reason } if reason.contains("最多 16 条")
+            )),
+            "附件提示要写真实上限：{effects:?}"
         );
         // 渲染出来的输入框必须仍然能被宿主校验通过（附件超限会拒收整棵树）。
         let tree = view.render();
@@ -6176,6 +6171,50 @@ mod tests {
             )),
             "超长路径要给出可读提示：{effects:?}"
         );
+    }
+
+    #[test]
+    fn page_drop_is_capped_and_rejects_overlong_paths() {
+        let mut view = AgentsView::default();
+        let mut paths: Vec<String> = (0..100).map(|index| format!("/tmp/page-{index}")).collect();
+        paths.push(format!("/tmp/{}", "x".repeat(600)));
+        let effects = view.handle(UiEvent::FilesDropped {
+            target_id: PAGE_DROP.to_string(),
+            paths,
+        });
+        let Some(dropped) = effects.iter().find_map(|effect| match effect {
+            Effect::DropPaths { paths } => Some(paths),
+            _ => None,
+        }) else {
+            panic!("页面拖放要产出 DropPaths");
+        };
+        assert_eq!(
+            dropped.len(),
+            agents_protocol::host_api::MAX_DROPPED_PATHS,
+            "页面级路径数量必须先被截断"
+        );
+        let Some(reason) = effects.iter().find_map(|effect| match effect {
+            Effect::DroppedPathsRejected { reason } => Some(reason.as_str()),
+            _ => None,
+        }) else {
+            panic!("超量 / 超长要有提示");
+        };
+        assert!(reason.contains("超出上限"), "{reason}");
+        assert!(reason.contains("超过长度上限"), "{reason}");
+        assert!(view.composer.attachments.is_empty());
+
+        // 重复路径不会再进一次 effect。
+        let effects = view.handle(UiEvent::FilesDropped {
+            target_id: PAGE_DROP.to_string(),
+            paths: vec!["/tmp/page-0".to_string(), "/tmp/page-0".to_string()],
+        });
+        let Some(dropped) = effects.iter().find_map(|effect| match effect {
+            Effect::DropPaths { paths } => Some(paths),
+            _ => None,
+        }) else {
+            panic!("去重后仍有一条");
+        };
+        assert_eq!(dropped, &vec!["/tmp/page-0".to_string()]);
     }
 
     #[test]
