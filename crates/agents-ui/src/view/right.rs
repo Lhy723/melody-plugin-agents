@@ -7,6 +7,24 @@ use agents_protocol::{Spacing, ViewNode};
 
 use super::*;
 
+fn file_context_menu(has_selection: bool) -> Vec<agents_protocol::host_api::ContextMenuItem> {
+    let item =
+        |id: &str, label: &str, needs_selection: bool| agents_protocol::host_api::ContextMenuItem {
+            id: id.to_string(),
+            label: label.to_string(),
+            disabled: needs_selection && !has_selection,
+        };
+    vec![
+        item(CONTEXT_COPY_PATH, "复制路径", true),
+        item(CONTEXT_REVEAL, "在访达中显示", true),
+        item(CONTEXT_NEW_FILE, "新建文件", false),
+        item(CONTEXT_NEW_DIR, "新建目录", false),
+        item(CONTEXT_RENAME, "重命名", true),
+        item(CONTEXT_MOVE, "移动到目录", true),
+        item(CONTEXT_DELETE, "删除", true),
+    ]
+}
+
 impl AgentsView {
     /// 文件页：过滤框 + 文件树。
     pub(crate) fn build_files_pane(&self) -> ViewNode {

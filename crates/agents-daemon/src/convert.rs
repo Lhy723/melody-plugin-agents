@@ -318,6 +318,112 @@ pub fn tool_call_vm(call: &ToolCall) -> ToolCallVm {
     }
 }
 
+/// 工具入参/出参的完整预览：优先结构化缩进 JSON，超长再截断到 4 KiB。
+pub fn preview_json(value: &Option<serde_json::Value>) -> Option<String> {
+    let value = value.as_ref()?;
+    let text = serde_json::to_string_pretty(value)
+        .ok()
+        .filter(|text| !text.trim().is_empty())
+        .unwrap_or_else(|| value.to_string());
+    if text.trim().is_empty() {
+        None
+    } else {
+        Some(truncate_chars(&text, TOOL_PREVIEW_CHARS))
+    }
+}
+
+/// 文件改动类工具的目标路径。
+///
+/// ACP 的 `diff` 内容自带路径；编辑/删除/移动类工具退回到 `locations[0]`。
+/// 其它工具（读文件、搜索、执行命令）不产生可跳转的「改动文件」。
+pub fn diff_path_for(call: &ToolCall) -> Option<String> {
+    if let Some(path) = call.content.iter().find_map(|content| match content {
+        ToolCallContent::Diff { path, .. } => Some(path.clone()),
+        _ => None,
+    }) {
+        if !path.trim().is_empty() {
+            return Some(path);
+        }
+    }
+    if matches!(
+        call.kind,
+        ToolKind::Edit | ToolKind::Delete | ToolKind::Move
+    ) {
+        return call
+            .locations
+            .first()
+            .map(|location| location.path.clone())
+            .filter(|path| !path.trim().is_empty());
+    }
+    None
+}
+
+/// 审批类型：`command` / `diff` / `plan` / `url` / `other`。
+///
+/// 由工具种类 + 标题关键词决定，供审批卡按类型渲染图标与结论文案。
+pub fn approval_kind(call: Option<&ToolCall>, title: &str, detail: &str) -> String {
+    if call
+        .map(|call| {
+            call.content
+                .iter()
+                .any(|content| matches!(content, ToolCallContent::Diff { .. }))
+        })
+        .unwrap_or(false)
+    {
+        return "diff".to_string();
+    }
+    let kind = call.map(|call| &call.kind);
+    let kind = match kind {
+        Some(ToolKind::Execute) => "command",
+        Some(ToolKind::Edit | ToolKind::Delete | ToolKind::Move) => "diff",
+        Some(ToolKind::Fetch) => "url",
+        _ => "other",
+    };
+    if kind != "other" {
+        return kind.to_string();
+    }
+    let haystack = format!("{title} {detail}").to_lowercase();
+    if haystack.contains("plan") || haystack.contains("计划") {
+        return "plan".to_string();
+    }
+    if haystack.contains("http://") || haystack.contains("https://") || haystack.contains("url") {
+        return "url".to_string();
+    }
+    if haystack.contains(" command") || haystack.contains("命令") || haystack.contains("shell") {
+        return "command".to_string();
+    }
+    if haystack.contains("diff") || haystack.contains("patch") || haystack.contains("文件改动")
+    {
+        return "diff".to_string();
+    }
+    "other".to_string()
+}
+
+/// 毫秒耗时 → 中文展示文案。
+pub fn format_elapsed(ms: u64) -> String {
+    if ms < 1000 {
+        format!("{ms} 毫秒")
+    } else {
+        format!("{:.1} 秒", ms as f64 / 1000.0)
+    }
+}
+
+/// 工具种类的中文名（审批摘要用）。
+pub fn tool_kind_label(kind: &ToolKind) -> &'static str {
+    match kind {
+        ToolKind::Read => "读取",
+        ToolKind::Edit => "修改",
+        ToolKind::Delete => "删除",
+        ToolKind::Move => "移动",
+        ToolKind::Search => "搜索",
+        ToolKind::Execute => "执行命令",
+        ToolKind::Think => "思考",
+        ToolKind::Fetch => "抓取网页",
+        ToolKind::SwitchMode => "切换模式",
+        ToolKind::Other | ToolKind::Unknown(_) => "工具",
+    }
+}
+
 /// ACP 工具状态归一。
 pub fn tool_status(status: &AcpToolStatus) -> UiToolStatus {
     match status {
@@ -612,6 +718,59 @@ mod tests {
             raw_output: None,
             raw: serde_json::Value::Null,
         }
+    }
+
+    #[test]
+    fn tool_vm_keeps_full_input_and_output_previews() {
+        let long = "x".repeat(500);
+        let call = tool_call(
+            ToolKind::Execute,
+            Some(serde_json::json!({ "command": long })),
+            Vec::new(),
+        );
+        let vm = tool_call_vm(&call);
+        let preview = vm.input_preview.as_deref().unwrap_or_default();
+        assert!(preview.len() > 500, "预览不应再被 160 字截断：{preview}");
+        assert!(preview.contains(&"x".repeat(500)));
+        // 折叠态摘要仍保持短小，避免一条消息撑爆列表。
+        assert!(vm.summary.chars().count() <= 200);
+
+        let mut completed = tool_call(ToolKind::Read, None, Vec::new());
+        completed.raw_output = Some(serde_json::json!({ "content": "输出正文" }));
+        let vm = tool_call_vm(&completed);
+        assert!(vm
+            .output_preview
+            .as_deref()
+            .is_some_and(|text| text.contains("输出正文")));
+    }
+
+    #[test]
+    fn diff_tool_calls_carry_the_target_path() {
+        let call = tool_call(
+            ToolKind::Edit,
+            None,
+            vec![ToolCallContent::Diff {
+                path: "src/main.rs".to_string(),
+                old_text: None,
+                new_text: "fn main() {}".to_string(),
+            }],
+        );
+        assert_eq!(
+            tool_call_vm(&call).diff_path.as_deref(),
+            Some("src/main.rs")
+        );
+        assert_eq!(approval_kind(Some(&call), "编辑", ""), "diff");
+
+        let command = tool_call(ToolKind::Execute, None, Vec::new());
+        assert_eq!(approval_kind(Some(&command), "运行命令", ""), "command");
+        assert_eq!(approval_kind(None, "计划确认", ""), "plan");
+    }
+
+    #[test]
+    fn elapsed_labels_are_human_readable() {
+        assert_eq!(format_elapsed(0), "0 毫秒");
+        assert_eq!(format_elapsed(999), "999 毫秒");
+        assert_eq!(format_elapsed(1500), "1.5 秒");
     }
 
     #[test]

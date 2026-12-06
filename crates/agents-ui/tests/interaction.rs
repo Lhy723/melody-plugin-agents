@@ -389,6 +389,9 @@ fn editing_a_setting_saves_immediately_without_a_save_button() {
 fn board_cards_and_todos_emit_their_effects() {
     let mut view = fixture();
 
+    assert_eq!(view.handle(click("board-todo-open")), Vec::<Effect>::new());
+    let tree = view.render();
+    assert!(find(&tree, "modal-board-todo").is_some());
     view.handle(input("board-todo-title", "补齐会话解析器"));
     view.handle(select("board-todo-priority", "2"));
     let effects = view.handle(click("board-todo-create"));
@@ -642,5 +645,164 @@ fn code_view_add_to_chat_appends_an_attachment() {
     assert!(
         flat_text(&tree).contains("file:src/main.rs:3-9"),
         "附件芯片要出现在输入区"
+    );
+}
+
+#[test]
+fn approval_panel_is_structured_and_shows_the_queue_length() {
+    let mut view = fixture();
+    view.apply(ViewUpdate::PermissionRequested {
+        request: permission(),
+    });
+    let mut second = permission();
+    second.request_id = "req-2".to_string();
+    second.title = "写入 src/main.rs".to_string();
+    second.kind = "diff".to_string();
+    second.summary = "修改：src/main.rs".to_string();
+    view.apply(ViewUpdate::PermissionRequested { request: second });
+
+    let tree = view.render();
+    must(tree.validate());
+    let text = flat_text(&tree);
+    for expected in [
+        "文件改动",
+        "写入 src/main.rs",
+        "修改：src/main.rs",
+        "允许一次",
+        "本会话",
+        "待审批队列：共 2 条",
+    ] {
+        assert!(text.contains(expected), "审批详情缺少 {expected}：{text}");
+    }
+
+    // 点击的是当前请求（req-2）的选项，队列里的 req-1 不应被误批。
+    assert_eq!(
+        view.handle(click("approval-option-0")),
+        vec![Effect::ApprovePermission {
+            session_id: "s1".to_string(),
+            request_id: "req-2".to_string(),
+            option_id: "allow-once".to_string(),
+        }]
+    );
+    let tree = view.render();
+    assert!(flat_text(&tree).contains("执行命令"));
+}
+
+#[test]
+fn per_file_git_status_actions_are_reachable_from_the_repo_page() {
+    let mut view = fixture();
+    view.handle(UiEvent::TabSelected {
+        id: "right-tabs".to_string(),
+        tab_id: "right-tab-repo".to_string(),
+    });
+    view.apply(ViewUpdate::GitStatus {
+        status: agents_ui::GitStatusVm {
+            branch: "main".to_string(),
+            staged: vec![agents_ui::GitFileStatusVm {
+                path: "src/main.rs".to_string(),
+                status: "M".to_string(),
+                ..agents_ui::GitFileStatusVm::default()
+            }],
+            unstaged: vec![
+                agents_ui::GitFileStatusVm {
+                    path: "README.md".to_string(),
+                    status: "M".to_string(),
+                    ..agents_ui::GitFileStatusVm::default()
+                },
+                agents_ui::GitFileStatusVm {
+                    path: "草稿.txt".to_string(),
+                    status: "?".to_string(),
+                    ..agents_ui::GitFileStatusVm::default()
+                },
+            ],
+        },
+    });
+    let tree = view.render();
+    must(tree.validate());
+    for id in [
+        "git-stage-all",
+        "git-unstage-all",
+        "git-file-stage-0",
+        "git-file-unstage-0",
+        "git-file-discard-0",
+    ] {
+        assert!(find(&tree, id).is_some(), "仓库页缺少 {id}");
+    }
+    assert_eq!(
+        view.handle(click("git-file-stage-0")),
+        vec![Effect::GitStageFile {
+            path: "README.md".to_string()
+        }]
+    );
+    assert_eq!(
+        view.handle(click("git-file-unstage-0")),
+        vec![Effect::GitUnstageFile {
+            path: "src/main.rs".to_string()
+        }]
+    );
+    assert_eq!(
+        view.handle(click("git-stage-all")),
+        vec![Effect::GitStageAll]
+    );
+    assert_eq!(
+        view.handle(click("git-unstage-all")),
+        vec![Effect::GitUnstageAll]
+    );
+
+    assert!(view.handle(click("git-file-discard-0")).is_empty());
+    let tree = view.render();
+    assert!(find(&tree, "modal-confirm-delete").is_some());
+    assert_eq!(
+        view.handle(click("confirm-delete-ok")),
+        vec![Effect::GitDiscardFile {
+            path: "README.md".to_string()
+        }]
+    );
+}
+
+#[test]
+fn worktree_list_shows_dirty_state_and_removal_goes_through_confirmation() {
+    let mut view = fixture();
+    view.handle(UiEvent::TabSelected {
+        id: "right-tabs".to_string(),
+        tab_id: "right-tab-repo".to_string(),
+    });
+    view.apply(ViewUpdate::Worktrees {
+        items: vec![
+            agents_ui::WorktreeVm {
+                path: "/repo".to_string(),
+                branch: "main".to_string(),
+                is_main: true,
+                dirty: false,
+            },
+            agents_ui::WorktreeVm {
+                path: "/repo/.worktrees/agent-1".to_string(),
+                branch: "agents/session-1".to_string(),
+                is_main: false,
+                dirty: true,
+            },
+        ],
+    });
+    let tree = view.render();
+    let text = flat_text(&tree);
+    assert!(text.contains("主工作区"));
+    assert!(text.contains("有未提交改动"));
+    assert!(find(&tree, "worktree-open-1").is_some());
+    assert!(find(&tree, "worktree-remove-1").is_some());
+
+    assert_eq!(
+        view.handle(click("worktree-open-1")),
+        vec![Effect::RevealInFileManager {
+            path: "/repo/.worktrees/agent-1".to_string()
+        }]
+    );
+    assert!(view.handle(click("worktree-remove-1")).is_empty());
+    let tree = view.render();
+    assert!(find(&tree, "modal-confirm-delete").is_some());
+    assert_eq!(
+        view.handle(click("confirm-delete-ok")),
+        vec![Effect::RemoveWorktree {
+            path: "/repo/.worktrees/agent-1".to_string()
+        }]
     );
 }

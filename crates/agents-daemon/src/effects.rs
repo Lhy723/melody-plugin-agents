@@ -183,6 +183,26 @@ pub async fn execute(services: &Services, context: &EffectContext, effect: Effec
         } => pick_path(services, &mode, &title, &purpose).await,
         Effect::AuthorizeDir { path, purpose } => authorize_dir(services, &path, &purpose).await,
         Effect::SaveFile { path, content } => save_file(services, context, &path, &content).await,
+        Effect::CreateFileEntry { root, path } => {
+            file_create_entry(services, context, &root, &path, false).await
+        }
+        Effect::CreateDirEntry { root, path } => {
+            file_create_entry(services, context, &root, &path, true).await
+        }
+        Effect::RenameEntry { root, from, to } => {
+            file_rename_entry(services, context, &root, &from, &to).await
+        }
+        Effect::DeleteEntry { root, path } => {
+            file_delete_entry(services, context, &root, &path).await
+        }
+        Effect::MoveEntry {
+            root,
+            from,
+            dest_dir,
+        } => file_move_entry(services, context, &root, &from, &dest_dir).await,
+        Effect::RevealInFileManager { path } => {
+            reveal_in_file_manager(services, context, &path).await
+        }
         Effect::OpenQuickLook { path } => open_quicklook(services, context, &path).await,
         Effect::OpenInBrowser { url } => open_in_browser(services, &url).await,
 
@@ -219,7 +239,18 @@ pub async fn execute(services: &Services, context: &EffectContext, effect: Effec
             title,
             prompt,
             agent_id,
-        } => create_todo(services, &workspace_id, &title, &prompt, &agent_id).await,
+            priority,
+        } => {
+            create_todo(
+                services,
+                &workspace_id,
+                &title,
+                &prompt,
+                &agent_id,
+                priority,
+            )
+            .await
+        }
         Effect::RunTodo { id } => run_todo(services, context, &id).await,
         Effect::MergeTodo { id } => merge_todo(services, &id).await,
         Effect::CancelTodo { id } => cancel_todo(services, &id).await,
@@ -1601,6 +1632,30 @@ fn short_id(id: &str) -> String {
 // ═══════════════════════════════════════════════════════════════════════════
 
 #[allow(clippy::too_many_arguments)]
+async fn delete_message(services: &Services, session_id: &str, message_id: &str) {
+    let repos = services.repos.clone();
+    let id = message_id.to_string();
+    let result = crate::blocking(move || {
+        repos
+            .messages
+            .delete(&id)
+            .map_err(|error| error.to_string())
+    })
+    .await;
+    match result {
+        Ok(true) => {
+            services
+                .reload(ReloadWhat::Messages(session_id.to_string()))
+                .await
+        }
+        Ok(false) => services.error("这条消息已经不存在").await,
+        Err(error) => services.error(format!("删除消息失败：{error}")).await,
+    }
+}
+
+// 参数是 effect 的完整输入（worker 的提示词、模型、推理强度、模式），拆结构体反而要
+// 在每个调用点重复构造。
+#[allow(clippy::too_many_arguments)]
 async fn send_prompt(
     services: &Services,
     context: &EffectContext,
@@ -2460,6 +2515,204 @@ fn open_repo(context: &EffectContext, extra_root: Option<&Path>) -> Result<GitRe
     }
 }
 
+/// 解析并校验「工作区根目录」参数（必须真实存在且已在授权目录内）。
+async fn file_op_root(services: &Services, context: &EffectContext, root: &str) -> Option<PathBuf> {
+    let guard = Guard::new(&context.authorized_dirs);
+    // UI 发空 root 表示「当前工作区」：相对路径仍要过授权目录校验。
+    let root = if root.trim().is_empty() {
+        match context.workspace_root.as_deref() {
+            Some(path) => path.to_string_lossy().into_owned(),
+            None => {
+                services.error("没有当前工作区，无法执行文件操作").await;
+                return None;
+            }
+        }
+    } else {
+        root.to_string()
+    };
+    match guard.resolve_dir(&root) {
+        Ok(path) => Some(path),
+        Err(error) => {
+            services.error(error).await;
+            None
+        }
+    }
+}
+
+async fn file_create_entry(
+    services: &Services,
+    context: &EffectContext,
+    root: &str,
+    path: &str,
+    dir: bool,
+) {
+    let Some(root) = file_op_root(services, context, root).await else {
+        return;
+    };
+    let rel = path.to_string();
+    let target_root = root.clone();
+    let result = crate::blocking(move || {
+        if dir {
+            files::create_dir(&target_root, &rel)
+        } else {
+            files::create_file(&target_root, &rel)
+        }
+        .map_err(|error| error.to_string())
+    })
+    .await;
+    match result {
+        Ok(created) => {
+            services
+                .notice(
+                    "success",
+                    if dir {
+                        "已新建目录"
+                    } else {
+                        "已新建文件"
+                    },
+                    created.to_string_lossy().to_string(),
+                )
+                .await;
+            services.reload(ReloadWhat::FileTree).await;
+        }
+        Err(error) => services.error(error).await,
+    }
+}
+
+async fn file_rename_entry(
+    services: &Services,
+    context: &EffectContext,
+    root: &str,
+    from: &str,
+    to: &str,
+) {
+    let Some(root) = file_op_root(services, context, root).await else {
+        return;
+    };
+    let old_display = root
+        .join(from)
+        .canonicalize()
+        .unwrap_or_else(|_| root.join(from))
+        .to_string_lossy()
+        .to_string();
+    let target_root = root.clone();
+    let (from, to) = (from.to_string(), to.to_string());
+    let result = crate::blocking(move || {
+        files::rename_entry(&target_root, &from, &to).map_err(|error| error.to_string())
+    })
+    .await;
+    match result {
+        Ok(renamed) => {
+            let new_display = renamed.to_string_lossy().to_string();
+            crate::file_tabs::retarget(services, context, &old_display, &new_display).await;
+            services.notice("success", "已重命名", new_display).await;
+            services.reload(ReloadWhat::FileTree).await;
+        }
+        Err(error) => services.error(error).await,
+    }
+}
+
+async fn file_delete_entry(services: &Services, context: &EffectContext, root: &str, path: &str) {
+    let Some(root) = file_op_root(services, context, root).await else {
+        return;
+    };
+    let display = root
+        .join(path)
+        .canonicalize()
+        .unwrap_or_else(|_| root.join(path))
+        .to_string_lossy()
+        .to_string();
+    let target_root = root.clone();
+    let rel = path.to_string();
+    let result = crate::blocking(move || {
+        files::delete_entry(&target_root, &rel).map_err(|error| error.to_string())
+    })
+    .await;
+    match result {
+        Ok(_) => {
+            crate::file_tabs::forget_path(services, context, &display).await;
+            services.notice("success", "已删除", display).await;
+            services.reload(ReloadWhat::FileTree).await;
+        }
+        Err(error) => services.error(error).await,
+    }
+}
+
+async fn file_move_entry(
+    services: &Services,
+    context: &EffectContext,
+    root: &str,
+    from: &str,
+    dest_dir: &str,
+) {
+    let Some(root) = file_op_root(services, context, root).await else {
+        return;
+    };
+    let old_display = root
+        .join(from)
+        .canonicalize()
+        .unwrap_or_else(|_| root.join(from))
+        .to_string_lossy()
+        .to_string();
+    let target_root = root.clone();
+    let (from, dest_dir) = (from.to_string(), dest_dir.to_string());
+    let result = crate::blocking(move || {
+        files::move_entry(&target_root, &from, &dest_dir).map_err(|error| error.to_string())
+    })
+    .await;
+    match result {
+        Ok(moved) => {
+            let new_display = moved.to_string_lossy().to_string();
+            crate::file_tabs::retarget(services, context, &old_display, &new_display).await;
+            services.notice("success", "已移动", new_display).await;
+            services.reload(ReloadWhat::FileTree).await;
+        }
+        Err(error) => services.error(error).await,
+    }
+}
+
+async fn reveal_in_file_manager(services: &Services, context: &EffectContext, path: &str) {
+    let candidate = {
+        let raw = PathBuf::from(path);
+        if raw.is_absolute() {
+            raw
+        } else if let Some(root) = &context.workspace_root {
+            root.join(raw)
+        } else {
+            raw
+        }
+    };
+    let resolved = candidate.canonicalize().unwrap_or(candidate);
+    let display = resolved.to_string_lossy().to_string();
+    let (program, args) = files::reveal_command(&resolved);
+    if !os_ui_enabled() {
+        services
+            .notice(
+                "info",
+                "定位计划（测试环境不启动系统文件管理器）",
+                format!("{program} {}", args.join(" ")),
+            )
+            .await;
+        return;
+    }
+    let result = crate::blocking(move || {
+        std::process::Command::new(program)
+            .args(args)
+            .spawn()
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    })
+    .await;
+    match result {
+        Ok(()) => {
+            services
+                .notice("success", "已在文件管理器中定位", display)
+                .await
+        }
+        Err(error) => services.error(format!("无法打开文件管理器：{error}")).await,
+    }
+}
+
 async fn git_index(services: &Services, context: &EffectContext, path: &str, stage: bool) {
     let repo = match open_repo(context, Some(services.env.config_dir())) {
         Ok(repo) => repo,
@@ -2500,6 +2753,159 @@ async fn git_index(services: &Services, context: &EffectContext, path: &str, sta
             push_git_status(services, context).await;
         }
         Err(error) => services.error(format!("Git 操作失败：{error}")).await,
+    }
+}
+
+async fn git_index_all(services: &Services, context: &EffectContext, stage: bool) {
+    let repo = match open_repo(context, Some(services.env.config_dir())) {
+        Ok(repo) => repo,
+        Err(error) => {
+            services.error(error).await;
+            return;
+        }
+    };
+    let result = crate::blocking(move || {
+        if stage {
+            repo.stage_all().map_err(|error| error.to_string())
+        } else {
+            repo.unstage_all().map_err(|error| error.to_string())
+        }
+    })
+    .await;
+    match result {
+        Ok(()) => {
+            services
+                .notice(
+                    "success",
+                    if stage {
+                        "已暂存全部改动"
+                    } else {
+                        "已取消暂存全部改动"
+                    },
+                    "",
+                )
+                .await;
+            push_git_status(services, context).await;
+        }
+        Err(error) => services.error(format!("Git 操作失败：{error}")).await,
+    }
+}
+
+async fn git_discard_file(services: &Services, context: &EffectContext, path: &str) {
+    let repo = match open_repo(context, Some(services.env.config_dir())) {
+        Ok(repo) => repo,
+        Err(error) => {
+            services.error(error).await;
+            return;
+        }
+    };
+    let relative = match repo.repo_relative(Path::new(path)) {
+        Ok(value) => value,
+        Err(error) => {
+            services.error(format!("路径不在工作区内：{error}")).await;
+            return;
+        }
+    };
+    let display = path.to_string();
+    let for_task = relative.clone();
+    let result =
+        crate::blocking(move || repo.discard(&[for_task]).map_err(|error| error.to_string())).await;
+    match result {
+        Ok(()) => {
+            services
+                .notice("success", "已丢弃改动", display.clone())
+                .await;
+            push_git_status(services, context).await;
+            if services.open_files.get(&display).is_some() {
+                open_file(services, context, &display).await;
+            }
+        }
+        Err(error) => services.error(format!("丢弃改动失败：{error}")).await,
+    }
+}
+
+/// 把逐文件 Git 状态推给 UI。
+pub async fn push_git_status(services: &Services, context: &EffectContext) {
+    let repo = match open_repo(context, None) {
+        Ok(repo) => repo,
+        Err(_) => {
+            services
+                .update(ViewUpdate::GitStatus {
+                    status: agents_ui::GitStatusVm::default(),
+                })
+                .await;
+            return;
+        }
+    };
+    let listed = crate::blocking(move || {
+        let branch = repo.current_branch().ok().flatten().unwrap_or_default();
+        let status = repo.status().map_err(|error| error.to_string())?;
+        Ok((branch, status))
+    })
+    .await;
+    let Ok((branch, status)) = listed else {
+        return;
+    };
+    let mut staged = Vec::new();
+    let mut unstaged = Vec::new();
+    for file in &status.files {
+        let vm = agents_ui::GitFileStatusVm {
+            path: file.path.clone(),
+            status: if file.untracked {
+                "?".to_string()
+            } else if file.staged {
+                file.index_status.to_string()
+            } else {
+                file.worktree_status.to_string()
+            },
+            old_path: file.old_path.clone(),
+            additions: None,
+            deletions: None,
+        };
+        if file.staged {
+            staged.push(vm);
+        } else {
+            unstaged.push(vm);
+        }
+    }
+    services
+        .update(ViewUpdate::GitStatus {
+            status: agents_ui::GitStatusVm {
+                branch,
+                staged,
+                unstaged,
+            },
+        })
+        .await;
+}
+
+/// 把 Worktree 列表（含未提交改动标记）推给 UI。
+pub async fn push_worktrees(services: &Services, context: &EffectContext) {
+    let repo = match open_repo(context, None) {
+        Ok(repo) => repo,
+        Err(_) => {
+            services
+                .update(ViewUpdate::Worktrees { items: Vec::new() })
+                .await;
+            return;
+        }
+    };
+    let listed = crate::blocking(move || {
+        let items = repo.list_worktrees().map_err(|error| error.to_string())?;
+        Ok(items
+            .into_iter()
+            .map(|worktree| agents_ui::WorktreeVm {
+                dirty: repo.worktree_dirty(&worktree.path).unwrap_or(false),
+                path: worktree.path.to_string_lossy().to_string(),
+                branch: worktree.branch.clone().unwrap_or_default(),
+                is_main: worktree.is_main,
+            })
+            .collect::<Vec<_>>())
+    })
+    .await;
+    match listed {
+        Ok(items) => services.update(ViewUpdate::Worktrees { items }).await,
+        Err(error) => eprintln!("melody.agents：读取 Worktree 列表失败：{error}"),
     }
 }
 
@@ -11329,6 +11735,7 @@ mod p1_tests {
         // 造两条「运行中」的委托占满名额（register 会同时占用并发名额）。
         for index in 0..2 {
             let record = crate::delegations::Record {
+                session_id: None,
                 // 手工 id 不占用分配器的序号：新委托仍从 delegation-1 开始。
                 task_id: format!("busy-{index}"),
                 agent: "Claude Code".to_string(),

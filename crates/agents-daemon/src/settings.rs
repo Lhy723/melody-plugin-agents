@@ -131,6 +131,87 @@ pub fn save_persisted(config_dir: &std::path::Path, values: &SettingsValues) -> 
     std::fs::rename(&temporary, &path).map_err(|error| error.to_string())
 }
 
+/// 一次性迁移的结果。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LegacyMigration {
+    /// 真正写进 `settings.json` 的键（用于提示用户）。
+    pub migrated: Vec<String>,
+    /// 已经迁移过、这次什么都没做。
+    pub already_migrated: bool,
+}
+
+/// 把旧版宿主设置里的插件私有键一次性搬进 `settings.json`。
+///
+/// 规则（无损优先）：
+/// - 私有文件里已经有该键的值时**不覆盖**：文件是用户后来在插件设置页改的，
+///   宿主的旧快照更旧；
+/// - 只有宿主确实带了这个键（值非空）才搬；
+/// - 搬完写标记 [`KEY_LEGACY_MIGRATED`]，之后启动不再重复扫描；
+/// - 宿主没带旧键时不动标记：老版本升级路径可能晚一轮才把旧值送进来。
+pub fn migrate_legacy_host_settings(
+    config_dir: &std::path::Path,
+    host: &SettingsValues,
+) -> LegacyMigration {
+    let mut persisted = load_persisted(config_dir);
+    if persisted
+        .get(KEY_LEGACY_MIGRATED)
+        .and_then(SettingValue::as_bool)
+        .unwrap_or(false)
+    {
+        return LegacyMigration {
+            migrated: Vec::new(),
+            already_migrated: true,
+        };
+    }
+    let mut migrated = Vec::new();
+    for key in LEGACY_HOST_KEYS {
+        let Some(value) = host.get(key).cloned() else {
+            continue;
+        };
+        if value_is_empty(&value) {
+            continue;
+        }
+        // 宿主每次启动都会回传 Schema 默认值；把默认值当成「用户配置」写进
+        // settings.json 会把它变成不可再被宿主覆盖的私有值，所以只迁移显式改过的项。
+        if private_defaults()
+            .into_iter()
+            .find(|(name, _)| *name == key)
+            .is_some_and(|(_, default)| value == default)
+        {
+            continue;
+        }
+        if persisted
+            .get(key)
+            .is_some_and(|existing| !value_is_empty(existing))
+        {
+            continue;
+        }
+        persisted.insert(key.to_string(), value);
+        migrated.push(key.to_string());
+    }
+    if migrated.is_empty() {
+        return LegacyMigration::default();
+    }
+    persisted.insert(KEY_LEGACY_MIGRATED.to_string(), SettingValue::Bool(true));
+    // 写失败时内存合并仍会用到宿主旧值（`from_host_and_persisted` 兜底），
+    // 下次启动还会再试一次迁移，因此这里只报告、不 panic。
+    if let Err(error) = save_persisted(config_dir, &persisted) {
+        eprintln!("melody.agents：迁移旧设置失败：{error}");
+    }
+    LegacyMigration {
+        migrated,
+        already_migrated: false,
+    }
+}
+
+/// `SettingValue` 是否为空值（空文本 / 没有数字）。
+fn value_is_empty(value: &SettingValue) -> bool {
+    match value {
+        SettingValue::Text(text) => text.trim().is_empty(),
+        _ => false,
+    }
+}
+
 /// headless（Docker）模式的初始设置快照。
 ///
 /// 没有宿主推 `start` 帧，因此这里给出一份「打开本地服务」的默认值：容器里唯一
@@ -785,5 +866,148 @@ mod tests {
             }
             other => panic!("git_provider 必须是 select：{other:?}"),
         }
+    }
+
+    #[test]
+    fn manifest_only_declares_host_managed_settings() -> Result<(), Box<dyn std::error::Error>> {
+        let text =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../plugin.toml"))?;
+        let manifest: agents_protocol::PluginManifest = toml::from_str(&text)?;
+        let keys: Vec<&str> = manifest.settings.iter().map(|field| field.key()).collect();
+        assert_eq!(
+            keys,
+            vec![
+                KEY_DEFAULT_AGENT,
+                KEY_ENABLE_LOCAL_SERVER,
+                KEY_LOCAL_SERVER_PORT,
+                KEY_ENABLE_NOTIFICATIONS,
+                KEY_TERMINAL_SHELL
+            ],
+            "宿主设置只剩 5 项由宿主托管的策略/边界配置"
+        );
+        for private in private_schema() {
+            assert!(
+                !keys.contains(&private.key.as_str()),
+                "私有项 {} 不能再出现在清单里",
+                private.key
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn private_schema_matches_the_ui_schema() {
+        let daemon: Vec<String> = private_schema().into_iter().map(|spec| spec.key).collect();
+        let ui: Vec<String> = agents_ui::private_setting_schema()
+            .into_iter()
+            .map(|spec| spec.key)
+            .collect();
+        assert_eq!(daemon, ui, "daemon 校验与 UI 渲染必须是同一组私有键");
+    }
+
+    #[test]
+    fn host_managed_keys_are_not_written_to_the_private_file(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let mut values = SettingsValues::new();
+        values.insert(
+            KEY_DEFAULT_AGENT,
+            SettingValue::Text("codex-cli".to_string()),
+        );
+        values.insert(KEY_LOCAL_SERVER_PORT, SettingValue::Number(9000.0));
+        values.insert(KEY_MAX_PARALLEL, SettingValue::Number(6.0));
+        save_persisted(dir.path(), &values)?;
+        let text = std::fs::read_to_string(settings_path(dir.path()))?;
+        assert!(
+            !text.contains("default_agent"),
+            "宿主键不写私有文件：{text}"
+        );
+        assert!(
+            !text.contains("local_server_port"),
+            "宿主键不写私有文件：{text}"
+        );
+        assert!(text.contains("max_parallel"), "私有键必须保留：{text}");
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_host_settings_migrate_once_without_loss() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let mut host = SettingsValues::new();
+        host.insert(
+            KEY_DEFAULT_WORKSPACE,
+            SettingValue::Text("/Users/me/code".to_string()),
+        );
+        host.insert(KEY_MAX_PARALLEL, SettingValue::Number(9.0));
+        host.insert(KEY_GIT_PROVIDER, SettingValue::Text("gitlab".to_string()));
+        let report = migrate_legacy_host_settings(dir.path(), &host);
+        assert_eq!(
+            report.migrated,
+            vec![
+                KEY_DEFAULT_WORKSPACE.to_string(),
+                KEY_MAX_PARALLEL.to_string(),
+                KEY_GIT_PROVIDER.to_string()
+            ]
+        );
+        let persisted = load_persisted(dir.path());
+        assert_eq!(
+            persisted
+                .get(KEY_DEFAULT_WORKSPACE)
+                .and_then(SettingValue::as_text),
+            Some("/Users/me/code")
+        );
+        assert_eq!(
+            persisted
+                .get(KEY_MAX_PARALLEL)
+                .and_then(SettingValue::as_number),
+            Some(9.0)
+        );
+        assert_eq!(
+            persisted
+                .get(KEY_LEGACY_MIGRATED)
+                .and_then(SettingValue::as_bool),
+            Some(true)
+        );
+
+        // 第二次启动：标记已迁移，不再重复搬；宿主旧值也不能覆盖文件里的值。
+        let mut host_later = SettingsValues::new();
+        host_later.insert(KEY_MAX_PARALLEL, SettingValue::Number(2.0));
+        let second = migrate_legacy_host_settings(dir.path(), &host_later);
+        assert!(second.already_migrated);
+        assert!(second.migrated.is_empty());
+        let settings = Settings::from_host_and_persisted(host_later, load_persisted(dir.path()));
+        assert_eq!(settings.max_parallel(), 9.0 as usize, "私有文件是真源");
+
+        // 已经存在的私有值不能被迁移覆盖（文件里是用户后来改的值）。
+        std::fs::write(settings_path(dir.path()), "{}")?;
+        let mut private = SettingsValues::new();
+        private.insert(KEY_MAX_PARALLEL, SettingValue::Number(5.0));
+        save_persisted(dir.path(), &private)?;
+        let mut host_old = SettingsValues::new();
+        host_old.insert(KEY_MAX_PARALLEL, SettingValue::Number(12.0));
+        let report = migrate_legacy_host_settings(dir.path(), &host_old);
+        assert!(report.migrated.is_empty(), "已有私有值优先，不覆盖");
+        assert_eq!(
+            load_persisted(dir.path())
+                .get(KEY_MAX_PARALLEL)
+                .and_then(SettingValue::as_number),
+            Some(5.0)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn empty_legacy_values_do_not_mark_migration_done() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let mut host = SettingsValues::new();
+        host.insert(KEY_DEFAULT_WORKSPACE, SettingValue::Text(String::new()));
+        let report = migrate_legacy_host_settings(dir.path(), &host);
+        assert!(report.migrated.is_empty());
+        let persisted = load_persisted(dir.path());
+        assert!(
+            persisted.get(KEY_LEGACY_MIGRATED).is_none(),
+            "没搬东西不写标记"
+        );
+        Ok(())
     }
 }

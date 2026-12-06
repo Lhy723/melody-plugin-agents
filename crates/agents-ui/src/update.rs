@@ -17,10 +17,10 @@ use crate::model::ViewSelectOption;
 use crate::model::{
     AutomationRunVm, AutomationVm, BoardCardVm, BranchVm, BrowserAuditVm, BrowserTabVm, CheckVm,
     CommitVm, ConsoleEntryVm, CustomAgentVm, DelegationVm, DiffVm, DomNodeVm, FileNodeVm,
-    FileTabVm, IssueVm, McpBackupVm, McpInstallPreviewVm, McpRegistryItemVm, McpServerVm,
-    MessageVm, NoticeVm, OpenFileVm, PermissionVm, PullVm, RepoConnectionVm, ScreenshotVm,
-    SearchHitVm, SessionVm, SkillVm, TerminalPaneVm, TodoVm, TokenSummaryVm, ToolCallVm,
-    UsageToday, WorkspaceVm,
+    FileTabVm, GitStatusVm, IssueVm, McpBackupVm, McpInstallPreviewVm, McpRegistryItemVm,
+    McpServerVm, MessageVm, NoticeVm, OpenFileVm, PermissionVm, PullVm, RepoConnectionVm,
+    ScreenshotVm, SearchHitVm, SessionVm, SkillVm, TerminalPaneVm, TodoVm, TokenSummaryVm,
+    ToolCallVm, UsageToday, WorkspaceVm, WorktreeVm,
 };
 
 /// 一次数据注入。

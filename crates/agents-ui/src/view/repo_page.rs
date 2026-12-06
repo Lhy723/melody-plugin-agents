@@ -52,6 +52,137 @@ impl AgentsView {
         )
     }
 
+    /// 逐文件 Git 状态：已暂存与未暂存/未跟踪两份列表。
+    pub(crate) fn build_git_status_section(&self) -> ViewNode {
+        let status = &self.git_status;
+        let mut header = vec![
+            text("改动文件"),
+            ViewNode::Spacer,
+            muted_text(format!(
+                "已暂存 {} · 未暂存 {}",
+                status.staged.len(),
+                status.unstaged.len()
+            )),
+        ];
+        if !status.is_clean() {
+            header.push(small_button(GIT_STAGE_ALL, "全部暂存", Some("plus")));
+            header.push(small_button(GIT_UNSTAGE_ALL, "全部取消暂存", Some("minus")));
+        }
+        let mut children = vec![hstack_wrap(header)];
+        if status.is_clean() {
+            children.push(muted_text("工作区没有改动"));
+            return vstack_gap(Spacing::Xs, children);
+        }
+        let staged_len = status.staged.len();
+        if staged_len > 0 {
+            children.push(muted_text(format!("已暂存（{staged_len}）")));
+            for (index, file) in status.staged.iter().enumerate() {
+                children.push(self.build_git_file_row(file, index, true, index));
+            }
+        }
+        if !status.unstaged.is_empty() {
+            children.push(muted_text(format!(
+                "未暂存 / 未跟踪（{}）",
+                status.unstaged.len()
+            )));
+            for (index, file) in status.unstaged.iter().enumerate() {
+                // 打开文件的 id 要和已暂存列表共享编号空间，避免 DuplicateId。
+                children.push(self.build_git_file_row(file, index, false, staged_len + index));
+            }
+        }
+        vstack_gap(Spacing::Xs, children)
+    }
+
+    fn build_git_file_row(
+        &self,
+        file: &GitFileStatusVm,
+        index: usize,
+        staged: bool,
+        open_index: usize,
+    ) -> ViewNode {
+        let mut row = vec![
+            badge(file.status.clone(), ColorToken::Muted),
+            small_button(
+                &format!("{GIT_FILE_OPEN_PREFIX}{open_index}"),
+                crate::text::truncate_chars(&file.path, 60),
+                Some("file-code"),
+            ),
+            ViewNode::Spacer,
+        ];
+        if let Some(old) = file.old_path.as_deref().filter(|old| *old != file.path) {
+            row.push(muted_text(format!(
+                "← {}",
+                crate::text::truncate_chars(old, 40)
+            )));
+        }
+        if let (Some(additions), Some(deletions)) = (file.additions, file.deletions) {
+            row.push(muted_text(format!("+{additions} −{deletions}")));
+        }
+        if staged {
+            row.push(small_button(
+                &format!("{GIT_FILE_UNSTAGE_PREFIX}{index}"),
+                "取消暂存",
+                Some("minus"),
+            ));
+        } else {
+            row.push(small_button(
+                &format!("{GIT_FILE_STAGE_PREFIX}{index}"),
+                "暂存",
+                Some("plus"),
+            ));
+            row.push(ViewNode::Button {
+                id: format!("{GIT_FILE_DISCARD_PREFIX}{index}"),
+                label: "丢弃".to_string(),
+                style: ButtonStyle::Ghost,
+                disabled: false,
+                icon: Some("trash".to_string()),
+                tooltip: Some("丢弃这个文件的未暂存改动（需二次确认）".to_string()),
+                loading: false,
+                size: ControlSize::Sm,
+            });
+        }
+        hstack_wrap(row)
+    }
+
+    /// Worktree 列表：路径、分支、主工作区 / 未提交改动标记与删除入口。
+    pub(crate) fn build_worktrees_section(&self) -> ViewNode {
+        let mut children = vec![hstack(vec![
+            text("Worktree"),
+            ViewNode::Spacer,
+            muted_text(format!("{} 个", self.worktrees.len())),
+        ])];
+        if self.worktrees.is_empty() {
+            children.push(muted_text("没有 Worktree（或当前目录不是 Git 仓库）"));
+            return vstack_gap(Spacing::Xs, children);
+        }
+        for (index, worktree) in self.worktrees.iter().enumerate() {
+            let mut row = vec![small_button(
+                &format!("{WORKTREE_OPEN_PREFIX}{index}"),
+                crate::text::truncate_chars(&worktree.path, 64),
+                Some("folder-git-2"),
+            )];
+            if worktree.is_main {
+                row.push(badge("主工作区", ColorToken::Accent));
+            }
+            if worktree.dirty {
+                row.push(badge("有未提交改动", ColorToken::Warning));
+            }
+            if !worktree.branch.is_empty() {
+                row.push(muted_text(&worktree.branch));
+            }
+            row.push(ViewNode::Spacer);
+            if !worktree.is_main {
+                row.push(small_button(
+                    &format!("{WORKTREE_REMOVE_PREFIX}{index}"),
+                    "删除",
+                    Some("trash"),
+                ));
+            }
+            children.push(hstack_wrap(row));
+        }
+        vstack_gap(Spacing::Xs, children)
+    }
+
     /// 最近提交（Git 面板）：只读展示，不提供改写历史的入口。
     pub(crate) fn build_commits_section(&self) -> ViewNode {
         let mut children = vec![hstack_wrap(vec![

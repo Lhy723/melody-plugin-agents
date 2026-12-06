@@ -2184,6 +2184,25 @@ impl App {
             );
             vm.output_preview = convert::preview_json(&update.raw_output);
         }
+        if let Some(path) = update
+            .content
+            .iter()
+            .flatten()
+            .find_map(|content| match content {
+                agents_acp::ToolCallContent::Diff { path, .. } => Some(path.clone()),
+                _ => None,
+            })
+        {
+            vm.diff_path = Some(path);
+        }
+        if vm.status != agents_ui::ToolCallStatus::Running {
+            let key = tool_timing_key(session_id, &vm.id);
+            if let Some(started) = self.tool_started.remove(&key) {
+                let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                vm.elapsed_ms = Some(elapsed);
+                vm.elapsed_label = convert::format_elapsed(elapsed);
+            }
+        }
         let message_id = turn.message_id.clone();
         turn.upsert_tool(vm.clone());
         {
@@ -2236,12 +2255,18 @@ impl App {
             .map(|location| location.path.clone())
             .unwrap_or_default();
         let permission = PermissionVm {
-            session_id: session_id.to_string(),
-            request_id: crate::acp_manager::encode_rpc_id(&request_id),
-            title: if request.tool_call.title.trim().is_empty() {
-                "权限审批".to_string()
+            kind: convert::approval_kind(Some(&request.tool_call), &title, &detail),
+            summary: if target.is_empty() {
+                format!(
+                    "{}：{}",
+                    convert::tool_kind_label(&request.tool_call.kind),
+                    title
+                )
             } else {
-                request.tool_call.title.clone()
+                format!(
+                    "{}：{target}",
+                    convert::tool_kind_label(&request.tool_call.kind)
+                )
             },
             queued_count: 1,
             session_id: session_id.to_string(),

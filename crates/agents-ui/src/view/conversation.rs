@@ -676,33 +676,66 @@ impl AgentsView {
         let expanded = self.accordion_open(&ids.tool_accordion, "tools");
         let shown = message.tool_calls.len().min(MAX_TOOL_CARDS);
         let mut cards: Vec<ViewNode> = Vec::with_capacity(shown + 1);
-        for call in message.tool_calls.iter().take(shown) {
-            cards.push(plain_box(
-                Spacing::Sm,
-                vstack_gap(
-                    Spacing::Xs,
-                    vec![
-                        hstack(vec![
-                            badge(call.status.label(), tool_tone(call.status)),
-                            ViewNode::Text {
-                                id: None,
-                                content: crate::text::truncate_chars(&call.name, 64),
-                                style: TextStyle {
-                                    size: TextSize::Sm,
-                                    weight: TextWeight::Medium,
-                                    ..TextStyle::default()
-                                },
-                            },
-                            ViewNode::Spacer,
-                            muted_text(call.elapsed_label.clone()),
-                        ]),
-                        muted_text(crate::text::truncate_chars(
-                            &call.summary,
-                            TOOL_SUMMARY_CHARS,
-                        )),
-                    ],
-                ),
-            ));
+        for (index, call) in message.tool_calls.iter().take(shown).enumerate() {
+            let mut rows = vec![
+                hstack(vec![
+                    badge(call.status.label(), tool_tone(call.status)),
+                    ViewNode::Text {
+                        id: None,
+                        content: crate::text::truncate_chars(&call.name, 64),
+                        style: TextStyle {
+                            size: TextSize::Sm,
+                            weight: TextWeight::Medium,
+                            ..TextStyle::default()
+                        },
+                    },
+                    ViewNode::Spacer,
+                    muted_text(call.elapsed_label.clone()),
+                ]),
+                muted_text(crate::text::truncate_chars(
+                    &call.summary,
+                    TOOL_SUMMARY_CHARS,
+                )),
+            ];
+            if expanded {
+                if let Some(preview) = call
+                    .input_preview
+                    .as_deref()
+                    .filter(|text| !text.trim().is_empty())
+                {
+                    rows.push(muted_text("入参"));
+                    rows.push(muted_text(preview));
+                }
+                if let Some(preview) = call
+                    .output_preview
+                    .as_deref()
+                    .filter(|text| !text.trim().is_empty())
+                {
+                    rows.push(muted_text("输出"));
+                    rows.push(muted_text(preview));
+                }
+                if let Some(path) = call
+                    .diff_path
+                    .as_deref()
+                    .filter(|path| !path.trim().is_empty())
+                {
+                    rows.push(hstack(vec![
+                        muted_text(path),
+                        ViewNode::Spacer,
+                        ViewNode::Button {
+                            id: format!("{MSG_TOOL_OPEN_PREFIX}{}--{index}", ids.stem()),
+                            label: "在代码页打开".to_string(),
+                            style: ButtonStyle::Secondary,
+                            disabled: false,
+                            icon: Some("file-code".to_string()),
+                            tooltip: Some(path.to_string()),
+                            loading: false,
+                            size: ControlSize::Sm,
+                        },
+                    ]));
+                }
+            }
+            cards.push(plain_box(Spacing::Sm, vstack_gap(Spacing::Xs, rows)));
         }
         let hidden = message.tool_calls.len().saturating_sub(shown);
         if hidden > 0 {

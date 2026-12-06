@@ -143,10 +143,25 @@ impl AgentsView {
         )
     }
 
-    fn build_todo_composer(&self) -> ViewNode {
-        let can_create = self.active_workspace.is_some();
-        vstack_gap(
-            Spacing::Xs,
+    /// 「新建待办」弹窗：标题 / 提示词 / Agent / 工作区 / 优先级。
+    pub(crate) fn build_todo_modal(&self) -> ViewNode {
+        let mut workspace_options = self
+            .workspaces
+            .iter()
+            .map(|workspace| agents_protocol::ViewSelectOption {
+                value: workspace.id.clone(),
+                label: workspace.name.clone(),
+            })
+            .collect::<Vec<_>>();
+        if workspace_options.is_empty() {
+            workspace_options.push(agents_protocol::ViewSelectOption {
+                value: self.todo_workspace.clone(),
+                label: "未选择工作区".to_string(),
+            });
+        }
+        let can_create = self.active_workspace.is_some() || !self.todo_workspace.trim().is_empty();
+        let child = vstack_gap(
+            Spacing::Sm,
             vec![
                 ViewNode::Input {
                     id: BOARD_TODO_TITLE.to_string(),

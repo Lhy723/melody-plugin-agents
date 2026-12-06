@@ -2384,6 +2384,46 @@ impl AgentsView {
             BOARD_REFRESH => effects.push(Effect::Refresh {
                 what: "board".to_string(),
             }),
+            BOARD_TODO_OPEN => {
+                if self.begin_modal() {
+                    self.todo_workspace = self.active_workspace.clone().unwrap_or_default();
+                    self.board_todo_open = true;
+                }
+            }
+            BOARD_TODO_CANCEL_MODAL => self.board_todo_open = false,
+            FILE_OP_CANCEL => self.file_op = None,
+            FILE_OP_OK => {
+                if let Some(draft) = self.file_op.take() {
+                    let path = draft.path.trim().to_string();
+                    let target = draft.target.trim().to_string();
+                    if !path.is_empty() {
+                        let effect = match draft.kind {
+                            FileOpKind::NewFile => Some(Effect::CreateFileEntry {
+                                root: String::new(),
+                                path,
+                            }),
+                            FileOpKind::NewDir => Some(Effect::CreateDirEntry {
+                                root: String::new(),
+                                path,
+                            }),
+                            FileOpKind::Rename if !target.is_empty() => Some(Effect::RenameEntry {
+                                root: String::new(),
+                                from: path,
+                                to: target,
+                            }),
+                            FileOpKind::Move if !target.is_empty() => Some(Effect::MoveEntry {
+                                root: String::new(),
+                                from: path,
+                                dest_dir: target,
+                            }),
+                            _ => None,
+                        };
+                        if let Some(effect) = effect {
+                            effects.push(effect);
+                        }
+                    }
+                }
+            }
             BOARD_TODO_CREATE => {
                 let title = self.todo_title.trim().to_string();
                 let workspace_id = if self.todo_workspace.trim().is_empty() {
@@ -2715,6 +2755,82 @@ impl AgentsView {
             CENTER_DIFF_REFRESH | RIGHT_DIFF_REFRESH => {
                 if let Some(path) = self.selected_path() {
                     effects.push(Effect::GitDiff { path });
+                }
+            }
+            GIT_STAGE_ALL => effects.push(Effect::GitStageAll),
+            GIT_UNSTAGE_ALL => effects.push(Effect::GitUnstageAll),
+            id if id.starts_with(GIT_FILE_OPEN_PREFIX) => {
+                let index = parse_index(id.trim_start_matches(GIT_FILE_OPEN_PREFIX));
+                let staged_len = self.git_status.staged.len();
+                let path = if index < staged_len {
+                    self.git_status.staged.get(index)
+                } else {
+                    self.git_status.unstaged.get(index - staged_len)
+                }
+                .map(|file| file.path.clone());
+                if let Some(path) = path {
+                    self.file_selected = Some(path.clone());
+                    self.file_loading = true;
+                    effects.push(Effect::GitDiff { path: path.clone() });
+                    effects.push(Effect::OpenFile { path });
+                }
+            }
+            id if id.starts_with(GIT_FILE_STAGE_PREFIX) => {
+                let index = parse_index(id.trim_start_matches(GIT_FILE_STAGE_PREFIX));
+                if let Some(file) = self.git_status.unstaged.get(index) {
+                    effects.push(Effect::GitStageFile {
+                        path: file.path.clone(),
+                    });
+                }
+            }
+            id if id.starts_with(GIT_FILE_UNSTAGE_PREFIX) => {
+                let index = parse_index(id.trim_start_matches(GIT_FILE_UNSTAGE_PREFIX));
+                if let Some(file) = self.git_status.staged.get(index) {
+                    effects.push(Effect::GitUnstageFile {
+                        path: file.path.clone(),
+                    });
+                }
+            }
+            id if id.starts_with(GIT_FILE_DISCARD_PREFIX) => {
+                let index = parse_index(id.trim_start_matches(GIT_FILE_DISCARD_PREFIX));
+                let path = self
+                    .git_status
+                    .unstaged
+                    .get(index)
+                    .map(|file| file.path.clone());
+                if let Some(path) = path {
+                    // 丢弃未暂存改动不可逆：先二次确认。
+                    if !self.begin_modal() {
+                        return;
+                    }
+                    self.confirm_delete = Some(DeleteConfirm {
+                        label: path.clone(),
+                        target: DeleteTarget::GitFile(path),
+                    });
+                }
+            }
+            id if id.starts_with(WORKTREE_OPEN_PREFIX) => {
+                let index = parse_index(id.trim_start_matches(WORKTREE_OPEN_PREFIX));
+                if let Some(worktree) = self.worktrees.get(index) {
+                    effects.push(Effect::RevealInFileManager {
+                        path: worktree.path.clone(),
+                    });
+                }
+            }
+            id if id.starts_with(WORKTREE_REMOVE_PREFIX) => {
+                let index = parse_index(id.trim_start_matches(WORKTREE_REMOVE_PREFIX));
+                let path = self
+                    .worktrees
+                    .get(index)
+                    .map(|worktree| worktree.path.clone());
+                if let Some(path) = path {
+                    if !self.begin_modal() {
+                        return;
+                    }
+                    self.confirm_delete = Some(DeleteConfirm {
+                        label: path.clone(),
+                        target: DeleteTarget::Worktree(path),
+                    });
                 }
             }
             CENTER_STAGE | RIGHT_STAGE => {
@@ -6021,6 +6137,61 @@ impl AgentsView {
             .map(|(key, _)| key.clone())
     }
 
+    /// 消息操作按钮 id → (会话 id, 消息 id)。按钮后缀是消息节点 stem。
+    fn message_for_action_node(&self, node_id: &str, prefix: &str) -> Option<(String, String)> {
+        let stem = node_id.strip_prefix(prefix)?;
+        self.message_nodes
+            .iter()
+            .find(|(_, ids)| ids.stem() == stem)
+            .map(|(key, _)| key.clone())
+    }
+
+    fn message_vm(&self, session_id: &str, message_id: &str) -> Option<&MessageVm> {
+        self.messages
+            .get(session_id)?
+            .iter()
+            .find(|message| message.id == message_id)
+    }
+
+    /// 切到某个会话（侧栏、委托卡片、返回父会话共用一条路径）。
+    fn jump_to_session(&mut self, session_id: &str, effects: &mut Vec<Effect>) {
+        self.active_session = Some(session_id.to_string());
+        self.messages_loading = true;
+        if let Some(session) = self.sessions.iter().find(|s| s.id == session_id) {
+            if !session.agent_id.is_empty() {
+                self.composer.agent = session.agent_id.clone();
+            }
+        }
+        self.open_center_session(session_id);
+        effects.push(Effect::SelectSession {
+            id: session_id.to_string(),
+        });
+    }
+
+    /// 委托卡片能跳到的子会话：优先运行期记录的 id，历史记录按父会话 +
+    /// 标题前缀回退匹配。
+    fn delegation_child_session_id(&self, delegation: &DelegationVm) -> Option<String> {
+        if let Some(id) = &delegation.session_id {
+            if self.sessions.iter().any(|session| &session.id == id) {
+                return Some(id.clone());
+            }
+        }
+        let expected = format!(
+            "委托：{}",
+            crate::text::truncate_chars(&delegation.prompt, 40)
+        );
+        let parent = match &delegation.parent_session_id {
+            Some(parent) => parent,
+            None => self.active_session.as_ref()?,
+        };
+        self.sessions
+            .iter()
+            .find(|session| {
+                session.parent_id.as_deref() == Some(parent.as_str()) && session.title == expected
+            })
+            .map(|session| session.id.clone())
+    }
+
     /// 把数据库里的分栏比例恢复成当前布局。
     ///
     /// 0.0 / 越界值表示「这一列还没写过」，保持当前值不动 —— 老数据没有这两列，
@@ -6819,5 +6990,182 @@ mod tests {
         assert_eq!(parse_index("3"), 3);
         assert_eq!(parse_index("abc"), usize::MAX);
         assert_eq!(parse_index("-1"), usize::MAX);
+    }
+
+    #[test]
+    fn terminal_buffers_are_tracked_per_pane() {
+        let mut view = AgentsView::default();
+        for (pane_id, title) in [("term-1", "zsh 1"), ("term-2", "zsh 2")] {
+            view.apply(ViewUpdate::TerminalOpened {
+                pane: TerminalPaneVm {
+                    pane_id: pane_id.to_string(),
+                    title: title.to_string(),
+                    cols: 80,
+                    rows: 24,
+                },
+            });
+        }
+        view.apply(ViewUpdate::TerminalOutput {
+            pane_id: "term-1".to_string(),
+            bytes: 10,
+        });
+        view.apply(ViewUpdate::TerminalOutput {
+            pane_id: "term-2".to_string(),
+            bytes: 3,
+        });
+        view.apply(ViewUpdate::TerminalOutput {
+            pane_id: "term-2".to_string(),
+            bytes: 4,
+        });
+        assert_eq!(view.terminal_bytes.get("term-1"), Some(&10));
+        assert_eq!(view.terminal_bytes.get("term-2"), Some(&7));
+    }
+
+    #[test]
+    fn cmd_k_is_free_and_clear_terminal_uses_cmd_shift_k() {
+        let shortcuts = page_shortcuts();
+        let clear = shortcuts
+            .iter()
+            .find(|shortcut| shortcut.id == SHORTCUT_TERMINAL_CLEAR);
+        let clear = match clear {
+            Some(shortcut) => shortcut,
+            None => panic!("缺少清空终端快捷键"),
+        };
+        assert_eq!(clear.key, "cmd+shift+k");
+        assert!(
+            shortcuts.iter().all(|shortcut| shortcut.key != "cmd+k"),
+            "cmd+k 必须让给宿主命令面板"
+        );
+
+        let mut view = AgentsView::default();
+        view.apply(ViewUpdate::TerminalOpened {
+            pane: TerminalPaneVm {
+                pane_id: "term-1".to_string(),
+                title: "zsh".to_string(),
+                cols: 80,
+                rows: 24,
+            },
+        });
+        let effects = view.handle(UiEvent::Shortcut {
+            id: SHORTCUT_TERMINAL_CLEAR.to_string(),
+            key: "cmd+shift+k".to_string(),
+        });
+        assert_eq!(
+            effects,
+            vec![Effect::ClearTerminal {
+                pane_id: "term-1".to_string()
+            }]
+        );
+    }
+
+    #[test]
+    fn browser_cua_actions_require_an_explicit_confirmation() {
+        let mut view = AgentsView::default();
+        view.handle(UiEvent::SwitchToggled {
+            id: BROWSER_CUA.to_string(),
+            value: true,
+        });
+        view.handle(UiEvent::SelectChanged {
+            id: BROWSER_CUA_ACTION.to_string(),
+            value: "click".to_string(),
+        });
+        view.handle(UiEvent::InputChanged {
+            id: BROWSER_CUA_X.to_string(),
+            value: "120".to_string(),
+        });
+        view.handle(UiEvent::InputChanged {
+            id: BROWSER_CUA_Y.to_string(),
+            value: "48".to_string(),
+        });
+        let effects = view.handle(UiEvent::ButtonClick {
+            id: BROWSER_CUA_SUBMIT.to_string(),
+        });
+        assert_eq!(effects, vec![Effect::BrowserCuaClick { x: 120, y: 48 }]);
+
+        // daemon 登记动作后推 Pending，插件必须再弹一次确认，批准才真的动手。
+        view.apply(ViewUpdate::BrowserCuaPending {
+            action_id: "browser-cua-click".to_string(),
+            description: "点击页面坐标 (120, 48)".to_string(),
+        });
+        let ids = node_ids(&view.render());
+        assert!(ids.iter().any(|id| id == MODAL_BROWSER_CONFIRM));
+        let effects = view.handle(UiEvent::ButtonClick {
+            id: BROWSER_CONFIRM_APPROVE.to_string(),
+        });
+        assert_eq!(
+            effects,
+            vec![Effect::BrowserConfirmAction {
+                action_id: "browser-cua-click".to_string(),
+                approve: true,
+            }]
+        );
+    }
+
+    #[test]
+    fn file_context_menu_drives_create_rename_delete_and_reveal() {
+        let mut view = AgentsView::default();
+
+        // 新建文件：菜单 → 弹窗 → 输入路径 → 发 Effect。
+        view.on_context_menu(RIGHT_FILES_BODY, CONTEXT_NEW_FILE, &mut Vec::new());
+        let ids = node_ids(&view.render());
+        assert!(ids.iter().any(|id| id == MODAL_FILE_OP));
+        view.handle(UiEvent::InputChanged {
+            id: FILE_OP_PATH.to_string(),
+            value: "src/new.rs".to_string(),
+        });
+        assert_eq!(
+            view.handle(UiEvent::ButtonClick {
+                id: FILE_OP_OK.to_string()
+            }),
+            vec![Effect::CreateFileEntry {
+                root: String::new(),
+                path: "src/new.rs".to_string(),
+            }]
+        );
+
+        // 重命名 / 移动 / 删除都按选中文件的相对路径解析。
+        view.file_paths
+            .insert("node-1".to_string(), "src/main.rs".to_string());
+        view.on_context_menu("node-1", CONTEXT_RENAME, &mut Vec::new());
+        view.handle(UiEvent::InputChanged {
+            id: FILE_OP_TARGET.to_string(),
+            value: "src/lib.rs".to_string(),
+        });
+        assert_eq!(
+            view.handle(UiEvent::ButtonClick {
+                id: FILE_OP_OK.to_string()
+            }),
+            vec![Effect::RenameEntry {
+                root: String::new(),
+                from: "src/main.rs".to_string(),
+                to: "src/lib.rs".to_string(),
+            }]
+        );
+
+        view.on_context_menu("node-1", CONTEXT_DELETE, &mut Vec::new());
+        let ids = node_ids(&view.render());
+        assert!(ids.iter().any(|id| id == MODAL_CONFIRM_DELETE));
+        assert_eq!(
+            view.handle(UiEvent::ButtonClick {
+                id: CONFIRM_DELETE_OK.to_string()
+            }),
+            vec![Effect::DeleteEntry {
+                root: String::new(),
+                path: "src/main.rs".to_string(),
+            }]
+        );
+
+        view.on_context_menu("node-1", CONTEXT_REVEAL, &mut Vec::new());
+        let _ = view.handle(UiEvent::ButtonClick {
+            id: "noop".to_string(),
+        });
+        let mut effects = Vec::new();
+        view.on_context_menu("node-1", CONTEXT_REVEAL, &mut effects);
+        assert_eq!(
+            effects,
+            vec![Effect::RevealInFileManager {
+                path: "src/main.rs".to_string()
+            }]
+        );
     }
 }
