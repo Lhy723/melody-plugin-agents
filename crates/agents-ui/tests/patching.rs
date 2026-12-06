@@ -285,15 +285,12 @@ fn structural_updates_ask_for_a_full_render() {
 #[test]
 fn turn_finished_restores_the_composer() {
     let mut view = fixture();
-    view.handle(agents_ui::UiEvent::InputChanged {
+    let _ = view.handle(agents_ui::UiEvent::ComposerSubmitted {
         id: "composer".to_string(),
         value: "跑一下测试".to_string(),
     });
-    let _ = view.handle(agents_ui::UiEvent::ButtonClick {
-        id: "composer-send".to_string(),
-    });
     let tree = view.render();
-    assert!(find(&tree, "composer-cancel").is_some());
+    assert!(find(&tree, "composer-steer").is_some());
 
     let ops = view.apply(ViewUpdate::TurnFinished {
         session_id: "s1".to_string(),
@@ -305,7 +302,7 @@ fn turn_finished_restores_the_composer() {
     let mut patched = tree;
     must(apply_patches(&mut patched, &ops));
     must(patched.validate());
-    assert!(find(&patched, "composer-send").is_some());
+    assert!(find(&patched, "composer-steer").is_none());
 }
 
 #[test]

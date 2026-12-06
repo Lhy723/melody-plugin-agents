@@ -111,7 +111,10 @@ fn closing_the_last_terminal_renders_an_empty_state_not_illegal_tabs() {
         find(&tree, "terminal-tabs").is_none(),
         "没有 pane 时不能渲染空的 Tabs"
     );
-    assert!(flat_text(&tree).contains("没有终端"));
+    // 空态不再是一大张卡片，而是一条只带「新建终端」的折叠栏。
+    assert!(find(&tree, "terminal-new").is_some());
+    assert!(find(&tree, "terminal-clear").is_none());
+    assert!(find(&tree, "terminal-close").is_none());
 }
 
 #[test]

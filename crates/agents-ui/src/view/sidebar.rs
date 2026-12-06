@@ -25,7 +25,7 @@ impl AgentsView {
                         label: String::new(),
                         style: agents_protocol::ButtonStyle::Ghost,
                         disabled: self.active_workspace.is_none(),
-                        icon: Some("trash-2".to_string()),
+                        icon: Some("trash".to_string()),
                         tooltip: Some("从列表移除当前工作区（不删磁盘文件）".to_string()),
                         loading: false,
                         size: agents_protocol::ControlSize::Sm,
@@ -58,7 +58,7 @@ impl AgentsView {
                 // 这两个入口都会在磁盘上留痕（生成目录 / 写入历史），所以都弹模态。
                 hstack_wrap(vec![
                     small_button(SIDEBAR_NEW_PROJECT, "新建项目", Some("package-plus")),
-                    small_button(SIDEBAR_IMPORT_HISTORY, "导入历史", Some("history")),
+                    small_button(SIDEBAR_IMPORT_HISTORY, "导入历史", Some("archive-restore")),
                 ]),
                 self.build_tag_chips(),
                 self.build_session_tree(),

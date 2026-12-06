@@ -108,7 +108,7 @@ impl AgentsView {
             row.push(small_button(
                 &indexed(AUTOMATIONS_HISTORY_PREFIX, index),
                 "历史",
-                Some("history"),
+                Some("archive-restore"),
             ));
             row.push(small_button(
                 &indexed(AUTOMATIONS_EDIT_PREFIX, index),
@@ -118,7 +118,7 @@ impl AgentsView {
             row.push(small_button(
                 &indexed(AUTOMATIONS_DELETE_PREFIX, index),
                 "删除",
-                Some("trash-2"),
+                Some("trash"),
             ));
             rows.push(hstack(row));
         }

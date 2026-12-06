@@ -186,11 +186,7 @@ impl AgentsView {
                         description: Some(format!("Agent：{}", skill.agent_id)),
                     },
                     ViewNode::Spacer,
-                    small_button(
-                        &indexed(SKILL_REMOVE_PREFIX, index),
-                        "卸载",
-                        Some("trash-2"),
-                    ),
+                    small_button(&indexed(SKILL_REMOVE_PREFIX, index), "卸载", Some("trash")),
                 ]));
             }
         }
@@ -278,7 +274,7 @@ impl AgentsView {
                 row.push(small_button(
                     &indexed(MCP_REMOVE_PREFIX, index),
                     "移除",
-                    Some("trash-2"),
+                    Some("trash"),
                 ));
                 rows.push(hstack(row));
             }
@@ -647,7 +643,7 @@ impl AgentsView {
                 actions.push(small_button(
                     &indexed(CUSTOM_AGENT_REMOVE_PREFIX, index),
                     "删除",
-                    Some("trash-2"),
+                    Some("trash"),
                 ));
                 rows.push(hstack_wrap(actions));
             }
@@ -741,7 +737,7 @@ fn install_action(row: &PresetRow) -> ViewNode {
         disabled: row.loading,
         icon: Some(
             if installed {
-                "arrow-up-circle"
+                "circle-arrow-up"
             } else {
                 "download"
             }

@@ -572,7 +572,7 @@ fn branch_list_shows_the_current_branch_and_guards_deletion() {
         ],
         current: "main".to_string(),
     });
-    open_tab(&mut view, "center-tabs", "center-tab-repo");
+    open_tab(&mut view, "right-tabs", "right-tab-repo");
     let tree = rendered(&view);
     let text = flat_text(&tree);
     assert!(text.contains("当前分支：main"), "{text}");
@@ -602,7 +602,7 @@ fn branch_buttons_emit_create_checkout_and_delete() {
         ],
         current: "main".to_string(),
     });
-    open_tab(&mut view, "center-tabs", "center-tab-repo");
+    open_tab(&mut view, "right-tabs", "right-tab-repo");
     rendered(&view);
 
     view.handle(input("repo-branch-input", "feat/new"));

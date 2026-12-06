@@ -83,10 +83,12 @@ fn tab_selection_only_changes_local_state() {
 }
 
 #[test]
-fn send_button_emits_send_prompt_with_composer_settings() {
+fn composer_submit_emits_send_prompt_with_composer_settings() {
     let mut view = fixture();
-    view.handle(input("composer", "帮我把超时改成 30 秒"));
-    let effects = view.handle(click("composer-send"));
+    let effects = view.handle(UiEvent::ComposerSubmitted {
+        id: "composer".to_string(),
+        value: "帮我把超时改成 30 秒".to_string(),
+    });
     assert_eq!(
         effects,
         vec![Effect::SendPrompt {
@@ -98,11 +100,11 @@ fn send_button_emits_send_prompt_with_composer_settings() {
             mode: "agent".to_string(),
         }]
     );
-    // 发送后进入「忙碌」：按钮从「发送」变成「引导 / 中止」。
+    // 发送/停止由宿主 MentionInput 自带，插件只多一个「引导」。
     let tree = view.render();
     assert!(find(&tree, "composer-send").is_none());
     assert!(find(&tree, "composer-steer").is_some());
-    assert!(find(&tree, "composer-cancel").is_some());
+    assert!(find(&tree, "composer-cancel").is_none());
 }
 
 #[test]
@@ -126,12 +128,14 @@ fn submitting_the_composer_sends_the_typed_text() {
 #[test]
 fn while_busy_sending_steers_and_cancel_aborts() {
     let mut view = fixture();
-    view.handle(input("composer", "第一轮"));
-    let first = view.handle(click("composer-send"));
+    let first = view.handle(UiEvent::ComposerSubmitted {
+        id: "composer".to_string(),
+        value: "第一轮".to_string(),
+    });
     assert!(matches!(first.as_slice(), [Effect::SendPrompt { .. }]));
 
     view.handle(input("composer", "顺便看下内存"));
-    let steered = view.handle(click("composer-send"));
+    let steered = view.handle(click("composer-steer"));
     assert_eq!(
         steered,
         vec![Effect::Steer {
@@ -140,7 +144,9 @@ fn while_busy_sending_steers_and_cancel_aborts() {
         }]
     );
 
-    let cancelled = view.handle(click("composer-cancel"));
+    let cancelled = view.handle(UiEvent::ComposerCancelled {
+        id: "composer".to_string(),
+    });
     assert_eq!(
         cancelled,
         vec![Effect::CancelTurn {

@@ -98,20 +98,21 @@ fn empty_state_never_leaves_a_blank_screen() {
     let tree = view.render();
     must(tree.validate());
     let text = flat_text(&tree);
-    for expected in ["暂无会话", "未选择会话", "没有终端", "没有文件"] {
+    for expected in ["暂无会话", "未选择会话", "没有文件"] {
         assert!(
             text.contains(expected),
             "空态里应有「{expected}」，实际：{text}"
         );
     }
+    // 没有终端时底部是一条折叠栏：只保留「终端」标题与「新建终端」。
+    assert!(find(&tree, "terminal-new").is_some());
+    assert!(find(&tree, "terminal-clear").is_none());
 }
 
 #[test]
 fn center_tab_selection_is_always_legal() {
     let mut view = fixture();
     for tab in [
-        "center-tab-code",
-        "center-tab-diff",
         "center-tab-board",
         "center-tab-tokens",
         "center-tab-conversation",
@@ -421,20 +422,23 @@ fn collect_tree_ids(
 }
 
 #[test]
-fn alert_tones_come_from_the_semantic_palette() {
+fn error_notice_uses_the_danger_tone() {
     let mut view = fixture();
     view.apply(ViewUpdate::Error {
         message: "读取文件失败".to_string(),
     });
     let tree = view.render();
     must(tree.validate());
+    // 错误收敛成一条可关闭的横排通知：危险色挂在徽标上，而不是旧的双写横幅。
     let mut tones = Vec::new();
     walk_all(&tree, &mut |node| {
-        if let ViewNode::Alert { tone, .. } = node {
+        if let ViewNode::Badge { tone, .. } = node {
             tones.push(*tone);
         }
     });
     assert!(tones.contains(&ColorToken::Danger));
+    assert!(flat_text(&tree).contains("读取文件失败"));
+    assert!(find(&tree, "center-notices").is_some());
 }
 
 // ───────────────────── Token 页筛选与分页 ─────────────────────

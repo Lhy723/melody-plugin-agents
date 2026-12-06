@@ -526,6 +526,9 @@ pub fn fixture() -> AgentsView {
         },
     });
     view.apply(ViewUpdate::DiffUpdated { diff: diff() });
+    view.apply(ViewUpdate::RepoConnections {
+        items: repo_connections(),
+    });
     view.apply(ViewUpdate::RepoIssues {
         connection_id: "conn-1".to_string(),
         issues: issues(),

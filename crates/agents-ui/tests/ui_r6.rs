@@ -455,7 +455,11 @@ fn repo_view() -> AgentsView {
     view.apply(ViewUpdate::RepoConnections {
         items: repo_connections(),
     });
-    open_tab(&mut view, "center-tab-repo");
+    // 仓库页在右栏（中栏不再重复放 代码/差异/仓库）。
+    let _ = view.handle(UiEvent::TabSelected {
+        id: "right-tabs".to_string(),
+        tab_id: "right-tab-repo".to_string(),
+    });
     view
 }
 
@@ -632,9 +636,8 @@ fn every_page_validates_with_the_new_blocks() {
         let tree = view.render_page(page);
         must(tree.validate());
     }
-    // 默认整树（仓库 / 预览 / 委托都在中间标签里）。
+    // 默认整树（预览 / 委托在中间标签里，仓库在右栏）。
     for tab in [
-        "center-tab-repo",
         "center-tab-office",
         "center-tab-delegations",
         "center-tab-conversation",

@@ -16,11 +16,22 @@ use super::*;
 impl AgentsView {
     /// 终端区（带 id 的容器，补丁整块替换它）。
     pub(crate) fn build_terminal_region(&self) -> ViewNode {
-        let mut header = Vec::new();
-
+        // 没有终端时只留一条单行折叠栏：左侧标题、右侧唯一入口。
+        // 空态卡片 + 清屏/关闭/窗口按钮全都没有作用对象，只会把主区挤小。
         if self.terminals.is_empty() {
-            header.push(muted_text("终端已全部关闭"));
-        } else {
+            return boxed(
+                TERMINAL_REGION,
+                Spacing::Xs,
+                hstack(vec![
+                    muted_text("终端"),
+                    ViewNode::Spacer,
+                    small_button(TERMINAL_NEW, "新建终端", Some("terminal")),
+                ]),
+            );
+        }
+
+        let mut header = Vec::new();
+        {
             let tab_specs: Vec<agents_protocol::TabSpec> = self
                 .terminals
                 .iter()

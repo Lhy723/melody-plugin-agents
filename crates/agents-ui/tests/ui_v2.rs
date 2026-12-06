@@ -43,6 +43,33 @@ fn select(id: &str, value: &str) -> UiEvent {
     }
 }
 
+/// 切到右栏「仓库」：中栏不再重复 代码 / 差异 / 仓库。
+fn open_right_repo(view: &mut agents_ui::AgentsView) {
+    let _ = view.handle(UiEvent::TabSelected {
+        id: "right-tabs".to_string(),
+        tab_id: "right-tab-repo".to_string(),
+    });
+}
+
+fn open_modal_ids(tree: &ViewNode) -> Vec<String> {
+    let mut modals = Vec::new();
+    walk_all(tree, &mut |node| {
+        if let ViewNode::Modal { id, open: true, .. } = node {
+            modals.push(id.clone());
+        }
+    });
+    modals
+}
+
+fn check_unique_ids(tree: &ViewNode) {
+    let mut ids = Vec::new();
+    node_ids(tree, &mut ids);
+    let mut seen = std::collections::BTreeSet::new();
+    for id in &ids {
+        assert!(seen.insert(id.clone()), "id 重复：{id}");
+    }
+}
+
 fn open_tab(view: &mut agents_ui::AgentsView, tab: &str) {
     let effects = view.handle(UiEvent::TabSelected {
         id: "center-tabs".to_string(),
@@ -346,8 +373,9 @@ fn automation_row_actions_emit_run_and_delete() {
 
 #[test]
 fn repo_connection_form_emits_create_with_provider_defaults() {
-    let mut view = fixture();
-    open_tab(&mut view, "center-tab-repo");
+    // 表单只在「一个连接都没有」时出现，所以从空装配开始。
+    let mut view = agents_ui::AgentsView::new(settings(), schema());
+    open_right_repo(&mut view);
     let tree = rendered(&view);
     assert!(flat_text(&tree).contains("还没有连接仓库"));
 
@@ -375,7 +403,7 @@ fn repo_connection_card_emits_test_and_delete() {
     view.apply(ViewUpdate::RepoConnections {
         items: repo_connections(),
     });
-    open_tab(&mut view, "center-tab-repo");
+    open_right_repo(&mut view);
     let tree = rendered(&view);
     let text = flat_text(&tree);
     assert!(text.contains("Lhy723/melody-alpha"), "{text}");
@@ -607,7 +635,6 @@ fn rendered_status_words_are_chinese_on_every_new_page() {
 
     let mut all = String::new();
     for tab in [
-        "center-tab-repo",
         "center-tab-automations",
         "center-tab-delegations",
         "center-tab-browser",
@@ -668,7 +695,6 @@ fn rendered_status_words_are_chinese_on_every_new_page() {
 fn every_new_page_renders_a_valid_tree_with_a_legal_tab() {
     let cases = [
         ("center-tab-automations", "还没有自动化任务"),
-        ("center-tab-repo", "还没有连接仓库"),
         ("center-tab-office", "还没有预览内容"),
         ("center-tab-browser", "未检测到可调试浏览器"),
         ("center-tab-delegations", "还没有委托"),
@@ -710,29 +736,34 @@ fn new_pages_keep_node_ids_unique_even_with_every_modal_open() {
         audit: browser_audit(),
         note: String::new(),
     });
-    view.handle(click("sidebar-new-project"));
-    view.handle(click("sidebar-import-history"));
-    view.handle(click("delegations-new"));
-    view.handle(click("automations-new"));
+    // 任意时刻只有一个弹窗：逐个打开、检查 id 唯一、再关掉。
+    let cases = [
+        ("sidebar-new-project", "modal-scaffold"),
+        ("sidebar-import-history", "modal-import-history"),
+        ("delegations-new", "modal-delegation"),
+        ("automations-new", "modal-automation"),
+    ];
+    for (open_id, modal_id) in cases {
+        let _ = view.handle(click(open_id));
+        let tree = rendered(&view);
+        check_unique_ids(&tree);
+        let modals = open_modal_ids(&tree);
+        assert_eq!(
+            modals.len(),
+            1,
+            "同时只允许一个弹窗：{open_id}，实际 {modals:?}"
+        );
+        assert!(find(&tree, modal_id).is_some(), "缺少模态 {modal_id}");
+        let _ = view.handle(UiEvent::ModalClosed {
+            id: modal_id.to_string(),
+        });
+    }
+
     view.handle(input("browser-url", "https://example.com/new"));
     view.handle(click("browser-open"));
-
     let tree = rendered(&view);
-    let mut ids = Vec::new();
-    node_ids(&tree, &mut ids);
-    let mut seen = std::collections::BTreeSet::new();
-    for id in &ids {
-        assert!(seen.insert(id.clone()), "id 重复：{id}");
-    }
-    for modal in [
-        "modal-scaffold",
-        "modal-import-history",
-        "modal-delegation",
-        "modal-automation",
-        "modal-browser-confirm",
-    ] {
-        assert!(find(&tree, modal).is_some(), "缺少模态 {modal}");
-    }
+    check_unique_ids(&tree);
+    assert!(find(&tree, "modal-browser-confirm").is_some());
 }
 
 // ───────────────────────── 数据注入 ─────────────────────────
@@ -883,7 +914,7 @@ fn repo_connection_test_result_and_tables_show_up() {
         ok: false,
         message: "令牌缺少 issues 权限".to_string(),
     });
-    open_tab(&mut view, "center-tab-repo");
+    open_right_repo(&mut view);
     let tree = rendered(&view);
     let text = flat_text(&tree);
     assert!(text.contains("连接失败"));
@@ -955,7 +986,7 @@ fn dashboard_tables_stay_within_the_host_limits() {
     let tree = rendered(&view);
     assert!(flat_text(&tree).contains("另有 20 个委托未展示"));
 
-    open_tab(&mut view, "center-tab-repo");
+    open_right_repo(&mut view);
     let tree = rendered(&view);
     assert!(flat_text(&tree).contains("未知"));
     // 60 个委托里的进度是 255，进度条必须夹到 100%。

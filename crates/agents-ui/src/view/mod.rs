@@ -70,8 +70,10 @@ pub const MAX_APPLY_BYTES: usize = 48 * 1024;
 /// 会话消息的保留条数（与宿主 `MAX_VIRTUAL_LIST_CHILDREN` 对齐）。
 const MAX_MESSAGES: usize = 2000;
 
-/// 站内通知的保留条数（避免通知区无限长）。
-const MAX_NOTICES: usize = 6;
+/// 顶栏同时展示的通知条数上限（再多就把主工作区挤没了）。
+///
+/// 上限内的条目可单独关闭；超出时最旧的先出队，保证新消息永远可见。
+const MAX_NOTICES: usize = 2;
 
 /// 单条消息正文的保留上限（防一条长消息把整树顶到 1 MiB）。
 const MESSAGE_CONTENT_LIMIT: usize = 12 * 1024;
@@ -311,7 +313,10 @@ const MARKDOWN_PROP_LIMIT: usize = 48 * 1024;
 /// 差异进 `Widget.props` 时的字节预算（需求规定 60 KiB 截断）。
 const DIFF_PROP_LIMIT: usize = 60 * 1024;
 
-/// 中间区的十个标签页。
+/// 中间区的标签页。
+///
+/// `代码 / 差异 / 仓库` 是右栏的完整视图，放在中栏只会和右栏重复；中栏只保留
+/// 主视图，右栏那份仍可独立使用。单页路由（`render_page`）仍然直达它们。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CenterTab {
     Conversation,
@@ -335,6 +340,17 @@ impl CenterTab {
         Self::Tokens,
         Self::Automations,
         Self::Repo,
+        Self::Office,
+        Self::Browser,
+        Self::Delegations,
+    ];
+
+    /// 主区标签条：去掉与右栏重复的 `代码 / 差异 / 仓库`。
+    const STRIP: [Self; 7] = [
+        Self::Conversation,
+        Self::Board,
+        Self::Tokens,
+        Self::Automations,
         Self::Office,
         Self::Browser,
         Self::Delegations,
@@ -990,7 +1006,8 @@ pub struct AgentsView {
 
     // —— 通知与模态 ——
     notices: Vec<NoticeVm>,
-    last_error: Option<String>,
+    /// 通知 id 的自增序号：id 在会话内唯一，关掉一条后新来的不会撞号。
+    notice_seq: u64,
     approval: Option<PermissionVm>,
     new_workspace: NewWorkspaceDraft,
     commit: CommitDraft,
@@ -1190,7 +1207,7 @@ impl AgentsView {
             messages_page: BTreeMap::new(),
 
             notices: Vec::new(),
-            last_error: None,
+            notice_seq: 0,
             approval: None,
             new_workspace: NewWorkspaceDraft::default(),
             commit: CommitDraft::default(),
@@ -1286,7 +1303,13 @@ impl AgentsView {
     fn build_single_page(&self, tab: CenterTab) -> ViewNode {
         let mut children = vec![
             self.build_notices(),
-            tabs(CENTER_TABS, self.build_center_tabs(), tab.id()),
+            // 单页路由要能高亮 `代码 / 差异` 这类不在主标签条里的页，所以这里
+            // 用全量列表；主骨架用 `STRIP`。
+            tabs(
+                CENTER_TABS,
+                self.build_center_tabs_for(&CenterTab::ALL),
+                tab.id(),
+            ),
             self.build_center_content(tab),
         ];
         children.extend(self.build_modals());
@@ -1307,18 +1330,24 @@ impl AgentsView {
     }
 
     fn build_content(&self) -> ViewNode {
+        let main = ViewNode::Split {
+            id: Some(CONTENT_HSPLIT.to_string()),
+            direction: SplitDirection::Horizontal,
+            resizable: true,
+            first: Box::new(self.build_center()),
+            second: Box::new(self.build_right()),
+            ratio: self.right_ratio.clamp(0.05, 0.95),
+        };
+        // 没有终端时不占用纵向 Split：底部只留单行折叠栏，
+        // 否则默认比例会把主区压扁、空态文字还会被窗口底边裁掉。
+        if self.terminals.is_empty() {
+            return vstack(vec![main, self.build_terminal_region()]);
+        }
         ViewNode::Split {
             id: Some(CONTENT_VSPLIT.to_string()),
             direction: SplitDirection::Vertical,
             resizable: true,
-            first: Box::new(ViewNode::Split {
-                id: Some(CONTENT_HSPLIT.to_string()),
-                direction: SplitDirection::Horizontal,
-                resizable: true,
-                first: Box::new(self.build_center()),
-                second: Box::new(self.build_right()),
-                ratio: self.right_ratio.clamp(0.05, 0.95),
-            }),
+            first: Box::new(main),
             second: Box::new(self.build_terminal_region()),
             ratio: self.top_ratio(),
         }
@@ -1348,9 +1377,16 @@ impl AgentsView {
 
     /// 当前激活的中心标签 id（动态标签优先）。
     fn active_center_id(&self) -> String {
-        self.center_active_dynamic
-            .clone()
-            .unwrap_or_else(|| self.center_tab.id().to_string())
+        if let Some(dynamic) = &self.center_active_dynamic {
+            return dynamic.clone();
+        }
+        // 主标签条里没有 `代码 / 差异 / 仓库`：宿主把这几个页面单独路由，
+        // 主骨架上若残留这些值，选中项会不在列表中而让宿主拒收整棵树。
+        if CenterTab::STRIP.contains(&self.center_tab) {
+            self.center_tab.id().to_string()
+        } else {
+            CenterTab::STRIP[0].id().to_string()
+        }
     }
 
     /// 打开（或聚焦）一个会话标签。
@@ -1472,8 +1508,14 @@ impl AgentsView {
     }
 
     fn build_center_tabs(&self) -> Vec<agents_protocol::TabSpec> {
-        let mut specs: Vec<agents_protocol::TabSpec> = CenterTab::ALL
-            .into_iter()
+        self.build_center_tabs_for(&CenterTab::STRIP)
+    }
+
+    /// 按给定标签集合生成 TabSpec（徽标逻辑与标签条共用）。
+    fn build_center_tabs_for(&self, sections: &[CenterTab]) -> Vec<agents_protocol::TabSpec> {
+        let mut specs: Vec<agents_protocol::TabSpec> = sections
+            .iter()
+            .copied()
             .map(|section| {
                 let mut spec = tab(section.id(), section.label());
                 if section == CenterTab::Board {
@@ -1537,7 +1579,12 @@ impl AgentsView {
     /// 激活动态标签时的正文。
     fn build_active_center_content(&self) -> ViewNode {
         let Some(active) = self.center_active_dynamic.as_deref() else {
-            return self.build_center_content(self.center_tab);
+            let tab = if CenterTab::STRIP.contains(&self.center_tab) {
+                self.center_tab
+            } else {
+                CenterTab::Conversation
+            };
+            return self.build_center_content(tab);
         };
         match self
             .center_dynamic
@@ -1603,13 +1650,6 @@ impl AgentsView {
 
     fn build_notices(&self) -> ViewNode {
         let mut children: Vec<ViewNode> = Vec::new();
-        if let Some(error) = &self.last_error {
-            children.push(alert(
-                "出错了",
-                Some(error.clone()),
-                agents_protocol::ColorToken::Danger,
-            ));
-        }
         for notice in &self.notices {
             let tone = match notice.level {
                 NoticeLevel::Info => agents_protocol::ColorToken::Primary,
@@ -1617,17 +1657,31 @@ impl AgentsView {
                 NoticeLevel::Warning => agents_protocol::ColorToken::Warning,
                 NoticeLevel::Danger => agents_protocol::ColorToken::Danger,
             };
-            let body = if notice.body.is_empty() {
-                None
+            // 一条通知就是一行：级别角标 + 标题（正文合并进同一行）+ 右侧关闭。
+            let label = if notice.body.is_empty() {
+                notice.title.clone()
             } else {
-                Some(notice.body.clone())
+                format!("{} · {}", notice.title, notice.body)
             };
-            children.push(alert(notice.title.clone(), body, tone));
+            children.push(boxed(
+                &format!("notice-bar-{}", notice.id),
+                agents_protocol::Spacing::Xs,
+                hstack(vec![
+                    badge(notice.level.label().to_string(), tone),
+                    text(label),
+                    ViewNode::Spacer,
+                    icon_button(
+                        &format!("{DISMISS_NOTICE_PREFIX}{}", notice.id),
+                        "x",
+                        "关闭这条通知",
+                    ),
+                ]),
+            ));
         }
         let body = if children.is_empty() {
             ViewNode::Spacer
         } else {
-            vstack_gap(agents_protocol::Spacing::Sm, children)
+            vstack_gap(agents_protocol::Spacing::Xs, children)
         };
         boxed(CENTER_NOTICES, agents_protocol::Spacing::None, body)
     }
@@ -1637,6 +1691,16 @@ impl AgentsView {
     /// 处理一个宿主事件，返回要交给 daemon 执行的副作用。
     pub fn handle(&mut self, event: UiEvent) -> Vec<Effect> {
         let mut effects: Vec<Effect> = Vec::new();
+        // 除了只读查询与宿主明确「没有对应控件」的事件，所有事件都可能改了
+        // 本地状态（标签、弹窗、草稿、树节点……）。统一置脏，daemon 在
+        // `HostFrame::Dispatch` 结束时会重发一次视图 —— 否则点了按钮画面不动。
+        let mutates = !matches!(
+            event,
+            UiEvent::MentionQuery { .. }
+                | UiEvent::CheckboxChanged { .. }
+                | UiEvent::BreadcrumbClick { .. }
+                | UiEvent::CanvasClick { .. }
+        );
         match event {
             UiEvent::ButtonClick { id } => self.on_button(&id, &mut effects),
             UiEvent::BoxClick { id } => self.on_box(&id),
@@ -1673,7 +1737,14 @@ impl AgentsView {
             UiEvent::ComposerSubmitted { id, value } => self.on_submit(&id, value, &mut effects),
             UiEvent::ComposerCancelled { id } => {
                 if id == COMPOSER {
-                    self.composer.draft.clear();
+                    // 宿主的 MentionInput 在忙碌时把按钮画成「停止」：这时收到
+                    // 取消要真去中止回合；空闲时只是清掉草稿。
+                    match self.active_session.clone() {
+                        Some(session_id) if self.busy.contains(&session_id) => {
+                            effects.push(Effect::CancelTurn { session_id });
+                        }
+                        _ => self.composer.draft.clear(),
+                    }
                 }
             }
             UiEvent::ModalClosed { id } => self.on_modal_closed(&id, &mut effects),
@@ -1714,6 +1785,9 @@ impl AgentsView {
             UiEvent::CheckboxChanged { .. }
             | UiEvent::BreadcrumbClick { .. }
             | UiEvent::CanvasClick { .. } => {}
+        }
+        if mutates {
+            self.full_render_required.set(true);
         }
         effects
     }
@@ -1974,6 +2048,11 @@ impl AgentsView {
     }
 
     fn on_button(&mut self, id: &str, effects: &mut Vec<Effect>) {
+        // 通知条的关闭按钮：id 即 `<前缀><notice id>`。
+        if let Some(notice_id) = id.strip_prefix(DISMISS_NOTICE_PREFIX) {
+            self.dismiss_notice(notice_id);
+            return;
+        }
         match id {
             SIDEBAR_NEW_SESSION => {
                 if let (Some(workspace_id), agent) =
@@ -1986,7 +2065,9 @@ impl AgentsView {
                 }
             }
             SIDEBAR_NEW_WORKSPACE => {
-                self.new_workspace.open = true;
+                if self.begin_modal() {
+                    self.new_workspace.open = true;
+                }
             }
             SIDEBAR_PICK_WORKSPACE => {
                 effects.push(Effect::PickPath {
@@ -1996,8 +2077,10 @@ impl AgentsView {
                 });
             }
             SIDEBAR_SETTINGS => {
-                self.settings_open = true;
-                effects.push(Effect::OpenSettings);
+                if self.begin_modal() {
+                    self.settings_open = true;
+                    effects.push(Effect::OpenSettings);
+                }
             }
             SIDEBAR_SEARCH_SUBMIT => {
                 let query = self.search.trim().to_string();
@@ -2147,21 +2230,12 @@ impl AgentsView {
                     }
                 }
             }
-            COMPOSER_SEND => {
-                let text = self.composer.draft.clone();
-                effects.extend(self.send_or_steer(text));
-            }
             COMPOSER_STEER => {
                 let text = self.composer.draft.trim().to_string();
                 if let Some(session_id) = self.active_session.clone() {
                     if !text.is_empty() {
                         effects.push(Effect::Steer { session_id, text });
                     }
-                }
-            }
-            COMPOSER_CANCEL => {
-                if let Some(session_id) = self.active_session.clone() {
-                    effects.push(Effect::CancelTurn { session_id });
                 }
             }
             TERMINAL_NEW => effects.push(Effect::NewTerminal),
@@ -2208,7 +2282,7 @@ impl AgentsView {
                 });
             }
             REPO_NEW_ISSUE => {
-                if self.repo_connection.is_some() {
+                if self.repo_connection.is_some() && self.begin_modal() {
                     self.issue.open = true;
                 }
             }
@@ -2224,7 +2298,10 @@ impl AgentsView {
             }
             REPO_MERGE_PR => {
                 // 合并是不可逆的：先弹确认，用户在弹窗里选完合并方式再真正提交。
-                if self.repo_connection.is_some() && self.pull_select.is_some() {
+                if self.repo_connection.is_some()
+                    && self.pull_select.is_some()
+                    && self.begin_modal()
+                {
                     self.merge_open = true;
                 }
             }
@@ -2258,6 +2335,9 @@ impl AgentsView {
             REPO_BRANCH_DELETE => {
                 if !self.branch_selected.is_empty() && self.branch_selected != self.branch_current {
                     // 删除分支不可逆：先弹二次确认，确认后才发 DeleteBranch。
+                    if !self.begin_modal() {
+                        return;
+                    }
                     self.confirm_delete = Some(DeleteConfirm {
                         label: self.branch_selected.clone(),
                         target: DeleteTarget::Branch(self.branch_selected.clone()),
@@ -2277,7 +2357,7 @@ impl AgentsView {
             CONFIRM_DELETE_CANCEL => self.confirm_delete = None,
             AUTOMATION_HISTORY_CLOSE => self.automation_history_open = None,
             SYNC_RESTORE_OPEN => {
-                if !self.restore_path.trim().is_empty() {
+                if !self.restore_path.trim().is_empty() && self.begin_modal() {
                     self.restore_confirm = true;
                 }
             }
@@ -2313,6 +2393,9 @@ impl AgentsView {
                 });
             }
             OFFICE_NEW => {
+                if !self.begin_modal() {
+                    return;
+                }
                 self.office_new = OfficeNewDraft {
                     open: true,
                     // 默认路径落在当前预览文件的同目录，省得用户手敲绝对路径。
@@ -2511,7 +2594,9 @@ impl AgentsView {
                 }
             }
             CENTER_COMMIT_OPEN | RIGHT_COMMIT_OPEN => {
-                self.commit.open = true;
+                if self.begin_modal() {
+                    self.commit.open = true;
+                }
             }
             OFFICE_PREVIEW => {
                 let path = self.office_path.trim().to_string();
@@ -2532,6 +2617,9 @@ impl AgentsView {
                 }
             }
             SIDEBAR_NEW_PROJECT => {
+                if !self.begin_modal() {
+                    return;
+                }
                 self.scaffold = ScaffoldDraft {
                     open: true,
                     template: scaffold::scaffold_template_options()
@@ -2544,6 +2632,9 @@ impl AgentsView {
                 };
             }
             SIDEBAR_IMPORT_HISTORY => {
+                if !self.begin_modal() {
+                    return;
+                }
                 self.import = ImportDraft {
                     open: true,
                     agent: scaffold::IMPORT_ALL_AGENTS.to_owned(),
@@ -2580,6 +2671,9 @@ impl AgentsView {
             }
             HISTORY_CANCEL => self.import = ImportDraft::default(),
             AUTOMATIONS_NEW => {
+                if !self.begin_modal() {
+                    return;
+                }
                 self.automation_modal = AutomationDraft {
                     open: true,
                     id: None,
@@ -2767,7 +2861,11 @@ impl AgentsView {
             }
             MCP_INSTALL_CANCEL => self.mcp_install_preview = None,
             MCP_BACKUP_REFRESH => effects.push(Effect::McpRefreshBackups),
-            MCP_BACKUP_ROLLBACK => self.mcp_rollback_confirm = true,
+            MCP_BACKUP_ROLLBACK => {
+                if self.begin_modal() {
+                    self.mcp_rollback_confirm = true;
+                }
+            }
             MCP_ROLLBACK_CONFIRM => {
                 if self.mcp_rollback_confirm {
                     self.mcp_rollback_confirm = false;
@@ -2776,6 +2874,9 @@ impl AgentsView {
             }
             MCP_ROLLBACK_CANCEL => self.mcp_rollback_confirm = false,
             DELEGATIONS_NEW => {
+                if !self.begin_modal() {
+                    return;
+                }
                 self.delegation_modal = DelegationDraft {
                     open: true,
                     agent: self
@@ -2937,8 +3038,11 @@ impl AgentsView {
         }
         if let Some(rest) = id.strip_prefix(AUTOMATIONS_HISTORY_PREFIX) {
             let index = parse_index(rest);
-            if let Some(automation) = self.automations.get(index) {
-                let id = automation.id.clone();
+            if index < self.automations.len() {
+                if !self.begin_modal() {
+                    return;
+                }
+                let id = self.automations[index].id.clone();
                 self.automation_history_open = Some(id.clone());
                 effects.push(Effect::RefreshAutomationHistory { id });
             }
@@ -3087,6 +3191,9 @@ impl AgentsView {
                 .filter(|path| !path.is_empty())
             {
                 // Worktree 里可能有未提交改动：点一下就直接删是数据丢失路径。
+                if !self.begin_modal() {
+                    return;
+                }
                 self.confirm_delete = Some(DeleteConfirm {
                     label: path.clone(),
                     target: DeleteTarget::Worktree(path),
@@ -3126,9 +3233,13 @@ impl AgentsView {
         }
         if let Some(rest) = id.strip_prefix(AUTOMATIONS_EDIT_PREFIX) {
             let index = parse_index(rest);
-            if let Some(automation) = self.automations.get(index) {
+            if index < self.automations.len() {
                 // 名称 / Cron / 启用 / 提示词都回填；工作区不在 VM 里（自动化建好
                 // 就绑定了工作区），用当前工作区兜底，用户不动它就不会改。
+                if !self.begin_modal() {
+                    return;
+                }
+                let automation = self.automations[index].clone();
                 self.automation_modal = AutomationDraft {
                     open: true,
                     id: Some(automation.id.clone()),
@@ -3692,6 +3803,37 @@ impl AgentsView {
         }
     }
 
+    /// 关掉所有「纯本地」弹窗（不含审批与浏览器确认：它们关闭时要带副作用，
+    /// 由各自的确认/拒绝路径收尾）。
+    fn close_local_modals(&mut self) {
+        self.new_workspace.open = false;
+        self.commit.open = false;
+        self.issue.open = false;
+        self.settings_open = false;
+        self.automation_modal.open = false;
+        self.delegation_modal.open = false;
+        self.scaffold.open = false;
+        self.import.open = false;
+        self.merge_open = false;
+        self.restore_confirm = false;
+        self.mcp_rollback_confirm = false;
+        self.office_new.open = false;
+        self.automation_history_open = None;
+        self.mcp_install_preview = None;
+        self.pr_files = None;
+        self.confirm_delete = None;
+    }
+
+    /// 打开弹窗前统一走这里：审批/浏览器确认占着弹窗位时不允许再叠一个，
+    /// 否则先关掉其它弹窗 —— 任意时刻最多只有一个 `open: true` 的 Modal。
+    fn begin_modal(&mut self) -> bool {
+        if self.approval.is_some() || self.browser_confirm.is_some() {
+            return false;
+        }
+        self.close_local_modals();
+        true
+    }
+
     fn on_modal_closed(&mut self, id: &str, effects: &mut Vec<Effect>) {
         match id {
             MODAL_APPROVAL => {
@@ -3807,6 +3949,9 @@ impl AgentsView {
         let Some(connection_id) = self.repo_connection.clone() else {
             return;
         };
+        if !self.begin_modal() {
+            return;
+        }
         self.pr_files = Some(PrFilesState {
             number,
             loading: true,
@@ -3892,6 +4037,15 @@ impl AgentsView {
                 // 版式跟着工作区走：比例每次都按数据库里的那一份恢复（它就是
                 // 真源，拖拽后 daemon 会写回来再推一次），标签只在**切换工作区**
                 // 时重建 —— 否则用户刚关掉一个标签，下一次工作区刷新又把它拉回来。
+                self.restore_layout_ratios();
+                self.restore_file_tabs();
+                self.full_render_required.set(true);
+            }
+            ViewUpdate::WorkspaceSelected { id } => {
+                // daemon 刚切换（或新建后选中）了工作区：本地下拉、文件树、
+                // 版式都要立刻跟着走，否则界面还停在旧工作区。
+                self.active_workspace = Some(id);
+                self.reconcile_workspace();
                 self.restore_layout_ratios();
                 self.restore_file_tabs();
                 self.full_render_required.set(true);
@@ -4043,6 +4197,8 @@ impl AgentsView {
             }
             ViewUpdate::PermissionRequested { request } => {
                 let visible = self.was_rendered(MODAL_APPROVAL);
+                self.close_local_modals();
+                self.full_render_required.set(true);
                 self.approval = Some(request);
                 if visible {
                     let modal = self.build_approval_modal();
@@ -4187,6 +4343,8 @@ impl AgentsView {
             ViewUpdate::PickedPath { purpose, path } => {
                 match purpose.as_str() {
                     "workspace_form" => {
+                        self.close_local_modals();
+                        self.full_render_required.set(true);
                         self.new_workspace.root = path;
                         self.new_workspace.open = true;
                         if self.new_workspace.name.trim().is_empty() {
@@ -4330,12 +4488,7 @@ impl AgentsView {
                 } else {
                     message
                 };
-                self.notices.push(NoticeVm {
-                    level: NoticeLevel::Success,
-                    title: "备份已恢复".to_string(),
-                    body: summary.clone(),
-                });
-                self.trim_notices();
+                self.push_notice(NoticeLevel::Success, "备份已恢复", summary.clone());
                 self.restore_result = Some((path, summary));
                 self.replace_notices(&mut ops);
                 self.replace_settings_body(&mut ops);
@@ -4546,6 +4699,8 @@ impl AgentsView {
                 self.replace_settings_body(&mut ops);
             }
             ViewUpdate::McpInstallPreview { preview } => {
+                self.close_local_modals();
+                self.full_render_required.set(true);
                 self.mcp_install_preview = Some(preview);
                 self.replace_settings_body(&mut ops);
             }
@@ -4606,12 +4761,7 @@ impl AgentsView {
                 } else {
                     message
                 };
-                self.notices.push(NoticeVm {
-                    level: NoticeLevel::Success,
-                    title: "历史导入完成".to_string(),
-                    body: summary,
-                });
-                self.trim_notices();
+                self.push_notice(NoticeLevel::Success, "历史导入完成", summary);
                 self.replace_notices(&mut ops);
             }
             ViewUpdate::ScaffoldFinished {
@@ -4629,12 +4779,7 @@ impl AgentsView {
                 } else {
                     format!("{summary}（工作区 {workspace_id}）")
                 };
-                self.notices.push(NoticeVm {
-                    level: NoticeLevel::Success,
-                    title: "项目已创建".to_string(),
-                    body,
-                });
-                self.trim_notices();
+                self.push_notice(NoticeLevel::Success, "项目已创建", body);
                 self.replace_notices(&mut ops);
             }
             ViewUpdate::OfficePreview {
@@ -4750,6 +4895,7 @@ impl AgentsView {
                 description,
             } => {
                 // 复用浏览器操作确认弹窗：批准 / 拒绝回传同一个 action_id。
+                self.close_local_modals();
                 self.browser_confirm = Some(BrowserConfirmation {
                     action_id,
                     description,
@@ -4846,9 +4992,8 @@ impl AgentsView {
             }
             ViewUpdate::Notifications { notices } => {
                 for notice in notices {
-                    self.notices.push(notice);
+                    self.push_notice(notice.level, notice.title, notice.body);
                 }
-                self.trim_notices();
                 self.replace_notices(&mut ops);
             }
             ViewUpdate::AgentInstallStatus {
@@ -4878,20 +5023,19 @@ impl AgentsView {
                 );
                 self.installing_agents.remove(&agent_id);
                 if !message.trim().is_empty() {
-                    self.notices.push(NoticeVm {
-                        level: if installed {
+                    self.push_notice(
+                        if installed {
                             NoticeLevel::Success
                         } else {
                             NoticeLevel::Warning
                         },
-                        title: if installed {
-                            "Agent 已就绪".to_string()
+                        if installed {
+                            "Agent 已就绪"
                         } else {
-                            "Agent 未就绪".to_string()
+                            "Agent 未就绪"
                         },
-                        body: message,
-                    });
-                    self.trim_notices();
+                        message,
+                    );
                     self.replace_notices(&mut ops);
                 }
                 self.replace_settings_body(&mut ops);
@@ -4912,12 +5056,7 @@ impl AgentsView {
                 self.handoff_result = Some((target_agent.clone(), summary.clone()));
                 // 通知是给「已经切到别的页面」的用户看的；对话页内的 Alert 是给
                 // 正看着这个会话的用户看的，两条都留。
-                self.notices.push(NoticeVm {
-                    level: NoticeLevel::Success,
-                    title: "已交接".to_string(),
-                    body: summary,
-                });
-                self.trim_notices();
+                self.push_notice(NoticeLevel::Success, "已交接", summary);
                 self.replace_notices(&mut ops);
                 if self.was_rendered(CONV_HANDOFF_RESULT) {
                     let panel = self.build_handoff_result();
@@ -4933,12 +5072,7 @@ impl AgentsView {
                 } else {
                     format!("{message}：{path}")
                 };
-                self.notices.push(NoticeVm {
-                    level: NoticeLevel::Success,
-                    title: "会话已导出".to_string(),
-                    body,
-                });
-                self.trim_notices();
+                self.push_notice(NoticeLevel::Success, "会话已导出", body);
                 self.replace_notices(&mut ops);
             }
             ViewUpdate::Error { message } => {
@@ -4973,13 +5107,9 @@ impl AgentsView {
                         });
                     }
                 }
-                self.last_error = Some(message.clone());
-                self.notices.push(NoticeVm {
-                    level: NoticeLevel::Danger,
-                    title: "操作失败".to_string(),
-                    body: message,
-                });
-                self.trim_notices();
+                // 错误只留一条可关闭通知：不再同时渲染 `last_error` 横幅，
+                // 否则同一个失败会在顶部叠两层。
+                self.push_notice(NoticeLevel::Danger, "出错了", message);
                 self.replace_notices(&mut ops);
             }
             ViewUpdate::Agents { agents } => {
@@ -5148,6 +5278,38 @@ impl AgentsView {
         trim_messages(&mut messages);
         self.messages.insert(session_id.to_string(), messages);
         self.register_messages(session_id);
+    }
+
+    /// 收一条站内通知：`(level, title, body)` 完全相同的不重复入列，
+    /// 新条目分配唯一 id（关闭按钮靠它定位）。
+    fn push_notice(
+        &mut self,
+        level: NoticeLevel,
+        title: impl Into<String>,
+        body: impl Into<String>,
+    ) {
+        let title = title.into();
+        let body = body.into();
+        if self
+            .notices
+            .iter()
+            .any(|notice| notice.level == level && notice.title == title && notice.body == body)
+        {
+            return;
+        }
+        self.notice_seq = self.notice_seq.wrapping_add(1);
+        self.notices.push(NoticeVm {
+            id: format!("notice-{}", self.notice_seq),
+            level,
+            title,
+            body,
+        });
+        self.trim_notices();
+    }
+
+    /// 关掉一条通知（右上角 ×）：未知 id 忽略。
+    fn dismiss_notice(&mut self, id: &str) {
+        self.notices.retain(|notice| notice.id != id);
     }
 
     /// 站内通知只留最近几条。
@@ -5591,12 +5753,11 @@ impl AgentsView {
         self.tabs_workspace = Some(workspace_id);
         if !missing.is_empty() {
             let shown: Vec<String> = missing.iter().take(3).map(|path| file_name(path)).collect();
-            self.notices.push(NoticeVm {
-                level: NoticeLevel::Warning,
-                title: "部分标签未能恢复".to_string(),
-                body: format!("{} 个文件已不在工作区：{}", missing.len(), shown.join("、")),
-            });
-            self.trim_notices();
+            self.push_notice(
+                NoticeLevel::Warning,
+                "部分标签未能恢复",
+                format!("{} 个文件已不在工作区：{}", missing.len(), shown.join("、")),
+            );
         }
     }
 
@@ -6082,7 +6243,10 @@ mod tests {
         let view = AgentsView::default();
         let tree = view.render();
         let ids = node_ids(&tree);
-        assert!(ids.iter().any(|id| id == CONTENT_VSPLIT));
+        // 没有终端时底部只留折叠栏：纵向 Split 不该出现，但区域本身仍要在。
+        assert!(!ids.iter().any(|id| id == CONTENT_VSPLIT));
+        assert!(ids.iter().any(|id| id == CONTENT_HSPLIT));
+        assert!(ids.iter().any(|id| id == TERMINAL_REGION));
         assert!(ids.iter().any(|id| id == COMPOSER));
         assert_eq!(view.rendered.borrow().message_count, None);
     }
@@ -6258,8 +6422,10 @@ mod tests {
         view.active_session = Some("s1".to_string());
         let effects = view.handle_in_window(
             "win-1",
-            UiEvent::ButtonClick {
-                id: COMPOSER_SEND.to_string(),
+            // 宿主的 MentionInput 在窗口里按回车/发送，发的是 ComposerSubmitted。
+            UiEvent::ComposerSubmitted {
+                id: COMPOSER.to_string(),
+                value: "只在窗口里".to_string(),
             },
         );
         assert!(
@@ -6284,8 +6450,9 @@ mod tests {
         assert!(view
             .handle_in_window(
                 "win-9",
-                UiEvent::ButtonClick {
-                    id: COMPOSER_SEND.to_string(),
+                UiEvent::ComposerSubmitted {
+                    id: COMPOSER.to_string(),
+                    value: "hi".to_string(),
                 },
             )
             .is_empty());

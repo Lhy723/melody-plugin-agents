@@ -1375,6 +1375,9 @@ impl NoticeLevel {
 /// 一条站内通知。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NoticeVm {
+    /// 唯一 id（渲染关闭按钮与 `dismiss_notice` 动作都靠它）。
+    #[serde(default)]
+    pub id: String,
     /// 级别。
     #[serde(default)]
     pub level: NoticeLevel,
