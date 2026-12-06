@@ -9745,7 +9745,7 @@ mod p1_tests {
             .workspaces
             .get(&workspace.id)?
             .ok_or("工作区不见了")?;
-        assert_eq!(row.open_tabs(), vec![path.to_string_lossy().to_string()]);
+        assert_eq!(row.open_tabs(), vec![canonical(&path)]);
         Ok(())
     }
 
@@ -9858,7 +9858,7 @@ mod p1_tests {
             .workspaces
             .get(&workspace.id)?
             .ok_or("工作区不见了")?;
-        assert_eq!(row.open_tabs(), vec![keep.to_string_lossy().to_string()]);
+        assert_eq!(row.open_tabs(), vec![canonical(&keep)]);
         Ok(())
     }
 
@@ -10271,7 +10271,7 @@ mod p1_tests {
         assert_eq!(file.notice, crate::files::TRUNCATED_NOTICE);
         assert_eq!(file.content.len(), 256 * 1024);
         let (tabs, _) = file_tabs(&updates).ok_or("只读文件仍然是一个标签")?;
-        assert_eq!(tabs, vec![path.to_string_lossy().to_string()]);
+        assert_eq!(tabs, vec![canonical(&path)]);
         Ok(())
     }
 
@@ -10312,7 +10312,7 @@ mod p1_tests {
             .workspaces
             .get(&workspace.id)?
             .ok_or("工作区不见了")?;
-        assert_eq!(row.open_tabs(), vec![keep.to_string_lossy().to_string()]);
+        assert_eq!(row.open_tabs(), vec![canonical(&keep)]);
         Ok(())
     }
 
