@@ -685,7 +685,9 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
-    /// 在限定时间内读到包含 `needle` 的输出。
+    /// 在限定时间内读到包含 `needle` 的输出。只有靠 shell 回显的用例才用得上，
+    /// Windows 上那些用例都被 cfg 掉了，这里跟着收窄，否则 `-D dead-code` 会报错。
+    #[cfg(unix)]
     async fn read_until(
         output: &mut mpsc::Receiver<Vec<u8>>,
         needle: &str,
