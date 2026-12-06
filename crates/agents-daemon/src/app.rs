@@ -743,7 +743,32 @@ impl App {
         }
     }
 
+    /// 默认工作区迁入插件私有设置后，宿主不会自动授权它。
+    ///
+    /// 启动和修改默认工作区时主动发起一次 `AuthorizeDir`：授权结果回来后
+    /// `prepare_default_workspace` 才能把它建成工作区，而不是静默忽略。
+    fn request_default_workspace_authorization(&mut self) -> bool {
+        let configured = self.settings.default_workspace();
+        if configured.trim().is_empty() {
+            return false;
+        }
+        let path = PathBuf::from(&configured);
+        if !path.is_absolute() {
+            return false;
+        }
+        let guard = Guard::new(&self.authorized_dirs);
         if guard.resolve_dir(&path.to_string_lossy()).is_ok() {
+            return false;
+        }
+        let request = self
+            .services
+            .next_host_request("authorize_dir", "default_workspace");
+        self.publish_host_action(&PluginFrame::AuthorizeDir {
+            request_id: request,
+            path: path.to_string_lossy().into_owned(),
+        })
+    }
+
     /// 没有任何工作区时，用授权目录的第一个建一个默认工作区。
     async fn prepare_default_workspace(&mut self) -> Result<(), String> {
         let loaded = self.load_workspaces().await?;
@@ -3404,10 +3429,30 @@ mod tests {
         assert_eq!(app.workspaces.len(), 1, "不能重复创建工作区");
         Ok(())
     }
+
+    #[test]
+    fn approval_options_carry_the_real_scope() {
+        use agents_acp::{PermissionOption, PermissionOptionKind};
+        let option = |kind| PermissionOption {
+            option_id: "allow-always".to_string(),
+            name: "始终允许".to_string(),
+            kind,
+        };
+        assert_eq!(
             permission_option_vm(&option(PermissionOptionKind::AllowAlways))
                 .scope
                 .as_deref(),
+            Some("本会话")
+        );
+        assert_eq!(
             permission_option_vm(&option(PermissionOptionKind::AllowOnce))
                 .scope
                 .as_deref(),
+            Some("本次")
+        );
+        assert_eq!(
+            permission_option_vm(&option(PermissionOptionKind::Unknown(String::new()))).scope,
+            None
+        );
+    }
 }

@@ -66,11 +66,38 @@ pub fn settings_path(config_dir: &std::path::Path) -> std::path::PathBuf {
     config_dir.join(SETTINGS_FILE)
 }
 
+/// 宿主旧版插件设置文件路径：`<config_root>/plugins/<plugin_id>/settings.json`。
+///
+/// 宿主在启动时会把 `SettingsSchema::merge` 应用到清单上；从 `plugin.toml`
+/// 移除的旧键会在这一步被丢掉，因此迁移必须能直接读到宿主落盘的那份文件。
+pub fn host_plugin_settings_path(
+    config_dir: &std::path::Path,
+    plugin_id: &str,
+) -> std::path::PathBuf {
     config_dir
         .join("plugins")
         .join(plugin_id)
         .join(SETTINGS_FILE)
+}
+
+/// 读宿主旧版插件设置文件；不存在 / 坏 JSON 时返回空表。
 pub fn load_host_plugin_settings(config_dir: &std::path::Path, plugin_id: &str) -> SettingsValues {
+    let path = host_plugin_settings_path(config_dir, plugin_id);
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return SettingsValues::new();
+    };
+    match serde_json::from_str::<SettingsValues>(&text) {
+        Ok(values) => values,
+        Err(error) => {
+            eprintln!(
+                "melody.agents：宿主旧设置文件 {} 无法解析，跳过文件迁移：{error}",
+                path.display()
+            );
+            SettingsValues::new()
+        }
+    }
+}
+
 /// 看起来像密钥的键名（绝不写入 `settings.json`）。
 ///
 /// 插件的设置 Schema 目前没有 `secret` 类型的项，但「以后新增一个」不该以

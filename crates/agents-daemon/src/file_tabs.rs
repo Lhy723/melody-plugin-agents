@@ -260,14 +260,19 @@ pub async fn retarget(services: &Services, context: &EffectContext, from: &str, 
     if renames.is_empty() {
         return;
     }
-    if let Some(entry) = services.open_files.get(from) {
-        services.open_files.forget(from);
-        services
-            .open_files
-            .remember(to, entry.meta, entry.editable, entry.notice);
+    for (old, new) in &renames {
+        if let Some(index) = state.tabs.iter().position(|tab| tab == old) {
+            state.tabs[index] = new.clone();
+        }
+        if state.active.as_deref() == Some(old.as_str()) {
+            state.active = Some(new.clone());
+        }
+        if let Some(entry) = services.open_files.get(old) {
+            services.open_files.forget(old);
             services
                 .open_files
                 .remember(new, entry.meta, entry.editable, entry.notice);
+        }
     }
     services.file_tabs.set(&workspace_id, state.clone());
     persist(services, &workspace_id, &state.tabs).await;
