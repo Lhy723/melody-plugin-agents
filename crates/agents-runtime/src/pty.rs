@@ -713,11 +713,13 @@ mod tests {
         }
     }
 
-    fn test_shell() -> &'static str {
+    fn test_shell() -> String {
         if cfg!(windows) {
-            "cmd.exe"
+            // 只给 `cmd.exe` 这个名字时 ConPTY 里的 CreateProcess 有时解析不到，
+            // 拿 `COMSPEC` 的绝对路径最稳。
+            std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".to_string())
         } else {
-            "/bin/sh"
+            "/bin/sh".to_string()
         }
     }
 

@@ -1435,9 +1435,14 @@ fn office_new_modal_creates_a_document_with_the_selected_kind() {
     view.handle(input("office-new-path", "/tmp/报表.docx"));
     view.handle(select("office-new-kind", "xlsx"));
     let tree = rendered(&view);
+    // 分隔符由平台决定（Windows 上 `Path` 会把 `/` 归一成 `\\`），这里只钉住扩展名。
     match some(find(&tree, "office-new-path"), "路径输入框") {
         ViewNode::Input { value, .. } => {
-            assert_eq!(value, "/tmp/报表.xlsx", "换类型要同步改扩展名")
+            assert!(
+                value.ends_with("报表.xlsx"),
+                "换类型要同步改扩展名：{value}"
+            );
+            assert!(!value.contains(".docx"), "旧扩展名要消失：{value}");
         }
         _ => panic!("路径必须是 Input"),
     }
@@ -1445,15 +1450,20 @@ fn office_new_modal_creates_a_document_with_the_selected_kind() {
     view.handle(input("office-new-title", "季度报表"));
     view.handle(textarea("office-new-body", "月份,收入\n一月,1200"));
     let effects = view.handle(click("office-new-create"));
-    assert_eq!(
-        effects,
-        vec![Effect::CreateOfficeDocument {
-            path: "/tmp/报表.xlsx".to_string(),
-            kind: "xlsx".to_string(),
-            title: "季度报表".to_string(),
-            body: "月份,收入\n一月,1200".to_string(),
-        }]
-    );
+    match effects.as_slice() {
+        [Effect::CreateOfficeDocument {
+            path,
+            kind,
+            title,
+            body,
+        }] => {
+            assert!(path.ends_with("报表.xlsx"), "{path}");
+            assert_eq!(kind, "xlsx");
+            assert_eq!(title, "季度报表");
+            assert_eq!(body, "月份,收入\n一月,1200");
+        }
+        other => panic!("应只发一个创建效果：{other:?}"),
+    }
     assert!(
         find(&rendered(&view), "modal-office-new").is_none(),
         "提交后模态要收起"
