@@ -49,6 +49,23 @@ impl AgentsView {
         vstack(children)
     }
 
+    /// 子窗口里的会话视图：消息区 + 审批 + 输入框。
+    ///
+    /// 不带工具条 / 标签 / 委托条：子窗口是「把这一列对话单独摆到另一块屏幕上」，
+    /// 会话级操作仍留在主窗口，避免两边各有一套入口。
+    pub(crate) fn build_conversation_window(&self, window_id: &str, session_id: &str) -> ViewNode {
+        let draft = self
+            .window_drafts
+            .get(window_id)
+            .cloned()
+            .unwrap_or_default();
+        vstack(vec![
+            self.build_message_area_for(session_id),
+            self.build_approval_panel_for(Some(session_id)),
+            self.build_composer_for(Some(session_id), &draft),
+        ])
+    }
+
     /// 活动委托条：贴在输入框上方的一行「谁在替我干活、到哪了」。
     ///
     /// 委托出去之后用户往往还留在对话页，把进度藏进另一个标签等于让他来回切。
@@ -134,6 +151,7 @@ impl AgentsView {
             border: Some(ColorToken::Border),
             max_width: None,
             clickable: false,
+            accept_drops: false,
             child: Box::new(body),
         }
     }
@@ -173,6 +191,7 @@ impl AgentsView {
             border: Some(ColorToken::Border),
             max_width: None,
             clickable: false,
+            accept_drops: false,
             child: Box::new(vstack_gap(Spacing::Xs, children)),
         }
     }
@@ -254,6 +273,7 @@ impl AgentsView {
             border: Some(ColorToken::Border),
             max_width: None,
             clickable: false,
+            accept_drops: false,
             child: Box::new(vstack_gap(
                 Spacing::Xs,
                 vec![
@@ -307,6 +327,9 @@ impl AgentsView {
             text(title),
             ViewNode::Spacer,
         ];
+        if let Some(session_id) = self.active_session.clone() {
+            header.extend(self.window_controls(&WindowContent::Session { session_id }));
+        }
         if let Some(session) = self.active_session_vm() {
             if session.imported {
                 // 导入的历史是「只读回放」；源文件失效时要明说，别让用户以为
@@ -424,6 +447,12 @@ impl AgentsView {
         let Some(session_id) = self.active_session.clone() else {
             return empty("未选择会话", "在左侧会话树里选一个，或点「会话」新建");
         };
+        self.build_message_area_for(&session_id)
+    }
+
+    /// 指定会话的消息区（主窗口与子窗口共用同一份渲染）。
+    pub(crate) fn build_message_area_for(&self, session_id: &str) -> ViewNode {
+        let session_id = session_id.to_string();
         let messages = self.messages.get(&session_id);
         let count = messages.map(|messages| messages.len()).unwrap_or(0);
 
@@ -471,20 +500,17 @@ impl AgentsView {
         let message = self.messages.get(session_id)?.get(index)?;
         let key = (session_id.to_string(), message.id.clone());
         let ids = self.message_nodes.get(&key)?;
-        Some(self.render_message(message, ids))
+        Some(self.render_message(session_id, message, ids))
     }
 
     /// 这条消息是否是「当前正在生成的那一条」。
     ///
     /// 判定 = 会话在跑回合 + 它是该会话最后一条助手消息。两个条件都要，避免把
     /// 历史里的旧回复也画成「生成中」。
-    fn is_streaming_message(&self, message: &MessageVm) -> bool {
+    fn is_streaming_message(&self, session_id: &str, message: &MessageVm) -> bool {
         if message.role != MessageRole::Assistant {
             return false;
         }
-        let Some(session_id) = self.active_session.as_deref() else {
-            return false;
-        };
         if !self.busy.contains(session_id) {
             return false;
         }
@@ -495,7 +521,12 @@ impl AgentsView {
             .unwrap_or(false)
     }
 
-    fn render_message(&self, message: &MessageVm, ids: &MessageNodeIds) -> ViewNode {
+    fn render_message(
+        &self,
+        session_id: &str,
+        message: &MessageVm,
+        ids: &MessageNodeIds,
+    ) -> ViewNode {
         let author = if message.author.trim().is_empty() {
             message.role.label().to_string()
         } else {
@@ -521,7 +552,7 @@ impl AgentsView {
         ];
         // 流式气泡的状态行带 `Text.id`：daemon 推增量时可以直接 `ReplaceNode`
         // 这一个文本节点，不必重发整条消息。
-        if self.is_streaming_message(message) {
+        if self.is_streaming_message(session_id, message) {
             head.push(ViewNode::Text {
                 id: Some(format!("msg-stream-{}", ids.stem())),
                 content: "生成中…".to_string(),
@@ -670,7 +701,16 @@ impl AgentsView {
 
     /// 权限审批占位：始终存在，便于整块替换。
     pub(crate) fn build_approval_panel(&self) -> ViewNode {
-        let body = match &self.approval {
+        self.build_approval_panel_for(self.active_session.as_deref())
+    }
+
+    /// 指定会话的审批占位：子窗口只显示自己会话那一份。
+    pub(crate) fn build_approval_panel_for(&self, session_id: Option<&str>) -> ViewNode {
+        let approval = self.approval.as_ref().filter(|approval| match session_id {
+            Some(id) => approval.session_id == id,
+            None => true,
+        });
+        let body = match approval {
             Some(approval) => alert(
                 format!("待审批：{}", approval.title),
                 Some(format!(
@@ -686,23 +726,28 @@ impl AgentsView {
 
     /// 输入区（附件芯片 + MentionInput + 四个下拉 + 动作按钮）。
     pub(crate) fn build_composer(&self) -> ViewNode {
-        let busy = self
-            .active_session
-            .as_ref()
+        self.build_composer_for(self.active_session.as_deref(), &self.composer)
+    }
+
+    /// 指定会话与草稿的输入区（主窗口传 `self.composer`，子窗口传窗口草稿）。
+    ///
+    /// 同一套构造保证两边行为一致：拖放归并、附件上限、发送 / 引导 / 中止
+    /// 的按钮态都只有一份实现。
+    pub(crate) fn build_composer_for(
+        &self,
+        session_id: Option<&str>,
+        composer: &ComposerState,
+    ) -> ViewNode {
+        let busy = session_id
             .map(|session| self.busy.contains(session))
             .unwrap_or(false);
 
         let mut children: Vec<ViewNode> = Vec::new();
 
-        if !self.composer.attachments.is_empty() {
+        if !composer.attachments.is_empty() {
             let mut chips = Vec::new();
-            for index in 0..self.composer.attachments.len() {
-                let label = self
-                    .composer
-                    .attachments
-                    .get(index)
-                    .cloned()
-                    .unwrap_or_default();
+            for index in 0..composer.attachments.len() {
+                let label = composer.attachments.get(index).cloned().unwrap_or_default();
                 chips.push(badge(
                     crate::text::truncate_chars(&label, 40),
                     ColorToken::Primary,
@@ -716,18 +761,18 @@ impl AgentsView {
             children.push(hstack_wrap(chips));
         }
 
-        children.push(self.build_mention_input());
+        children.push(self.build_mention_input_for(composer, busy));
 
         let mut controls = vec![
-            self.build_agent_select(),
-            self.build_model_select(),
+            self.build_agent_select_for(composer),
+            self.build_model_select_for(composer),
             select(
                 COMPOSER_REASONING,
                 None,
                 reasoning_options(),
-                &self.composer.reasoning,
+                &composer.reasoning,
             ),
-            select(COMPOSER_MODE, None, mode_options(), &self.composer.mode),
+            select(COMPOSER_MODE, None, mode_options(), &composer.mode),
             ViewNode::Spacer,
         ];
         if busy {
@@ -735,7 +780,7 @@ impl AgentsView {
                 id: COMPOSER_STEER.to_string(),
                 label: "引导".to_string(),
                 style: ButtonStyle::Secondary,
-                disabled: !self.composer.has_text(),
+                disabled: !composer.has_text(),
                 icon: Some("hand".to_string()),
                 tooltip: Some("在不打断当前回合的前提下追加一段引导".to_string()),
                 loading: false,
@@ -756,7 +801,7 @@ impl AgentsView {
                 id: COMPOSER_SEND.to_string(),
                 label: "发送".to_string(),
                 style: ButtonStyle::Primary,
-                disabled: !self.composer.has_text(),
+                disabled: !composer.has_text(),
                 icon: Some("send".to_string()),
                 tooltip: Some("回车发送；Shift+回车换行".to_string()),
                 loading: false,
@@ -765,7 +810,9 @@ impl AgentsView {
         }
         children.push(hstack_wrap(controls));
 
-        boxed(
+        // 整块接收拖放：宿主把 `files_dropped.target_id` 回成这个容器 id，
+        // 落在输入框附近的路径一律当附件处理。
+        drop_boxed(
             COMPOSER_REGION,
             Spacing::Sm,
             vstack_gap(Spacing::Sm, children),
@@ -774,38 +821,43 @@ impl AgentsView {
 
     /// 提及输入框（补丁会整块替换它，用来更新候选列表）。
     pub(crate) fn build_mention_input(&self) -> ViewNode {
-        let busy = self
-            .active_session
-            .as_ref()
-            .map(|session| self.busy.contains(session))
-            .unwrap_or(false);
+        self.build_mention_input_for(&self.composer, self.composer_busy())
+    }
+
+    fn build_mention_input_for(&self, composer: &ComposerState, busy: bool) -> ViewNode {
         ViewNode::MentionInput {
             id: COMPOSER.to_string(),
-            value: self.composer.draft.clone(),
+            value: composer.draft.clone(),
             placeholder: Some("描述任务，@ 提及 Agent/文件/会话，/ 触发快捷命令".to_string()),
-            attachments: self.composer.attachments.clone(),
+            attachments: composer.attachments.clone(),
             suggestions: self.mentions.clone(),
             submit_on_enter: true,
             busy,
+            accept_drops: true,
         }
     }
 
+    fn composer_busy(&self) -> bool {
+        self.active_session
+            .as_ref()
+            .map(|session| self.busy.contains(session))
+            .unwrap_or(false)
+    }
+
     pub(crate) fn build_agent_select(&self) -> ViewNode {
-        select(
-            COMPOSER_AGENT,
-            None,
-            self.agents.clone(),
-            &self.composer.agent,
-        )
+        self.build_agent_select_for(&self.composer)
+    }
+
+    fn build_agent_select_for(&self, composer: &ComposerState) -> ViewNode {
+        select(COMPOSER_AGENT, None, self.agents.clone(), &composer.agent)
     }
 
     pub(crate) fn build_model_select(&self) -> ViewNode {
-        select(
-            COMPOSER_MODEL,
-            None,
-            self.models.clone(),
-            &self.composer.model,
-        )
+        self.build_model_select_for(&self.composer)
+    }
+
+    fn build_model_select_for(&self, composer: &ComposerState) -> ViewNode {
+        select(COMPOSER_MODEL, None, self.models.clone(), &composer.model)
     }
 
     fn active_session_vm(&self) -> Option<&SessionVm> {

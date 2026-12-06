@@ -759,6 +759,54 @@ pub enum Effect {
         /// 下方终端占比。
         bottom_ratio: f32,
     },
+    /// 把一块内容弹成宿主的独立子窗口 / 置顶浮窗（宿主 v2 `open_window`）。
+    PopOutWindow {
+        /// 窗口内容。
+        content: WindowContent,
+        /// `true` 为置顶浮窗。
+        floating: bool,
+    },
+    /// 收回自己弹出的子窗口（宿主 v2 `close_window`）。
+    ClosePoppedWindow {
+        /// 要收回的窗口内容。
+        content: WindowContent,
+    },
+    /// 用户把一批本地路径拖进了工作区区域。
+    ///
+    /// 状态机不碰文件系统：目录 / 文件 / 已删除的分类交给 daemon（它才持有
+    /// 授权目录与 `tokio::fs`）。这里只把宿主规范化过的路径原样带过去。
+    DropPaths {
+        /// 宿主规范化后的绝对路径。
+        paths: Vec<String>,
+    },
+    /// 拖入的路径要先并入授权目录，后续读写才不会被 `Guard` 拒绝。
+    AuthorizeDroppedPaths {
+        /// 需要授权的路径（文件取其所在目录）。
+        paths: Vec<String>,
+    },
+    /// 有路径没能并入附件（超长 / 超出上限），让 daemon 给用户一句中文提示。
+    DroppedPathsRejected {
+        /// 面向用户的原因。
+        reason: String,
+    },
+}
+
+/// 子窗口里显示什么。
+///
+/// 只描述**哪一种**内容，不携带路径 / 会话快照本身：窗口视图每次都由当前状态
+/// 重渲染，弹出的那一刻与之后的状态永远一致。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WindowContent {
+    /// 一个会话的完整对话（消息流 + 审批 + 输入框），与主窗口共享同一份状态。
+    Session {
+        /// 会话 id。
+        session_id: String,
+    },
+    /// 中间区的文件 / 预览面板（跟随当前打开的文件）。
+    Editor,
+    /// 底部终端区（跟随当前 pane）。
+    Terminal,
 }
 
 #[cfg(test)]

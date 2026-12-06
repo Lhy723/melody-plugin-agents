@@ -21,7 +21,9 @@ use std::io::{BufRead, Write};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use melody_plugin_api::{SettingsValues, UiEvent, ViewNode, ViewPatchOp};
+use melody_plugin_api::{
+    SettingsValues, UiEvent, ViewNode, ViewPatchOp, WindowClose, WindowSpec, WindowUpdate,
+};
 
 use crate::{
     error::ProtocolError,
@@ -44,8 +46,7 @@ pub const MAX_TERMINAL_CHUNK: usize = 64 * 1024;
 
 /// 宿主 → 插件的帧（sidecar 从 `stdin` 读到）。
 ///
-/// 前五个变体都带 `request_id`，插件必须回一条 [`PluginFrame::Response`]；
-/// 后三个是单向控制帧，不需要应答。
+/// 带 `request_id` 的变体必须回一条 [`PluginFrame::Response`]；其余是单向控制帧。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum HostFrame {
@@ -88,6 +89,9 @@ pub enum HostFrame {
         /// 设置快照。
         #[serde(default)]
         settings: SettingsValues,
+        /// 事件来源子窗口（`None` = 主窗口，v2 起宿主才下发）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        window_id: Option<String>,
     },
     /// 设置被修改后推一帧，插件应重建视图。
     SettingsChanged {
@@ -397,6 +401,37 @@ pub enum PluginFrame {
         /// 目录绝对路径。
         path: String,
     },
+    /// 打开一个子窗口（v2）：宿主按 `window_id` 建一个**独立原生窗口**。
+    ///
+    /// `window_id` 已存在时宿主聚焦并整树更新它，不会开第二个；最多同时
+    /// [`melody_plugin_api::MAX_PLUGIN_WINDOWS`] 个。结果经 `host_action_result`
+    /// 回填（成功时 `path` 为空，失败时 `error` 是原因）。
+    OpenWindow {
+        /// 插件侧请求 id；宿主回填时原样带回。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<u64>,
+        /// 窗口规格（id / 标题 / 尺寸 / 是否置顶 / 内容树）。
+        #[serde(flatten)]
+        spec: WindowSpec,
+    },
+    /// 更新已存在的子窗口（v2）：整树替换或增量补丁，二选一。
+    UpdateWindow {
+        /// 插件侧请求 id。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<u64>,
+        /// 更新内容。
+        #[serde(flatten)]
+        update: WindowUpdate,
+    },
+    /// 关闭自己的一个子窗口（v2）：用户点关闭时宿主也会回 `window_closed`。
+    CloseWindow {
+        /// 插件侧请求 id。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<u64>,
+        /// 目标窗口。
+        #[serde(flatten)]
+        close: WindowClose,
+    },
     /// 插件自认故障（宿主计入熔断阈值）。
     Fault {
         /// 原因（中文）。
@@ -421,7 +456,7 @@ pub enum PluginFrame {
 
 impl PluginFrame {
     /// 解码侧认可的全部帧类型（顺序与宿主 `KNOWN_FRAME_KINDS` 对齐）。
-    pub const KNOWN_KINDS: [&'static str; 11] = [
+    pub const KNOWN_KINDS: [&'static str; 14] = [
         "ready",
         "response",
         "view_replaced",
@@ -431,6 +466,9 @@ impl PluginFrame {
         "clipboard_write",
         "pick_path",
         "authorize_dir",
+        "open_window",
+        "update_window",
+        "close_window",
         "fault",
         "log",
     ];
@@ -512,6 +550,9 @@ impl PluginFrame {
     pub fn request_id(&self) -> Option<u64> {
         match self {
             Self::Response { request_id, .. } => Some(*request_id),
+            Self::OpenWindow { request_id, .. }
+            | Self::UpdateWindow { request_id, .. }
+            | Self::CloseWindow { request_id, .. } => *request_id,
             Self::Ready { .. }
             | Self::ViewReplaced { .. }
             | Self::ViewPatched { .. }
@@ -538,6 +579,9 @@ impl PluginFrame {
             Self::ClipboardWrite { .. } => "clipboard_write",
             Self::PickPath { .. } => "pick_path",
             Self::AuthorizeDir { .. } => "authorize_dir",
+            Self::OpenWindow { .. } => "open_window",
+            Self::UpdateWindow { .. } => "update_window",
+            Self::CloseWindow { .. } => "close_window",
             Self::Fault { .. } => "fault",
             Self::Log { .. } => "log",
             Self::Unknown { kind, .. } => kind,
@@ -615,6 +659,13 @@ impl PluginFrame {
                 }
                 Ok(())
             }
+            Self::OpenWindow { spec, .. } => {
+                // 宿主才是开窗的唯一裁判（数量上限 / 窗口句柄都在那边），这里
+                // 只做同一套结构校验，避免把明显非法的树写上线。
+                spec.clone().normalized().map(|_| ()).map_err(Into::into)
+            }
+            Self::UpdateWindow { update, .. } => update.validate().map_err(Into::into),
+            Self::CloseWindow { close, .. } => close.validate().map_err(Into::into),
             Self::ViewReplaced { .. }
             | Self::ViewPatched { .. }
             | Self::Notification { .. }
@@ -933,6 +984,7 @@ mod tests {
                     id: "chat-send-1".to_string(),
                 },
                 settings: settings.clone(),
+                window_id: Some("win-1".to_string()),
             },
             HostFrame::SettingsChanged {
                 request_id: 4,
@@ -1002,6 +1054,31 @@ mod tests {
                 request_id: 901,
                 path: "/tmp/picked".to_string(),
             },
+            PluginFrame::OpenWindow {
+                request_id: Some(902),
+                spec: WindowSpec {
+                    window_id: "win-preview".to_string(),
+                    title: "预览".to_string(),
+                    width: Some(800.0),
+                    height: None,
+                    floating: true,
+                    view: sample_view()?,
+                },
+            },
+            PluginFrame::UpdateWindow {
+                request_id: None,
+                update: WindowUpdate {
+                    window_id: "win-preview".to_string(),
+                    view: Some(sample_view()?),
+                    patches: None,
+                },
+            },
+            PluginFrame::CloseWindow {
+                request_id: Some(903),
+                close: WindowClose {
+                    window_id: "win-preview".to_string(),
+                },
+            },
             PluginFrame::Fault {
                 message: "数据库损坏".to_string(),
             },
@@ -1037,6 +1114,73 @@ mod tests {
             assert!(HostFrame::is_known_kind(kind));
         }
         assert!(!HostFrame::is_known_kind("future_frame"));
+        Ok(())
+    }
+
+    #[test]
+    fn dispatch_without_window_id_decodes_as_main_window() -> Result<(), ProtocolError> {
+        let frame = HostFrame::decode(
+            r#"{"type":"dispatch","request_id":7,"event":{"type":"window_closed","window_id":"win-1"}}"#,
+        )?;
+        match frame {
+            HostFrame::Dispatch {
+                window_id, event, ..
+            } => {
+                assert_eq!(window_id, None, "缺省 window_id 必须视为主窗口");
+                assert_eq!(
+                    event,
+                    UiEvent::WindowClosed {
+                        window_id: "win-1".to_string()
+                    }
+                );
+            }
+            other => panic!("dispatch 解错了：{other:?}"),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn window_frames_use_flat_json_and_validate() -> Result<(), ProtocolError> {
+        // 扁平化后的线上形状必须与宿主 `IncomingFrame` 完全一致：窗口字段在
+        // 顶层，而不是嵌在 `spec` / `update` / `close` 里。
+        let frame = PluginFrame::OpenWindow {
+            request_id: Some(5),
+            spec: WindowSpec {
+                window_id: "win-1".to_string(),
+                title: "会话".to_string(),
+                width: Some(900.0),
+                height: Some(600.0),
+                floating: false,
+                view: sample_view()?,
+            },
+        };
+        let encoded = frame.encode()?;
+        let value: Value = serde_json::from_str(&encoded)?;
+        assert_eq!(value["type"], "open_window");
+        assert_eq!(value["window_id"], "win-1");
+        assert_eq!(value["title"], "会话");
+        assert!(value.get("spec").is_none(), "窗口规格必须摊平在顶层");
+        frame.validate()?;
+
+        // 非法窗口 id / 空更新必须在插件侧就被拒，而不是等宿主回 ok=false。
+        assert!(PluginFrame::CloseWindow {
+            request_id: None,
+            close: WindowClose {
+                window_id: "has space".to_string(),
+            },
+        }
+        .validate()
+        .is_err());
+        assert!(PluginFrame::UpdateWindow {
+            request_id: None,
+            update: WindowUpdate {
+                window_id: "win-1".to_string(),
+                view: None,
+                patches: None,
+            },
+        }
+        .validate()
+        .is_err());
         Ok(())
     }
 

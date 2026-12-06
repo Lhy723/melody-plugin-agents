@@ -43,6 +43,7 @@ pub mod shutdown;
 pub mod sink;
 pub mod status;
 pub mod store;
+pub mod windows;
 
 #[cfg(test)]
 pub mod test_support;

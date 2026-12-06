@@ -76,6 +76,9 @@ impl AgentsView {
         });
         header.push(small_button(TERMINAL_NEW, "新建终端", Some("terminal")));
         header.push(small_button(TERMINAL_CLOSE, "关闭", Some("x")));
+        // 终端区在子窗口里会再渲染一份；那里 `popped` 里是 Terminal 自己，
+        // 所以只出现「收回」，不会出现「弹出自己」。
+        header.extend(self.window_controls(&WindowContent::Terminal));
 
         let body = match self.active_pane() {
             Some(pane) => ViewNode::Widget {

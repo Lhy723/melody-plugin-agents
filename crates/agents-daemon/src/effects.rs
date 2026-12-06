@@ -148,6 +148,20 @@ pub async fn execute(services: &Services, context: &EffectContext, effect: Effec
         // ── 文件 ──────────────────────────────────────────────────────
         Effect::OpenFile { path } => open_file(services, context, &path).await,
         Effect::OpenFileTab { path } => crate::file_tabs::open(services, context, &path).await,
+        Effect::DropPaths { paths } => drop_paths(services, context, paths).await,
+        Effect::AuthorizeDroppedPaths { paths } => {
+            authorize_dropped(services, &paths).await;
+        }
+        Effect::DroppedPathsRejected { reason } => {
+            services
+                .notice("warning", "有路径没有加入附件", reason)
+                .await;
+        }
+        // 窗口开关需要发协议帧并维护注册表，由 `App` 同步处理；走到这里说明
+        // 调用方绕过了 `spawn_effects`，不做事但留下日志。
+        Effect::PopOutWindow { .. } | Effect::ClosePoppedWindow { .. } => {
+            eprintln!("melody.agents：窗口 effect 由 App 同步处理，执行器忽略");
+        }
         Effect::ActivateFileTab { path } => {
             crate::file_tabs::activate(services, context, &path).await
         }
@@ -859,6 +873,152 @@ async fn select_workspace(services: &Services, id: &str) {
     // 取消/切换工作区时，看板/自动化的「当前工作区」语义也变了。
     services.reload(ReloadWhat::Board).await;
     services.reload(ReloadWhat::Automations).await;
+}
+
+/// 拖入路径的目录授权：目录本身（或文件的父目录）不在白名单里才补进去。
+///
+/// 只做「加」不做「减」：拖进来的东西不该悄悄撤销用户已有的授权。返回新加的
+/// 目录，供 `drop_paths` 建 `Guard` 时使用。
+async fn authorize_dropped(services: &Services, paths: &[String]) -> Vec<PathBuf> {
+    let existing = services.authorized_dirs();
+    let mut dirs = existing.clone();
+    let mut added = Vec::new();
+    for raw in paths {
+        let path = PathBuf::from(raw.trim());
+        if raw.trim().is_empty() || !path.is_absolute() {
+            continue;
+        }
+        let dir = if path.is_dir() {
+            path
+        } else {
+            match path.parent() {
+                Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+                _ => continue,
+            }
+        };
+        if existing.iter().any(|root| dir.starts_with(root)) || dirs.contains(&dir) {
+            continue;
+        }
+        dirs.push(dir.clone());
+        added.push(dir);
+    }
+    if added.is_empty() {
+        return added;
+    }
+    services.set_authorized_dirs(dirs).await;
+    services
+        .send(Msg::AuthorizedDirsAdded {
+            dirs: added.clone(),
+        })
+        .await;
+    added
+}
+
+/// 把拖到输入框以外的路径落到工作区语义：
+///
+/// - 目录：命中已有工作区根就切过去，否则把路径填进「新建工作区」表单；
+/// - 文件：走文件标签打开（与点文件树同一套流程）；
+/// - 不存在 / 不可读：一条中文提示，不静默吞掉。
+async fn drop_paths(services: &Services, context: &EffectContext, paths: Vec<String>) {
+    // 第二层边界：effect 也可能来自别的 UI 版本或手动构造，数量 / 长度 / 去重
+    // 必须在**授权与任何文件系统访问之前**收敛，被拒绝的路径不碰授权目录。
+    let filtered = agents_ui::sanitize_dropped_paths(paths, &[]);
+    if let Some(reason) = filtered.reason() {
+        services
+            .notice("warning", "有路径没有加入工作区", reason)
+            .await;
+    }
+    let paths = filtered.accepted;
+    if paths.is_empty() {
+        return;
+    }
+    authorize_dropped(services, &paths).await;
+
+    let repos = services.repos.clone();
+    let workspaces = match crate::blocking(move || {
+        repos
+            .workspaces
+            .list(0, 200)
+            .map_err(|error| error.to_string())
+    })
+    .await
+    {
+        Ok(workspaces) => workspaces,
+        Err(error) => {
+            services.error(format!("读取工作区失败：{error}")).await;
+            return;
+        }
+    };
+
+    for raw in paths {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let path = PathBuf::from(trimmed);
+        match tokio::fs::metadata(&path).await {
+            Ok(meta) if meta.is_dir() => {
+                let mut matched: Option<String> = None;
+                for workspace in &workspaces {
+                    if same_dir(&workspace.root_path, &path).await {
+                        matched = Some(workspace.id.clone());
+                        break;
+                    }
+                }
+                match matched {
+                    Some(id) => {
+                        services
+                            .send(Msg::Effects(vec![Effect::SelectWorkspace { id }]))
+                            .await
+                    }
+                    None => {
+                        // 直接把路径塞进表单，比「请点新建工作区再自己选」少两步。
+                        services
+                            .update(ViewUpdate::PickedPath {
+                                purpose: "workspace_form".to_string(),
+                                path: path.to_string_lossy().into_owned(),
+                            })
+                            .await;
+                        services
+                            .notice(
+                                "info",
+                                "新建工作区",
+                                format!(
+                                    "已把 {} 填进新建工作区表单，确认后即可切换",
+                                    path.display()
+                                ),
+                            )
+                            .await;
+                    }
+                }
+            }
+            Ok(_) => {
+                let text = path.to_string_lossy().into_owned();
+                crate::file_tabs::open(services, context, &text).await;
+            }
+            Err(_) => {
+                services
+                    .notice(
+                        "warning",
+                        "拖入的路径不可用",
+                        format!("{} 不存在或不可读", path.display()),
+                    )
+                    .await;
+            }
+        }
+    }
+}
+
+/// 两个目录是否同一个（符号链接 / 尾部分隔符差异都算同一个）。
+async fn same_dir(root_path: &str, path: &Path) -> bool {
+    let root = PathBuf::from(root_path);
+    match (
+        tokio::fs::canonicalize(&root).await,
+        tokio::fs::canonicalize(path).await,
+    ) {
+        (Ok(root), Ok(path)) => root == path,
+        _ => root == path,
+    }
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -8183,6 +8343,25 @@ pub fn effect_inventory() -> Vec<Effect> {
         },
         Effect::McpRollbackLatest,
         Effect::McpRefreshBackups,
+        // Wave 2：拖放（3 个）+ 子窗口（2 个）。
+        Effect::DropPaths {
+            paths: vec!["/tmp/a.rs".to_string()],
+        },
+        Effect::AuthorizeDroppedPaths {
+            paths: vec!["/tmp/a.rs".to_string()],
+        },
+        Effect::DroppedPathsRejected {
+            reason: "1 个路径超过长度上限，已跳过".to_string(),
+        },
+        Effect::PopOutWindow {
+            content: agents_ui::WindowContent::Session {
+                session_id: "s".to_string(),
+            },
+            floating: false,
+        },
+        Effect::ClosePoppedWindow {
+            content: agents_ui::WindowContent::Terminal,
+        },
     ]
 }
 
@@ -8219,8 +8398,9 @@ mod tests {
         // 升级 / 消息处分叉 / 导出 / 暂停 / 继续 / 清屏）。
         // R5 再加 16 个（浏览器 CDP / 截图 / CUA 11 个 + MCP 注册表 5 个）。
         // R6 再加 2 个（PR 文件列表 / 仓库分页）。
+        // Wave 2 再加 4 个（拖放 2 / 子窗口 2）。
         // 以源码为真源钉住数量：新增变体时 `execute` 的穷尽 match 会先编译失败。
-        assert_eq!(effect_inventory().len(), 120);
+        assert_eq!(effect_inventory().len(), 125);
     }
 
     #[test]
@@ -13686,6 +13866,202 @@ mod p0_resume_tests {
                 .any(|title| title.contains("已开启新 ACP 会话")),
             "UI 必须提示这是新 ACP 会话：{titles:?}"
         );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod drop_tests {
+    //! 拖放落点：目录 → 工作区语义，文件 → 文件标签，缺失 → 提示。
+
+    use super::*;
+    use crate::bus::Msg;
+    use crate::test_support::TestRig;
+    use agents_db::Workspace;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    fn context() -> EffectContext {
+        EffectContext {
+            settings: crate::settings::Settings::default(),
+            authorized_dirs: Vec::new(),
+            workspace_id: None,
+            workspace_root: None,
+            active_session: None,
+        }
+    }
+
+    fn drain(rig: &mut TestRig) -> Vec<Msg> {
+        let mut messages = Vec::new();
+        while let Ok(message) = rig.rx.try_recv() {
+            messages.push(message);
+        }
+        messages
+    }
+
+    #[tokio::test]
+    async fn dropping_an_unknown_directory_fills_the_new_workspace_form() -> TestResult {
+        let mut rig = TestRig::new()?;
+        let dir = tempfile::tempdir()?;
+        let text = dir.path().to_string_lossy().to_string();
+
+        execute(
+            &rig.services,
+            &context(),
+            Effect::DropPaths {
+                paths: vec![text.clone()],
+            },
+        )
+        .await;
+
+        let messages = drain(&mut rig);
+        let picked = messages.iter().find_map(|message| match message {
+            Msg::Update(ViewUpdate::PickedPath { purpose, path })
+                if purpose == "workspace_form" =>
+            {
+                Some(path.clone())
+            }
+            _ => None,
+        });
+        assert_eq!(
+            picked.as_deref(),
+            Some(text.as_str()),
+            "路径要进新建工作区表单"
+        );
+        let noticed = messages.iter().any(|message| {
+            matches!(
+                message,
+                Msg::Notice { title, .. } if title == "新建工作区"
+            )
+        });
+        assert!(noticed, "要有一条中文提示告诉用户下一步");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn page_drop_rejects_excess_and_overlong_paths_before_authorizing() -> TestResult {
+        let mut rig = TestRig::new()?;
+        let root = tempfile::tempdir()?;
+        let limit = agents_protocol::host_api::MAX_DROPPED_PATHS;
+        let mut paths = Vec::new();
+        for index in 0..limit {
+            let dir = root.path().join(format!("keep-{index:02}"));
+            std::fs::create_dir_all(&dir)?;
+            paths.push(dir.to_string_lossy().to_string());
+        }
+        let mut rejected = Vec::new();
+        for index in 0..3 {
+            let dir = root.path().join(format!("drop-{index}"));
+            std::fs::create_dir_all(&dir)?;
+            let text = dir.to_string_lossy().to_string();
+            rejected.push(text.clone());
+            paths.push(text);
+        }
+        // 超长路径：必须在 metadata 之前被拒绝，父目录也不能被授权。
+        paths.push(format!("{}/{}", root.path().display(), "x".repeat(600)));
+        let before = rig.services.authorized_dirs();
+
+        execute(&rig.services, &context(), Effect::DropPaths { paths }).await;
+
+        let after = rig.services.authorized_dirs();
+        for dir in &rejected {
+            assert!(
+                !after
+                    .iter()
+                    .any(|authorized| std::path::Path::new(dir).starts_with(authorized)),
+                "被拒绝的目录不该进授权目录：{dir} / {after:?}"
+            );
+        }
+        assert_eq!(
+            after.len(),
+            before.len() + limit,
+            "只授权通过过滤的 {limit} 个目录：{after:?}"
+        );
+
+        let messages = drain(&mut rig);
+        let rejected_notices = messages
+            .iter()
+            .filter(|message| {
+                matches!(message, Msg::Notice { title, .. } if title == "有路径没有加入工作区")
+            })
+            .count();
+        assert_eq!(rejected_notices, 1, "超量 / 超长合成一条提示");
+        let filled = messages
+            .iter()
+            .filter(|message| matches!(message, Msg::Notice { title, .. } if title == "新建工作区"))
+            .count();
+        assert_eq!(filled, limit, "只有通过的路径会走工作区匹配");
+        assert!(
+            !messages.iter().any(
+                |message| matches!(message, Msg::Notice { title, .. } if title == "拖入的路径不可用")
+            ),
+            "被拒绝的路径不能做 metadata"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn overlong_page_drop_touches_nothing() -> TestResult {
+        let mut rig = TestRig::new()?;
+        let root = tempfile::tempdir()?;
+        let before = rig.services.authorized_dirs();
+        let long = format!("{}/{}", root.path().display(), "x".repeat(600));
+
+        execute(
+            &rig.services,
+            &context(),
+            Effect::DropPaths { paths: vec![long] },
+        )
+        .await;
+
+        assert_eq!(
+            rig.services.authorized_dirs(),
+            before,
+            "全部被拒绝时授权目录不能变"
+        );
+        let messages = drain(&mut rig);
+        assert!(messages.iter().any(
+            |message| matches!(message, Msg::Notice { title, .. } if title == "有路径没有加入工作区")
+        ));
+        assert!(
+            !messages.iter().any(|message| matches!(
+                message,
+                Msg::Update(ViewUpdate::PickedPath { .. })
+                    | Msg::Update(ViewUpdate::FileTabs { .. })
+            )),
+            "被拒绝的路径不能匹配工作区或打开标签"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dropping_a_known_workspace_root_switches_to_it() -> TestResult {
+        let mut rig = TestRig::new()?;
+        let dir = tempfile::tempdir()?;
+        let workspace = Workspace::new("已有项目", dir.path().to_string_lossy().to_string());
+        rig.services.repos.workspaces.insert(&workspace)?;
+
+        execute(
+            &rig.services,
+            &context(),
+            Effect::DropPaths {
+                paths: vec![dir.path().to_string_lossy().to_string()],
+            },
+        )
+        .await;
+
+        let messages = drain(&mut rig);
+        let switched = messages.iter().any(|message| {
+            matches!(
+                message,
+                Msg::Effects(effects)
+                    if effects.iter().any(|effect| matches!(
+                        effect,
+                        Effect::SelectWorkspace { id } if id == &workspace.id
+                    ))
+            )
+        });
+        assert!(switched, "拖到已有工作区根目录要直接切过去");
         Ok(())
     }
 }

@@ -11,7 +11,14 @@ use super::*;
 impl AgentsView {
     /// 文件页：过滤框 + 文件树。
     pub(crate) fn build_files_pane(&self) -> ViewNode {
+        // 文件区也能把「当前文件」弹成独立窗（双屏对代码时，对话窗留在主屏）。
+        let mut header = vec![muted_text("文件"), ViewNode::Spacer];
+        header.extend(self.window_controls_with(
+            &WindowContent::Editor,
+            (FILES_POPOUT, FILES_FLOAT, FILES_RECALL),
+        ));
         vstack(vec![
+            hstack(header),
             ViewNode::Input {
                 id: RIGHT_FILE_FILTER.to_string(),
                 value: self.file_filter.clone(),
@@ -67,6 +74,7 @@ impl AgentsView {
             border: None,
             max_width: None,
             clickable: false,
+            accept_drops: true,
             context_menu: vec![agents_protocol::host_api::ContextMenuItem {
                 id: CONTEXT_COPY_PATH.to_string(),
                 label: "复制路径".to_string(),
