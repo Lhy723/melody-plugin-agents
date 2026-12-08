@@ -31,11 +31,9 @@ toml = "0.8"
 # / `PluginManifest` / `SettingsValues` 的唯一真源）。
 #
 # 用 git 依赖而不是 path 依赖：插件仓库要在 CI 的干净环境里独立构建，不能假设
-# 宿主的本地检出存在。Wave 3 Stage 2B 临时钉到宿主 `melody-alpha#6` 终审提交
-# `25b68475`（新版 IDE 布局原语）；等该 PR 合入 `main` 后再统一改回
-# `branch = "main"`。
-# 宿主改动协议 rev 后必须显式 `cargo update -p melody-plugin-api` 才能升级。
-melody-plugin-api = { git = "https://github.com/Lhy723/melody-alpha", rev = "25b68475f537a44e29431e92e4a902cc10e4864a" }
+# 宿主的本地检出存在。宿主 `melody-alpha` 的协议原语以 `main` 为唯一真源，
+# 宿主改动协议后必须显式 `cargo update -p melody-plugin-api` 才能升级。
+melody-plugin-api = { git = "https://github.com/Lhy723/melody-alpha", branch = "main" }
 
 [workspace.lints.rust]
 # 全工作区红线：插件侧不出现任何 `unsafe`。

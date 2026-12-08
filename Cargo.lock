@@ -1240,7 +1240,7 @@ dependencies = [
 [[package]]
 name = "melody-plugin-api"
 version = "0.1.0"
-source = "git+https://github.com/Lhy723/melody-alpha?rev=25b68475f537a44e29431e92e4a902cc10e4864a#25b68475f537a44e29431e92e4a902cc10e4864a"
+source = "git+https://github.com/Lhy723/melody-alpha?branch=main#c4291f581f7b0db1cc85f4e41bab2044ffd24f6d"
 dependencies = [
  "serde",
  "serde_json",
