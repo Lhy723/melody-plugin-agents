@@ -24,7 +24,7 @@ impl AgentsView {
             hstack(vec![
                 text("Token 用量与成本"),
                 ViewNode::Spacer,
-                muted_text("数据由 daemon 聚合，界面只负责画图"),
+                muted_text("用量按会话与模型统计，可切换筛选查看"),
             ]),
             self.build_tokens_filters(),
             self.build_tokens_body(),

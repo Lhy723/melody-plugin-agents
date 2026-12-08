@@ -272,6 +272,56 @@ impl SettingsDraft {
     }
 }
 
+/// 插件私有设置键：默认工作区。
+pub const PRIVATE_DEFAULT_WORKSPACE: &str = "default_workspace";
+/// 插件私有设置键：最大并发任务数。
+pub const PRIVATE_MAX_PARALLEL: &str = "max_parallel";
+/// 插件私有设置键：看板列数。
+pub const PRIVATE_BOARD_COLUMNS: &str = "board_columns";
+/// 插件私有设置键：最大委托深度。
+pub const PRIVATE_MAX_DELEGATION_DEPTH: &str = "max_delegation_depth";
+
+/// 插件私有设置的渲染声明。
+///
+/// 这 4 项**不在** `plugin.toml` 的 `[[settings]]` 里：它们属于插件自己的
+/// 领域配置，和 `board_columns` / `max_delegation_depth` 一样只存
+/// `settings.json`。设置页把它们和宿主托管的 5 项分开渲染；数值与开关
+/// 即时落盘，文本在点击「保存」后落盘。
+///
+/// daemon 侧 `settings::private_schema()` 是校验用的同一份声明，键集合由单测钉住。
+pub fn private_setting_schema() -> Vec<SettingSpec> {
+    vec![
+        SettingSpec::new(PRIVATE_DEFAULT_WORKSPACE, "默认工作区", SettingKind::Text),
+        SettingSpec::new(
+            PRIVATE_MAX_PARALLEL,
+            "最大并发任务数",
+            SettingKind::Number {
+                min: 1.0,
+                max: 16.0,
+                step: 1.0,
+            },
+        ),
+        SettingSpec::new(
+            PRIVATE_BOARD_COLUMNS,
+            "看板列数",
+            SettingKind::Number {
+                min: 2.0,
+                max: 4.0,
+                step: 1.0,
+            },
+        ),
+        SettingSpec::new(
+            PRIVATE_MAX_DELEGATION_DEPTH,
+            "最大委托深度",
+            SettingKind::Number {
+                min: 1.0,
+                max: 8.0,
+                step: 1.0,
+            },
+        ),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -28,6 +28,12 @@ impl AgentsView {
         if self.issue.open {
             modals.push(self.build_issue_modal());
         }
+        if self.file_op.is_some() {
+            modals.push(self.build_file_op_modal());
+        }
+        if self.board_todo_open {
+            modals.push(self.build_todo_modal());
+        }
         if self.settings_open {
             modals.push(self.build_settings_modal());
         }
@@ -89,9 +95,21 @@ impl AgentsView {
                 "删除分支",
                 "未合并的分支会被 Git 拒绝；已合并分支删除后无法从界面恢复。",
             ),
+            DeleteTarget::GitFile(_) => (
+                "丢弃改动",
+                "这个文件的未暂存改动会被永久丢弃，无法找回；已暂存的内容不受影响。",
+            ),
             DeleteTarget::Worktree(_) => (
                 "删除 Worktree",
                 "目录会被递归删除，里面未提交的改动无法找回。",
+            ),
+            DeleteTarget::Message { .. } => (
+                "删除消息",
+                "这条消息会从会话历史中删除，无法恢复；已经发生的执行不会被撤销。",
+            ),
+            DeleteTarget::File(_) => (
+                "删除文件",
+                "文件或目录会被删除，无法从回收站恢复；未提交的改动也会一起消失。",
             ),
         };
         let children = vec![
@@ -245,7 +263,7 @@ impl AgentsView {
                 }
             )));
         } else {
-            children.push(muted_text("还没有读取到备份；daemon 找不到备份时会拒绝。"));
+            children.push(muted_text("还没有读取到备份；找不到备份时会拒绝。"));
         }
         children.push(hstack(vec![
             ViewNode::Spacer,
@@ -368,18 +386,20 @@ impl AgentsView {
         let mut options: Vec<ViewNode> = Vec::new();
 
         if let Some(approval) = &self.approval {
-            title = format!("权限审批 · {}", approval.title);
+            title = format!("{} · {}", approval.kind_label(), approval.title);
+            children.push(hstack(vec![
+                badge(approval.kind_label(), ColorToken::Warning),
+                muted_text(approval.summary.clone()),
+                ViewNode::Spacer,
+                muted_text(approval.queue_label().unwrap_or_default()),
+            ]));
             if !approval.detail.trim().is_empty() {
                 children.push(text(approval.detail.clone()));
             }
             for (index, option) in approval.options.iter().enumerate() {
                 options.push(ViewNode::Button {
                     id: indexed(APPROVAL_OPTION_PREFIX, index),
-                    label: if option.label.trim().is_empty() {
-                        format!("选项 {}", index + 1)
-                    } else {
-                        option.label.clone()
-                    },
+                    label: super::conversation::approval_option_label(option),
                     style: if index == 0 {
                         ButtonStyle::Primary
                     } else {
@@ -450,7 +470,7 @@ impl AgentsView {
                             style: ButtonStyle::Primary,
                             disabled: !can_create,
                             icon: Some("plus".to_string()),
-                            tooltip: Some("daemon 会校验目录是否存在、是否可写".to_string()),
+                            tooltip: Some("会校验目录是否存在、是否可写".to_string()),
                             loading: false,
                             size: ControlSize::Sm,
                         },
@@ -535,6 +555,66 @@ impl AgentsView {
                     ]),
                 ],
             )),
+        }
+    }
+
+    /// 文件操作弹窗：新建 / 重命名 / 移动到目录。
+    fn build_file_op_modal(&self) -> ViewNode {
+        let Some(draft) = &self.file_op else {
+            return ViewNode::Spacer;
+        };
+        let mut children = vec![
+            muted_text("路径都相对当前工作区；越界或绝对路径会被拒绝。"),
+            ViewNode::Input {
+                id: FILE_OP_PATH.to_string(),
+                value: draft.path.clone(),
+                label: Some(match draft.kind {
+                    FileOpKind::NewFile => "文件路径".to_string(),
+                    FileOpKind::NewDir => "目录路径".to_string(),
+                    FileOpKind::Rename | FileOpKind::Move => "源路径".to_string(),
+                }),
+                placeholder: Some("例如 src/main.rs".to_string()),
+                secret: false,
+            },
+        ];
+        if matches!(draft.kind, FileOpKind::Rename | FileOpKind::Move) {
+            children.push(ViewNode::Input {
+                id: FILE_OP_TARGET.to_string(),
+                value: draft.target.clone(),
+                label: Some(if draft.kind == FileOpKind::Rename {
+                    "新路径".to_string()
+                } else {
+                    "目标目录".to_string()
+                }),
+                placeholder: Some(if draft.kind == FileOpKind::Rename {
+                    "例如 src/lib.rs".to_string()
+                } else {
+                    "例如 src".to_string()
+                }),
+                secret: false,
+            });
+        }
+        children.push(hstack(vec![
+            ViewNode::Spacer,
+            small_button(FILE_OP_CANCEL, "取消", Some("x")),
+            ViewNode::Button {
+                id: FILE_OP_OK.to_string(),
+                label: draft.kind.title().to_string(),
+                style: agents_protocol::ButtonStyle::Primary,
+                disabled: draft.path.trim().is_empty()
+                    || (matches!(draft.kind, FileOpKind::Rename | FileOpKind::Move)
+                        && draft.target.trim().is_empty()),
+                icon: None,
+                tooltip: None,
+                loading: false,
+                size: agents_protocol::ControlSize::Sm,
+            },
+        ]));
+        ViewNode::Modal {
+            id: MODAL_FILE_OP.to_string(),
+            open: true,
+            title: draft.kind.title().to_string(),
+            child: Box::new(vstack_gap(Spacing::Sm, children)),
         }
     }
 

@@ -63,7 +63,7 @@ impl AgentsView {
                         value: self.scaffold.register_workspace,
                         description: Some("生成成功后直接用这个目录建一个工作区".to_string()),
                     },
-                    muted_text("daemon 只在父目录下新建「名称」这一层，不会覆盖已有目录。"),
+                    muted_text("只在父目录下新建「名称」这一层，不会覆盖已有目录。"),
                     hstack(vec![
                         ViewNode::Spacer,
                         small_button(SCAFFOLD_CANCEL, "取消", None),

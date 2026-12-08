@@ -225,9 +225,24 @@ pub struct ToolCallVm {
     /// 一行摘要（参数或结果摘要）。
     #[serde(default)]
     pub summary: String,
-    /// 耗时展示文案（如 `420 毫秒`）。
+    /// 耗时展示文案（如 `420 毫秒`）；`elapsed_ms` 缺失时为空串。
     #[serde(default)]
     pub elapsed_label: String,
+    /// 完整入参预览（展开详情时展示，最多 4 KiB）。
+    ///
+    /// `summary` 只用于折叠态的一行简述，不再承担「看参数」的职责；展开后
+    /// 展示这里保留的结构化/原始入参，避免 160 字截断丢内容。
+    #[serde(default)]
+    pub input_preview: Option<String>,
+    /// 完整输出/结果预览（展开详情时展示，最多 4 KiB）。
+    #[serde(default)]
+    pub output_preview: Option<String>,
+    /// 文件改动类工具的目标路径（供「在代码页打开」）。
+    #[serde(default)]
+    pub diff_path: Option<String>,
+    /// 工具开始到完成的真实耗时（毫秒）。
+    #[serde(default)]
+    pub elapsed_ms: Option<u64>,
 }
 
 /// 一条消息。
@@ -278,6 +293,9 @@ pub struct PermissionOptionVm {
     /// 展示文案。
     #[serde(default)]
     pub label: String,
+    /// 作用域提示（如「本次」「本会话」「始终允许」）。
+    #[serde(default)]
+    pub scope: Option<String>,
 }
 
 /// 一条待审批的权限请求。
@@ -293,9 +311,40 @@ pub struct PermissionVm {
     /// 详情（命令、路径或参数）。
     #[serde(default)]
     pub detail: String,
+    /// 审批类型：`command` / `diff` / `plan` / `url` / `other`。
+    #[serde(default)]
+    pub kind: String,
+    /// 结构化摘要（工具种类 + 关键目标，审批卡标题下方展示）。
+    #[serde(default)]
+    pub summary: String,
+    /// 当前待审批队列长度（含本条）。
+    #[serde(default)]
+    pub queued_count: u32,
     /// 可选决策。
     #[serde(default)]
     pub options: Vec<PermissionOptionVm>,
+}
+
+impl PermissionVm {
+    /// 审批类型的中文标签。
+    pub fn kind_label(&self) -> &'static str {
+        match self.kind.as_str() {
+            "command" => "命令执行",
+            "diff" => "文件改动",
+            "plan" => "计划确认",
+            "url" => "网络访问",
+            _ => "权限审批",
+        }
+    }
+
+    /// 队列提示：只有排队时才显示「第几条 / 共几条」。
+    pub fn queue_label(&self) -> Option<String> {
+        if self.queued_count > 1 {
+            Some(format!("待审批队列：共 {} 条", self.queued_count))
+        } else {
+            None
+        }
+    }
 }
 
 /// 终端面板。
@@ -562,6 +611,9 @@ pub struct TodoVm {
     /// 目标 Agent。
     #[serde(default)]
     pub agent_id: String,
+    /// 优先级（0 低 / 1 普通 / 2 高）。
+    #[serde(default)]
+    pub priority: u8,
     /// worktree 路径。
     #[serde(default)]
     pub worktree_path: String,
@@ -1000,6 +1052,65 @@ pub struct BranchVm {
     pub current: bool,
 }
 
+/// 一个改动文件的 Git 状态。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitFileStatusVm {
+    /// 仓库相对路径。
+    pub path: String,
+    /// 状态码：`M` / `A` / `D` / `R` / `?` 等。
+    #[serde(default)]
+    pub status: String,
+    /// 重命名前的路径。
+    #[serde(default)]
+    pub old_path: Option<String>,
+    /// 新增行数（拿不到时为空）。
+    #[serde(default)]
+    pub additions: Option<u64>,
+    /// 删除行数（拿不到时为空）。
+    #[serde(default)]
+    pub deletions: Option<u64>,
+    /// 是否是合并冲突文件（冲突路径禁止丢弃改动）。
+    #[serde(default)]
+    pub conflicted: bool,
+}
+
+/// 工作区逐文件 Git 状态：已暂存与未暂存/未跟踪两份列表。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitStatusVm {
+    /// 当前分支名（分离 HEAD 时为空）。
+    #[serde(default)]
+    pub branch: String,
+    /// 已暂存的文件。
+    #[serde(default)]
+    pub staged: Vec<GitFileStatusVm>,
+    /// 未暂存 / 未跟踪的文件。
+    #[serde(default)]
+    pub unstaged: Vec<GitFileStatusVm>,
+}
+
+impl GitStatusVm {
+    /// 是否没有任何改动。
+    pub fn is_clean(&self) -> bool {
+        self.staged.is_empty() && self.unstaged.is_empty()
+    }
+}
+
+/// 一个 Worktree。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeVm {
+    /// 绝对路径。
+    pub path: String,
+    /// 分支名（分离 HEAD 或 bare 时为空）。
+    #[serde(default)]
+    pub branch: String,
+    /// 是否主工作区。
+    #[serde(default)]
+    pub is_main: bool,
+    /// 是否有未提交改动。
+    #[serde(default)]
+    pub dirty: bool,
+}
+
 /// 一次自动化的运行记录。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AutomationRunVm {
@@ -1265,6 +1376,9 @@ pub struct DelegationVm {
     /// 超出并发上限时的排队位次（1 起步；`None` 表示没在排队）。
     #[serde(default)]
     pub queue_position: Option<u32>,
+    /// 委托实际执行所在的子会话 id（历史记录恢复后可能为空）。
+    #[serde(default)]
+    pub session_id: Option<String>,
     /// 发起委托的会话（`None` = 桥接入口直发或历史记录缺父会话）。
     ///
     /// 对话页按它筛出「本会话派出去的子任务」，把进度卡嵌进主对话流。

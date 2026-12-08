@@ -386,6 +386,8 @@ fn fallback_preset_list_can_install_from_the_agent_dropdown() {
 
 fn todo(paused: bool) -> TodoVm {
     TodoVm {
+        priority: 1,
+
         id: "todo-1".to_string(),
         title: "补齐会话解析器".to_string(),
         status: TodoStatus::Running,
@@ -552,4 +554,135 @@ fn every_page_still_validates_after_the_new_entrypoints() {
     // 设置页也走一遍完整校验：安装行 / 能力列都在里面。
     open_settings(&mut view, "settings-tab-agents");
     rendered(&view);
+}
+
+// ───────────────────────── 单条消息操作 ─────────────────────────
+
+#[test]
+fn message_actions_cover_copy_retry_edit_quote_and_delete() {
+    let mut view = fixture();
+    let tree = rendered(&view);
+    assert!(find(&tree, "msg-copy-m1").is_some());
+    assert!(find(&tree, "msg-retry-m1").is_some());
+    assert!(find(&tree, "msg-edit-m1").is_some());
+    assert!(find(&tree, "msg-quote-m1").is_some());
+    assert!(find(&tree, "msg-delete-m1").is_some());
+    // 助手消息不提供「重试本轮 / 编辑重发」（重发的是用户那一轮）。
+    assert!(find(&tree, "msg-retry-m2").is_none());
+    assert!(find(&tree, "msg-copy-m2").is_some());
+
+    assert_eq!(
+        view.handle(click("msg-copy-m1")),
+        vec![Effect::CopyToClipboard {
+            text: "登录页 30 秒后必超时，帮我看下。".to_string(),
+        }]
+    );
+    assert!(view.handle(click("msg-quote-m1")).is_empty());
+    assert!(view.handle(click("msg-edit-m1")).is_empty());
+
+    let retry = view.handle(click("msg-retry-m1"));
+    assert_eq!(retry.len(), 1);
+    match &retry[0] {
+        Effect::SendPrompt {
+            session_id, text, ..
+        } => {
+            assert_eq!(session_id, "s1");
+            assert_eq!(text, "登录页 30 秒后必超时，帮我看下。");
+        }
+        other => panic!("重试应重发原文，实际 {other:?}"),
+    }
+
+    // 删除先弹确认，确认后才发 Effect。
+    assert!(view.handle(click("msg-delete-m1")).is_empty());
+    let tree = rendered(&view);
+    assert!(find(&tree, "modal-confirm-delete").is_some());
+    assert_eq!(
+        view.handle(click("confirm-delete-ok")),
+        vec![Effect::DeleteMessage {
+            session_id: "s1".to_string(),
+            message_id: "m1".to_string(),
+        }]
+    );
+}
+
+// ───────────────────────── 委托直达子会话 ─────────────────────────
+
+#[test]
+fn delegation_card_opens_the_child_session_and_can_return_to_parent() {
+    let mut view = fixture();
+    let mut items = sessions();
+    if let Some(child) = items.iter_mut().find(|session| session.id == "s2") {
+        child.parent_id = Some("s1".to_string());
+    }
+    view.apply(ViewUpdate::Sessions { sessions: items });
+    let delegation = agents_ui::DelegationVm {
+        task_id: "task-7".to_string(),
+        agent: "Codex CLI".to_string(),
+        prompt: "修登录超时".to_string(),
+        percent: 40,
+        message: "正在定位".to_string(),
+        status: "running".to_string(),
+        depth: 0,
+        queue_position: None,
+        session_id: Some("s2".to_string()),
+        parent_session_id: Some("s1".to_string()),
+    };
+    view.apply(ViewUpdate::Delegations {
+        items: vec![delegation],
+    });
+    let tree = rendered(&view);
+    assert!(
+        find(&tree, "conv-delegation-open-task-7").is_some(),
+        "委托卡片要有打开子会话入口"
+    );
+    assert_eq!(
+        view.handle(click("conv-delegation-open-task-7")),
+        vec![Effect::SelectSession {
+            id: "s2".to_string(),
+        }]
+    );
+
+    let tree = rendered(&view);
+    assert!(
+        find(&tree, "conv-back-to-parent").is_some(),
+        "进入子会话后要能返回父会话"
+    );
+    assert_eq!(
+        view.handle(click("conv-back-to-parent")),
+        vec![Effect::SelectSession {
+            id: "s1".to_string(),
+        }]
+    );
+}
+
+#[test]
+fn expanded_tool_cards_show_full_payloads_and_open_the_changed_file() {
+    let mut view = fixture();
+    let mut message = assistant_message("m1");
+    if let Some(tool) = message.tool_calls.first_mut() {
+        tool.input_preview = Some("{\"path\":\"crates/app/src/session.rs\"}".to_string());
+        tool.output_preview = Some("120 行源码".to_string());
+        tool.diff_path = Some("crates/app/src/session.rs".to_string());
+    }
+    view.apply(ViewUpdate::Messages {
+        session_id: "s1".to_string(),
+        messages: vec![message],
+    });
+    view.handle(UiEvent::AccordionToggled {
+        id: "msg-tools-m1".to_string(),
+        item_id: "tools".to_string(),
+        expanded: true,
+    });
+    let tree = view.render();
+    let text = flat_text(&tree);
+    assert!(text.contains("入参"));
+    assert!(text.contains("crates/app/src/session.rs"));
+    assert!(text.contains("输出"));
+    assert!(text.contains("120 行源码"));
+    assert_eq!(
+        view.handle(click("msg-tool-open-m1--0")),
+        vec![Effect::OpenFileTab {
+            path: "crates/app/src/session.rs".to_string()
+        }]
+    );
 }

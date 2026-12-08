@@ -158,6 +158,10 @@ pub fn assistant_message(id: &str) -> MessageVm {
         thinking: "先看堆栈，再看配置。".to_string(),
         tool_calls: vec![
             ToolCallVm {
+                input_preview: None,
+                output_preview: None,
+                diff_path: None,
+                elapsed_ms: None,
                 id: "t1".to_string(),
                 name: "read_file".to_string(),
                 status: ToolCallStatus::Success,
@@ -165,6 +169,10 @@ pub fn assistant_message(id: &str) -> MessageVm {
                 elapsed_label: "12 毫秒".to_string(),
             },
             ToolCallVm {
+                input_preview: None,
+                output_preview: None,
+                diff_path: None,
+                elapsed_ms: None,
                 id: "t2".to_string(),
                 name: "apply_patch".to_string(),
                 status: ToolCallStatus::Running,
@@ -294,6 +302,8 @@ pub fn checks() -> Vec<CheckVm> {
 /// 待办：一条已进入审查、允许合并的（最能跑通「合并」路径）。
 pub fn todos() -> Vec<TodoVm> {
     vec![TodoVm {
+        priority: 1,
+
         id: "todo-1".to_string(),
         title: "补齐会话解析器".to_string(),
         status: TodoStatus::Review,
@@ -427,6 +437,8 @@ pub fn repo_connections() -> Vec<RepoConnectionVm> {
 /// 一个运行中的委托。
 pub fn delegations() -> Vec<DelegationVm> {
     vec![DelegationVm {
+        session_id: None,
+
         task_id: "task-1".to_string(),
         agent: "Codex CLI".to_string(),
         prompt: "补齐会话解析器的单元测试".to_string(),
@@ -477,6 +489,9 @@ pub fn browser_audit() -> Vec<BrowserAuditVm> {
 pub fn permission() -> PermissionVm {
     PermissionVm {
         session_id: "s1".to_string(),
+        kind: "command".to_string(),
+        summary: "执行 cargo test".to_string(),
+        queued_count: 1,
         request_id: "req-1".to_string(),
         title: "执行命令".to_string(),
         detail: "cargo test --workspace".to_string(),
@@ -484,10 +499,12 @@ pub fn permission() -> PermissionVm {
             PermissionOptionVm {
                 id: "allow-once".to_string(),
                 label: "允许一次".to_string(),
+                scope: Some("本次".to_string()),
             },
             PermissionOptionVm {
                 id: "allow-always".to_string(),
                 label: "总是允许".to_string(),
+                scope: Some("本会话".to_string()),
             },
         ],
     }

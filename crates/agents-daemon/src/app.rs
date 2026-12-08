@@ -28,8 +28,8 @@ use crate::convert;
 use crate::files;
 use crate::paths::Guard;
 use crate::settings::{
-    schema, Settings, KEY_BOARD_COLUMNS, KEY_ENABLE_LOCAL_SERVER, KEY_LOCAL_SERVER_PORT,
-    KEY_TERMINAL_SHELL,
+    schema, Settings, KEY_BOARD_COLUMNS, KEY_DEFAULT_WORKSPACE, KEY_ENABLE_LOCAL_SERVER,
+    KEY_LOCAL_SERVER_PORT, KEY_TERMINAL_SHELL,
 };
 use crate::sink::Publisher;
 use crate::windows::Windows;
@@ -178,6 +178,8 @@ pub struct App {
     message_snapshots: HashMap<String, MessageSnapshot>,
     /// 会话 → 看板卡片上的实时字段。
     board_live: HashMap<String, BoardLive>,
+    /// 工具开始时间（`会话\x1f调用 id` → 开始时刻），用于真实耗时。
+    tool_started: HashMap<String, std::time::Instant>,
     /// Token 页当前的筛选与页码（daemon 侧那份：刷新时不必等 UI 回传）。
     token_query: TokenQuery,
     started: bool,
@@ -189,6 +191,15 @@ pub struct App {
     window_views: HashMap<String, ViewNode>,
     /// 停机请求（主循环看到后走优雅停机）。
     pub exit_requested: bool,
+}
+
+/// 审批选项 → UI 模型：把协议里的作用域语义带进设置页/会话页。
+fn permission_option_vm(option: &agents_acp::PermissionOption) -> PermissionOptionVm {
+    PermissionOptionVm {
+        id: option.option_id.clone(),
+        label: option.name.clone(),
+        scope: option.kind.scope_label().map(str::to_string),
+    }
 }
 
 impl App {
@@ -209,6 +220,7 @@ impl App {
             turns: HashMap::new(),
             message_snapshots: HashMap::new(),
             board_live: HashMap::new(),
+            tool_started: HashMap::new(),
             token_query: TokenQuery::default(),
             started: false,
             terminal_replayed: false,
@@ -508,7 +520,16 @@ impl App {
             self.exit_requested = true;
             return;
         }
-        // 设置合并：宿主快照为底，插件持久化值补齐（宿主显式改过的项仍然赢）。
+        // 一次性迁移：旧版宿主设置里还带着 default_workspace / max_parallel 时，
+        // 先把它们搬进插件私有 settings.json，绝不丢配置。`start` 帧里的旧键
+        // 会被宿主 Schema::merge 丢掉，因此迁移还要直接读宿主的旧插件设置文件。
+        let migration = crate::settings::migrate_legacy_host_settings(
+            self.services.env.config_dir(),
+            self.services.env.plugin_id(),
+            &settings,
+        );
+        // 设置合并：宿主托管的 5 项以宿主显式值为准，插件私有的 5 项以
+        // settings.json 为唯一真源（刚迁移进来的值已在文件里）。
         let persisted = crate::settings::load_persisted(self.services.env.config_dir());
         self.settings = Settings::from_host_and_persisted(settings, persisted);
         self.services
@@ -546,6 +567,16 @@ impl App {
         // 否则待办页第一次渲染就会把它们画成「执行中」。
         crate::effects::recover_interrupted_todos(&self.services).await;
         self.push_startup_updates().await;
+        if !migration.migrated.is_empty() {
+            self.notify(
+                "info",
+                "已迁移插件设置",
+                format!(
+                    "{} 已从宿主旧设置迁移到插件配置文件，后续可在「设置 → 通用」里修改。",
+                    migration.migrated.join("、")
+                ),
+            );
+        }
         // 恢复「上次退出时的打开标签」并按需重建激活文件的内容。
         if let Some(workspace_id) = self.selected_workspace.clone() {
             crate::file_tabs::restore(&self.services, &workspace_id).await;
@@ -624,8 +655,16 @@ impl App {
     }
 
     /// 回写一个设置项（UI 的 `SaveSetting` / `ToggleLocalServer` 最终都走这里）。
+    ///
+    /// 宿主托管的键走 `set`（按清单 Schema 校验）；插件私有的键走 `set_private`
+    /// （只写 `settings.json`，宿主快照不会覆盖）。
     async fn apply_setting(&mut self, key: &str, value: agents_ui::SettingValue) {
-        match self.settings.set(key, value) {
+        let result = if Settings::is_private_key(key) {
+            self.settings.set_private(key, value)
+        } else {
+            self.settings.set(key, value)
+        };
+        match result {
             Ok(coerced) => {
                 self.services
                     .set_default_agent(self.settings.default_agent());
@@ -645,6 +684,13 @@ impl App {
                         "info",
                         "终端 Shell 已更新",
                         "新开的终端会使用新的 Shell；已存在的终端不受影响",
+                    );
+                }
+                if key == KEY_DEFAULT_WORKSPACE && self.request_default_workspace_authorization() {
+                    self.notify(
+                        "info",
+                        "正在请求目录授权",
+                        "默认工作区要经宿主授权后才能打开；请在系统弹窗里允许访问。",
                     );
                 }
             }
@@ -697,11 +743,39 @@ impl App {
         }
     }
 
+    /// 默认工作区迁入插件私有设置后，宿主不会自动授权它。
+    ///
+    /// 启动和修改默认工作区时主动发起一次 `AuthorizeDir`：授权结果回来后
+    /// `prepare_default_workspace` 才能把它建成工作区，而不是静默忽略。
+    fn request_default_workspace_authorization(&mut self) -> bool {
+        let configured = self.settings.default_workspace();
+        if configured.trim().is_empty() {
+            return false;
+        }
+        let path = PathBuf::from(&configured);
+        if !path.is_absolute() {
+            return false;
+        }
+        let guard = Guard::new(&self.authorized_dirs);
+        if guard.resolve_dir(&path.to_string_lossy()).is_ok() {
+            return false;
+        }
+        let request = self
+            .services
+            .next_host_request("authorize_dir", "default_workspace");
+        self.publish_host_action(&PluginFrame::AuthorizeDir {
+            request_id: request,
+            path: path.to_string_lossy().into_owned(),
+        })
+    }
+
     /// 没有任何工作区时，用授权目录的第一个建一个默认工作区。
     async fn prepare_default_workspace(&mut self) -> Result<(), String> {
         let loaded = self.load_workspaces().await?;
         self.workspaces = loaded;
         if self.workspaces.is_empty() {
+            // 默认工作区还没被宿主授权：先请宿主授权，授权回调会重新准备。
+            self.request_default_workspace_authorization();
             let mut candidates: Vec<PathBuf> = Vec::new();
             let configured = self.settings.default_workspace();
             if !configured.trim().is_empty() {
@@ -1592,18 +1666,19 @@ impl App {
                 authorized_dirs,
                 settings,
             } => {
-                self.start(request_id, protocol, &plugin_id, &authorized_dirs, settings)
-                    .await;
-                // v2 握手：`ready` 必须在 `start` 应答前后尽快发出，宿主据此
-                // 决定是否推送 v2 帧（超时则按 v1 降级）。
-                self.publish(&PluginFrame::ready(env!("CARGO_PKG_VERSION")));
-                // 协商结果决定后续是否发 v2 帧（ready 里声明的是插件侧版本）。
+                // 协商结果必须先落库：启动阶段的默认工作区授权要据此决定
+                // 是否发 v2 `authorize_dir`，晚一步就会被当成 v1 宿主静默跳过。
                 let negotiated = match min_protocol {
                     Some(min) if min > agents_protocol::SIDECAR_PROTOCOL_VERSION => 1,
                     Some(_) => agents_protocol::SIDECAR_PROTOCOL_VERSION,
                     None => protocol.min(agents_protocol::SIDECAR_PROTOCOL_VERSION),
                 };
                 self.services.set_host_protocol(negotiated);
+                self.start(request_id, protocol, &plugin_id, &authorized_dirs, settings)
+                    .await;
+                // v2 握手：`ready` 必须在 `start` 应答前后尽快发出，宿主据此
+                // 决定是否推送 v2 帧（超时则按 v1 降级）。
+                self.publish(&PluginFrame::ready(env!("CARGO_PKG_VERSION")));
             }
             HostFrame::Render { request_id, .. } => {
                 // 启动后的第一次渲染：把已有 pane 的最后 ≤256 KiB 输出补一遍，
@@ -2101,6 +2176,16 @@ impl App {
             vm.status = status;
         }
         let message_id = turn.message_id.clone();
+        let key = tool_timing_key(session_id, &vm.id);
+        if vm.status == agents_ui::ToolCallStatus::Running {
+            self.tool_started.insert(key, std::time::Instant::now());
+        } else {
+            self.tool_started.remove(&key);
+            if vm.elapsed_ms.is_none() {
+                vm.elapsed_ms = Some(0);
+                vm.elapsed_label = convert::format_elapsed(0);
+            }
+        }
         turn.upsert_tool(vm.clone());
         {
             let live = self.board_live.entry(session_id.to_string()).or_default();
@@ -2144,6 +2229,26 @@ impl App {
                     .unwrap_or_default(),
                 160,
             );
+            vm.output_preview = convert::preview_json(&update.raw_output);
+        }
+        if let Some(path) = update
+            .content
+            .iter()
+            .flatten()
+            .find_map(|content| match content {
+                agents_acp::ToolCallContent::Diff { path, .. } => Some(path.clone()),
+                _ => None,
+            })
+        {
+            vm.diff_path = Some(path);
+        }
+        if vm.status != agents_ui::ToolCallStatus::Running {
+            let key = tool_timing_key(session_id, &vm.id);
+            if let Some(started) = self.tool_started.remove(&key) {
+                let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                vm.elapsed_ms = Some(elapsed);
+                vm.elapsed_label = convert::format_elapsed(elapsed);
+            }
         }
         let message_id = turn.message_id.clone();
         turn.upsert_tool(vm.clone());
@@ -2170,28 +2275,47 @@ impl App {
         let options = request
             .options
             .iter()
-            .map(|option| PermissionOptionVm {
-                id: option.option_id.clone(),
-                label: option.name.clone(),
-            })
+            .map(permission_option_vm)
             .collect::<Vec<_>>();
+        let title = if request.tool_call.title.trim().is_empty() {
+            "权限审批".to_string()
+        } else {
+            request.tool_call.title.clone()
+        };
+        let detail = convert::truncate_chars(
+            &request
+                .tool_call
+                .raw_input
+                .as_ref()
+                .and_then(|value| serde_json::to_string(value).ok())
+                .unwrap_or_default(),
+            400,
+        );
+        let target = request
+            .tool_call
+            .locations
+            .first()
+            .map(|location| location.path.clone())
+            .unwrap_or_default();
         let permission = PermissionVm {
+            kind: convert::approval_kind(Some(&request.tool_call), &title, &detail),
+            summary: if target.is_empty() {
+                format!(
+                    "{}：{}",
+                    convert::tool_kind_label(&request.tool_call.kind),
+                    title
+                )
+            } else {
+                format!(
+                    "{}：{target}",
+                    convert::tool_kind_label(&request.tool_call.kind)
+                )
+            },
+            queued_count: 1,
             session_id: session_id.to_string(),
             request_id: crate::acp_manager::encode_rpc_id(&request_id),
-            title: if request.tool_call.title.trim().is_empty() {
-                "权限审批".to_string()
-            } else {
-                request.tool_call.title.clone()
-            },
-            detail: convert::truncate_chars(
-                &request
-                    .tool_call
-                    .raw_input
-                    .as_ref()
-                    .and_then(|value| serde_json::to_string(value).ok())
-                    .unwrap_or_default(),
-                400,
-            ),
+            title,
+            detail,
             options,
         };
         {
@@ -2453,6 +2577,11 @@ impl App {
         if purpose == "workspace" {
             self.select_or_create_workspace(path).await;
             return;
+        }
+        if purpose == "default_workspace" && self.workspaces.is_empty() {
+            if let Err(error) = self.prepare_default_workspace().await {
+                self.notify("warning", "默认工作区不可用", error);
+            }
         }
         self.apply_update(ViewUpdate::PickedPath {
             purpose: purpose.to_string(),
@@ -2720,6 +2849,11 @@ fn board_elapsed(created_at: i64, now: i64) -> String {
     format!("{} 分钟", minutes.max(1))
 }
 
+/// 工具耗时表的键：同一工具 id 在不同会话里不能互相覆盖。
+fn tool_timing_key(session_id: &str, tool_call_id: &str) -> String {
+    format!("{session_id}\u{1f}{tool_call_id}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2728,16 +2862,28 @@ mod tests {
     fn turn_upsert_keeps_order_and_replaces_by_id() {
         let mut turn = TurnState::new("m1".to_string());
         turn.upsert_tool(agents_ui::ToolCallVm {
+            input_preview: None,
+            output_preview: None,
+            diff_path: None,
+            elapsed_ms: None,
             id: "a".to_string(),
             name: "read".to_string(),
             ..Default::default()
         });
         turn.upsert_tool(agents_ui::ToolCallVm {
+            input_preview: None,
+            output_preview: None,
+            diff_path: None,
+            elapsed_ms: None,
             id: "b".to_string(),
             name: "write".to_string(),
             ..Default::default()
         });
         turn.upsert_tool(agents_ui::ToolCallVm {
+            input_preview: None,
+            output_preview: None,
+            diff_path: None,
+            elapsed_ms: None,
             id: "a".to_string(),
             name: "read2".to_string(),
             ..Default::default()
@@ -3164,14 +3310,18 @@ mod tests {
         assert_eq!(merged.max_parallel(), 9, "重启后要读回插件的值");
         assert_eq!(host.max_parallel(), 4);
 
-        // 宿主显式改成 2：宿主赢。
+        // 私有键以插件自己的 settings.json 为准：宿主残留的旧值不会覆盖它。
         let mut explicit = SettingsValues::new();
         explicit.insert(
             crate::settings::KEY_MAX_PARALLEL,
             agents_protocol::SettingValue::Number(2.0),
         );
         let merged = Settings::from_host_and_persisted(explicit, persisted);
-        assert_eq!(merged.max_parallel(), 2, "宿主的显式设置优先");
+        assert_eq!(
+            merged.max_parallel(),
+            9,
+            "max_parallel 已迁入插件私有设置，宿主旧值只能通过一次性迁移写入"
+        );
         Ok(())
     }
 
@@ -3278,5 +3428,31 @@ mod tests {
         );
         assert_eq!(app.workspaces.len(), 1, "不能重复创建工作区");
         Ok(())
+    }
+
+    #[test]
+    fn approval_options_carry_the_real_scope() {
+        use agents_acp::{PermissionOption, PermissionOptionKind};
+        let option = |kind| PermissionOption {
+            option_id: "allow-always".to_string(),
+            name: "始终允许".to_string(),
+            kind,
+        };
+        assert_eq!(
+            permission_option_vm(&option(PermissionOptionKind::AllowAlways))
+                .scope
+                .as_deref(),
+            Some("本会话")
+        );
+        assert_eq!(
+            permission_option_vm(&option(PermissionOptionKind::AllowOnce))
+                .scope
+                .as_deref(),
+            Some("本次")
+        );
+        assert_eq!(
+            permission_option_vm(&option(PermissionOptionKind::Unknown(String::new()))).scope,
+            None
+        );
     }
 }

@@ -71,6 +71,13 @@ pub enum Effect {
         /// 模式。
         mode: String,
     },
+    /// 删除一条消息（只删本地历史，不影响已经发出的请求）。
+    DeleteMessage {
+        /// 会话 id。
+        session_id: String,
+        /// 消息 id。
+        message_id: String,
+    },
     /// 在运行中追加一段引导（不打断当前回合）。
     Steer {
         /// 会话 id。
@@ -143,6 +150,50 @@ pub enum Effect {
         /// 完整内容。
         content: String,
     },
+    /// 在工作区里新建文件（父目录不存在时自动创建）。
+    CreateFileEntry {
+        /// 工作区根目录（绝对路径，daemon 会做授权校验）。
+        root: String,
+        /// 相对路径。
+        path: String,
+    },
+    /// 在工作区里新建目录。
+    CreateDirEntry {
+        /// 工作区根目录。
+        root: String,
+        /// 相对路径。
+        path: String,
+    },
+    /// 重命名文件或目录。
+    RenameEntry {
+        /// 工作区根目录。
+        root: String,
+        /// 原相对路径。
+        from: String,
+        /// 新相对路径。
+        to: String,
+    },
+    /// 删除文件或目录（UI 负责二次确认）。
+    DeleteEntry {
+        /// 工作区根目录。
+        root: String,
+        /// 相对路径。
+        path: String,
+    },
+    /// 移动文件或目录到另一个目录。
+    MoveEntry {
+        /// 工作区根目录。
+        root: String,
+        /// 源相对路径。
+        from: String,
+        /// 目标目录（相对路径，空串表示根目录）。
+        dest_dir: String,
+    },
+    /// 在系统文件管理器里定位一个文件。
+    RevealInFileManager {
+        /// 绝对路径。
+        path: String,
+    },
     /// 用系统 Quick Look 预览文件。
     OpenQuickLook {
         /// 文件路径。
@@ -153,6 +204,25 @@ pub enum Effect {
         /// 完整 URL。
         url: String,
     },
+    /// 暂存一个文件（逐文件列表使用）。
+    GitStageFile {
+        /// 仓库相对路径。
+        path: String,
+    },
+    /// 取消暂存一个文件。
+    GitUnstageFile {
+        /// 仓库相对路径。
+        path: String,
+    },
+    /// 丢弃一个文件的未暂存改动（UI 负责二次确认）。
+    GitDiscardFile {
+        /// 仓库相对路径。
+        path: String,
+    },
+    /// 暂存全部改动。
+    GitStageAll,
+    /// 取消暂存全部改动。
+    GitUnstageAll,
     /// 暂存一个文件。
     GitStage {
         /// 文件路径。
@@ -217,6 +287,8 @@ pub enum Effect {
         prompt: String,
         /// 目标 Agent。
         agent_id: String,
+        /// 优先级（0 低 / 1 普通 / 2 高）。
+        priority: u8,
     },
     /// 运行待办（建 worktree 并起会话）。
     RunTodo {

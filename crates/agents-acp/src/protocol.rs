@@ -941,6 +941,16 @@ impl PermissionOptionKind {
     pub fn is_allow(&self) -> bool {
         matches!(self, Self::AllowOnce | Self::AllowAlways)
     }
+
+    /// 作用域提示（审批按钮上展示「本次 / 本会话 / 始终」）。
+    pub fn scope_label(&self) -> Option<&'static str> {
+        match self {
+            Self::AllowOnce | Self::RejectOnce => Some("本次"),
+            Self::AllowAlways => Some("本会话"),
+            Self::RejectAlways => Some("始终"),
+            Self::Unknown(_) => None,
+        }
+    }
 }
 
 /// 一个可选的审批选项。

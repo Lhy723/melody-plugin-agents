@@ -345,6 +345,8 @@ fn schema_columns_match_the_contract() -> Result<(), Box<dyn std::error::Error>>
                 ("session_id", "TEXT"),
                 ("created_at", "INTEGER"),
                 ("updated_at", "INTEGER"),
+                // V6 迁移用 ALTER 追加，列序在末尾。
+                ("priority", "INTEGER"),
             ],
         ),
         (

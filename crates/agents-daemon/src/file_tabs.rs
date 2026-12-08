@@ -13,7 +13,7 @@
 //! 提示里点名，而不是让整个标签条消失。
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use agents_db::Workspace;
@@ -155,8 +155,9 @@ async fn persist(services: &Services, workspace_id: &str, tabs: &[String]) {
 
 /// 读一个文件并推给 UI（内容 + 语言高亮信息 + 只读标记）。
 async fn push_file(services: &Services, context: &EffectContext, path: &str) {
+    let path = crate::effects::resolve_workspace_path(context, path);
     let guard = Guard::new(&context.authorized_dirs);
-    let resolved = match guard.read_file(path) {
+    let resolved = match guard.read_file(&path) {
         Ok(path) => path,
         Err(error) => {
             services.error(error).await;
@@ -188,8 +189,9 @@ pub async fn open(services: &Services, context: &EffectContext, path: &str) {
             return;
         }
     };
+    let path = crate::effects::resolve_workspace_path(context, path);
     let guard = Guard::new(&context.authorized_dirs);
-    let resolved = match guard.read_file(path) {
+    let resolved = match guard.read_file(&path) {
         Ok(path) => path,
         Err(error) => {
             services.error(error).await;
@@ -227,8 +229,100 @@ pub async fn open(services: &Services, context: &EffectContext, path: &str) {
     crate::open_files::publish(services, &resolved, opened).await;
 }
 
+fn renamed_tabs(tabs: &[String], from: &str, to: &str) -> Vec<(String, String)> {
+    tabs.iter()
+        .filter_map(|tab| {
+            let suffix = Path::new(tab).strip_prefix(from).ok()?;
+            let next = Path::new(to).join(suffix).to_string_lossy().into_owned();
+            (next != *tab).then(|| (tab.clone(), next))
+        })
+        .collect()
+}
+
+fn tabs_under<'a>(tabs: &'a [String], prefix: &str) -> Vec<&'a String> {
+    let prefix = Path::new(prefix);
+    tabs.iter()
+        .filter(|tab| Path::new(tab).starts_with(prefix))
+        .collect()
+}
+
+/// 重命名 / 移动后把标签路径改到新位置（内容快照一起搬过去）。
+pub async fn retarget(services: &Services, context: &EffectContext, from: &str, to: &str) {
+    let Ok(workspace_id) = require_workspace(context) else {
+        return;
+    };
+    let mut state = match load_state(services, &workspace_id).await {
+        Ok(state) => state,
+        Err(_) => return,
+    };
+    // 目录重命名/移动时，标签和快照都要按前缀批量搬迁。
+    let renames = renamed_tabs(&state.tabs, from, to);
+    if renames.is_empty() {
+        return;
+    }
+    for (old, new) in &renames {
+        if let Some(index) = state.tabs.iter().position(|tab| tab == old) {
+            state.tabs[index] = new.clone();
+        }
+        if state.active.as_deref() == Some(old.as_str()) {
+            state.active = Some(new.clone());
+        }
+        if let Some(entry) = services.open_files.get(old) {
+            services.open_files.forget(old);
+            services
+                .open_files
+                .remember(new, entry.meta, entry.editable, entry.notice);
+        }
+    }
+    services.file_tabs.set(&workspace_id, state.clone());
+    persist(services, &workspace_id, &state.tabs).await;
+    push_tabs(services, &state).await;
+}
+
+/// 文件被删除后把它的标签摘掉（幂等）。
+pub async fn forget_path(services: &Services, context: &EffectContext, path: &str) {
+    let Ok(workspace_id) = require_workspace(context) else {
+        return;
+    };
+    let mut state = match load_state(services, &workspace_id).await {
+        Ok(state) => state,
+        Err(_) => return,
+    };
+    // 删除目录时，其下所有标签和快照都要一起关闭。
+    let prefix = Path::new(path);
+    let removed: Vec<String> = tabs_under(&state.tabs, path).into_iter().cloned().collect();
+    if removed.is_empty() {
+        services.open_files.forget(path);
+        return;
+    }
+    let index = state
+        .tabs
+        .iter()
+        .position(|tab| Path::new(tab).starts_with(prefix))
+        .unwrap_or(0);
+    state.tabs.retain(|tab| !Path::new(tab).starts_with(prefix));
+    for removed_path in &removed {
+        services.open_files.forget(removed_path);
+    }
+    if state
+        .active
+        .as_deref()
+        .is_none_or(|active| Path::new(active).starts_with(prefix))
+    {
+        state.active = state
+            .tabs
+            .get(index.saturating_sub(1))
+            .or_else(|| state.tabs.first())
+            .cloned();
+    }
+    services.file_tabs.set(&workspace_id, state.clone());
+    persist(services, &workspace_id, &state.tabs).await;
+    push_tabs(services, &state).await;
+}
+
 /// 切换到一个已经打开的标签并重读内容。
 pub async fn activate(services: &Services, context: &EffectContext, path: &str) {
+    let path = crate::effects::resolve_workspace_path(context, path);
     let workspace_id = match require_workspace(context) {
         Ok(id) => id,
         Err(error) => {
@@ -237,7 +331,7 @@ pub async fn activate(services: &Services, context: &EffectContext, path: &str) 
         }
     };
     let guard = Guard::new(&context.authorized_dirs);
-    let resolved = match guard.read_file(path) {
+    let resolved = match guard.read_file(&path) {
         Ok(path) => path,
         Err(error) => {
             services.error(error).await;
@@ -457,6 +551,47 @@ mod tests {
         assert_eq!(vms[1].title, "README.md");
         assert!(state.contains("/repo/README.md"));
         assert!(!state.contains("/repo/gone.rs"));
+    }
+
+    #[test]
+    fn renaming_a_directory_retargets_every_open_tab_below_it() {
+        let tabs = vec![
+            "/repo/src/main.rs".to_string(),
+            "/repo/src/deep/lib.rs".to_string(),
+            "/repo/src2/other.rs".to_string(),
+            "/repo/README.md".to_string(),
+        ];
+        let renames = renamed_tabs(&tabs, "/repo/src", "/repo/lib");
+        // 用 Path::join 生成期望值：Windows 的路径分隔符是 `\`。
+        let after = |rel: &str| {
+            Path::new("/repo/lib")
+                .join(rel)
+                .to_string_lossy()
+                .into_owned()
+        };
+        assert_eq!(
+            renames,
+            vec![
+                ("/repo/src/main.rs".to_string(), after("main.rs")),
+                ("/repo/src/deep/lib.rs".to_string(), after("deep/lib.rs"))
+            ],
+            "按目录前缀批量改名，且不能误伤同前缀的兄弟目录"
+        );
+    }
+
+    #[test]
+    fn deleting_a_directory_closes_every_tab_below_it() {
+        let tabs = vec![
+            "/repo/src/main.rs".to_string(),
+            "/repo/src/deep/lib.rs".to_string(),
+            "/repo/src2/other.rs".to_string(),
+        ];
+        assert_eq!(
+            tabs_under(&tabs, "/repo/src"),
+            vec![&tabs[0], &tabs[1]],
+            "Path::starts_with 按组件匹配，/repo/src2 不应被删除"
+        );
+        assert_eq!(tabs_under(&tabs, "/repo/src/main.rs"), vec![&tabs[0]]);
     }
 
     #[test]

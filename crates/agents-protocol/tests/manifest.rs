@@ -124,14 +124,12 @@ fn settings_schema_builds_and_exposes_the_expected_keys() -> Result<(), Box<dyn 
 
     let mut keys: Vec<&str> = schema.fields().iter().map(|field| field.key()).collect();
     keys.sort_unstable();
+    // 只有宿主托管的策略/边界配置；插件私有项存在 settings.json。
     let mut expected = vec![
         "default_agent",
-        "default_workspace",
         "enable_local_server",
         "enable_notifications",
-        "git_provider",
         "local_server_port",
-        "max_parallel",
         "terminal_shell",
     ];
     expected.sort_unstable();
@@ -139,9 +137,9 @@ fn settings_schema_builds_and_exposes_the_expected_keys() -> Result<(), Box<dyn 
 
     // 默认值必须能直接喂给 daemon：类型错了宿主会静默回退，daemon 就永远读不到设置。
     let defaults = schema.defaults();
-    match defaults.get("max_parallel") {
-        Some(SettingValue::Number(value)) => assert!((*value - 4.0).abs() < f64::EPSILON),
-        other => panic!("max_parallel 默认值必须是数字 4，实际：{other:?}"),
+    match defaults.get("local_server_port") {
+        Some(SettingValue::Number(value)) => assert!((*value - 8790.0).abs() < f64::EPSILON),
+        other => panic!("local_server_port 默认值必须是数字 8790，实际：{other:?}"),
     }
     match defaults.get("enable_local_server") {
         Some(SettingValue::Bool(value)) => assert!(!value),
@@ -150,10 +148,6 @@ fn settings_schema_builds_and_exposes_the_expected_keys() -> Result<(), Box<dyn 
     match defaults.get("default_agent") {
         Some(SettingValue::Text(value)) => assert_eq!(value, "claude-code"),
         other => panic!("default_agent 默认值必须是文本，实际：{other:?}"),
-    }
-    match defaults.get("git_provider") {
-        Some(SettingValue::Text(value)) => assert_eq!(value, "github"),
-        other => panic!("git_provider 默认值必须是选项之一，实际：{other:?}"),
     }
     Ok(())
 }

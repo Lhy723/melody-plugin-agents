@@ -229,7 +229,7 @@ impl AgentsView {
                             disabled: !can_submit,
                             icon: Some("check".to_string()),
                             tooltip: Some(if has_workspace {
-                                "先选定工作区，daemon 会在它的目录里执行".to_string()
+                                "先选定工作区，任务会在它的目录里执行".to_string()
                             } else {
                                 "还没有工作区，先新建一个".to_string()
                             }),

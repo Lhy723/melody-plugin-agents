@@ -275,3 +275,22 @@ fn every_rendered_text_node_is_within_the_host_limits() {
         }
     });
 }
+
+#[test]
+fn development_jargon_never_reaches_the_interface() {
+    let forbidden = [
+        "累计输出",
+        "数据由 daemon 聚合",
+        "在弹窗中选择允许或拒绝",
+        "界面只负责画图",
+    ];
+    for (path, text) in source_files() {
+        for phrase in forbidden {
+            assert!(
+                !text.contains(phrase),
+                "{} 里还残留开发期文案「{phrase}」",
+                path.display()
+            );
+        }
+    }
+}

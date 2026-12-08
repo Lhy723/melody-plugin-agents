@@ -483,6 +483,198 @@ pub fn language_for(path: &Path) -> String {
     language.to_string()
 }
 
+/// 把用户给的相对路径拼到根目录下，并拒绝越界写法。
+///
+/// 只接受普通路径段：绝对路径、`..`、盘符前缀一律拒绝。真正的「解析后仍
+/// 在根目录内」由 [`ensure_inside`] 用 canonicalize 再验证一次（防符号链接）。
+fn relative_target(root: &Path, rel: &str) -> Result<PathBuf, String> {
+    let rel = rel.trim();
+    if rel.is_empty() {
+        return Err("路径不能为空".to_string());
+    }
+    let path = Path::new(rel);
+    if path.is_absolute() {
+        return Err("拒绝操作：只接受工作区内的相对路径".to_string());
+    }
+    for component in path.components() {
+        match component {
+            std::path::Component::Normal(_) => {}
+            std::path::Component::CurDir => {}
+            _ => return Err("拒绝操作：路径不能包含 `..` 或盘符".to_string()),
+        }
+    }
+    Ok(root.join(path))
+}
+
+/// 相对路径的最后一段（提示文案用）。
+fn display_name(rel: &str) -> &str {
+    rel.rsplit(['/', '\\']).next().unwrap_or(rel)
+}
+
+/// 解析根目录；“根目录”必须真实存在并且是目录。
+fn canonical_root(root: &Path) -> Result<PathBuf, String> {
+    let canonical = root
+        .canonicalize()
+        .map_err(|_| "工作区目录不存在或不可访问".to_string())?;
+    if !canonical.is_dir() {
+        return Err("工作区根路径不是目录".to_string());
+    }
+    Ok(canonical)
+}
+
+/// 已存在的路径必须落在根目录内（canonicalize 会展开符号链接）。
+fn ensure_inside(root: &Path, path: &Path) -> Result<PathBuf, String> {
+    let canonical = path
+        .canonicalize()
+        .map_err(|_| "目标不存在或不可访问".to_string())?;
+    if !canonical.starts_with(root) {
+        return Err("拒绝操作：路径越界，不在工作区内".to_string());
+    }
+    Ok(canonical)
+}
+
+/// 待创建目标的父目录必须落在根目录内。
+fn ensure_parent_inside(root: &Path, path: &Path) -> Result<(), String> {
+    let Some(mut current) = path.parent() else {
+        return Err("路径缺少父目录".to_string());
+    };
+    // 目标允许尚不存在（新建文件/多级目录）：向上找到最近一个真实存在的
+    // 祖先再做 canonicalize，避免「父目录还不存在」被误判成越界。
+    loop {
+        if current.exists() {
+            let canonical = current
+                .canonicalize()
+                .map_err(|_| "父目录不存在或不可访问".to_string())?;
+            if !canonical.starts_with(root) {
+                return Err("拒绝操作：路径越界，不在工作区内".to_string());
+            }
+            return Ok(());
+        }
+        match current.parent() {
+            Some(parent) => current = parent,
+            None => return Err("父目录不存在或不可访问".to_string()),
+        }
+    }
+}
+
+/// 新建文件：自动创建父目录，已存在则拒绝（不覆盖用户文件）。
+pub fn create_file(root: &Path, rel_path: &str) -> Result<PathBuf, String> {
+    let root = canonical_root(root)?;
+    let target = relative_target(&root, rel_path)?;
+    ensure_parent_inside(&root, &target)?;
+    if target.exists() {
+        return Err(format!("{} 已存在，请换一个名字", display_name(rel_path)));
+    }
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| format!("创建父目录失败：{error}"))?;
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&target)
+        .map_err(|error| format!("新建文件失败：{error}"))?;
+    Ok(target)
+}
+
+/// 新建目录（允许一次创建多级父目录）。
+pub fn create_dir(root: &Path, rel_path: &str) -> Result<PathBuf, String> {
+    let root = canonical_root(root)?;
+    let target = relative_target(&root, rel_path)?;
+    if target.exists() {
+        return Err(format!("{} 已存在", display_name(rel_path)));
+    }
+    ensure_parent_inside(&root, &target)?;
+    std::fs::create_dir_all(&target).map_err(|error| format!("新建目录失败：{error}"))?;
+    Ok(target)
+}
+
+/// 重命名/移动一条路径（文件或目录），目标已存在时拒绝。
+pub fn rename_entry(root: &Path, old_rel: &str, new_rel: &str) -> Result<PathBuf, String> {
+    let root = canonical_root(root)?;
+    let source = relative_target(&root, old_rel)?;
+    let source = ensure_inside(&root, &source)?;
+    if source == root {
+        return Err("不能重命名工作区根目录".to_string());
+    }
+    let target = relative_target(&root, new_rel)?;
+    ensure_parent_inside(&root, &target)?;
+    if target.exists() {
+        return Err(format!("{} 已存在，请换一个名字", display_name(new_rel)));
+    }
+    std::fs::rename(&source, &target).map_err(|error| format!("重命名失败：{error}"))?;
+    Ok(target)
+}
+
+/// 删除文件或目录（不跟随符号链接，工作区根目录绝对拒绝）。
+pub fn delete_entry(root: &Path, rel_path: &str) -> Result<PathBuf, String> {
+    let root_canonical = canonical_root(root)?;
+    let target = relative_target(&root_canonical, rel_path)?;
+    let target = ensure_inside(&root_canonical, &target)?;
+    if target == root_canonical {
+        return Err("拒绝删除：不能删除工作区根目录".to_string());
+    }
+    let metadata =
+        std::fs::symlink_metadata(&target).map_err(|error| format!("读取目标失败：{error}"))?;
+    if metadata.file_type().is_symlink() || metadata.is_file() {
+        std::fs::remove_file(&target).map_err(|error| format!("删除失败：{error}"))?;
+    } else if metadata.is_dir() {
+        std::fs::remove_dir_all(&target).map_err(|error| format!("删除目录失败：{error}"))?;
+    } else {
+        return Err("目标既不是文件也不是目录".to_string());
+    }
+    Ok(target)
+}
+
+/// 把一条路径移动到目标目录下（保留原文件名）。
+pub fn move_entry(root: &Path, src_rel: &str, dst_dir_rel: &str) -> Result<PathBuf, String> {
+    let root = canonical_root(root)?;
+    let source = relative_target(&root, src_rel)?;
+    let source = ensure_inside(&root, &source)?;
+    if source == root {
+        return Err("不能移动工作区根目录".to_string());
+    }
+    let dest_dir = relative_target(&root, dst_dir_rel)?;
+    let dest_dir = ensure_inside(&root, &dest_dir)?;
+    if !dest_dir.is_dir() {
+        return Err("目标位置不是目录".to_string());
+    }
+    let Some(name) = source.file_name() else {
+        return Err("无法确定文件名".to_string());
+    };
+    let target = dest_dir.join(name);
+    if target == source {
+        return Ok(target);
+    }
+    if target.exists() {
+        return Err(format!("目标目录里已有 {}", name.to_string_lossy()));
+    }
+    std::fs::rename(&source, &target).map_err(|error| format!("移动失败：{error}"))?;
+    Ok(target)
+}
+
+/// 在系统文件管理器里定位一条路径（不打开文件本身）。
+pub fn reveal_command(path: &Path) -> (&'static str, Vec<String>) {
+    #[cfg(target_os = "macos")]
+    {
+        (
+            "open",
+            vec!["-R".to_string(), path.to_string_lossy().to_string()],
+        )
+    }
+    #[cfg(target_os = "windows")]
+    {
+        (
+            "explorer",
+            vec![format!("/select,{}", path.to_string_lossy())],
+        )
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    {
+        let dir = path.parent().unwrap_or(path);
+        ("xdg-open", vec![dir.to_string_lossy().to_string()])
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -700,6 +892,77 @@ mod tests {
         };
         assert!(error.contains("已超过 256 KiB"), "{error}");
         Ok(())
+    }
+
+    #[test]
+    fn create_file_and_dir_build_parents_but_refuse_overwrites(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let created = create_file(root, "src/nested/main.rs")?;
+        assert!(created.is_file());
+        assert_eq!(std::fs::read_to_string(&created)?, "");
+        assert!(create_file(root, "src/nested/main.rs").is_err());
+
+        let folder = create_dir(root, "assets/icons")?;
+        assert!(folder.is_dir());
+        assert!(create_dir(root, "assets/icons").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn rename_move_and_delete_stay_inside_the_workspace() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        create_file(root, "a.txt")?;
+        create_dir(root, "docs")?;
+
+        let renamed = rename_entry(root, "a.txt", "b.txt")?;
+        assert!(renamed.is_file());
+        assert!(!root.join("a.txt").exists());
+
+        let moved = move_entry(root, "b.txt", "docs")?;
+        assert!(moved.is_file());
+        assert!(root.join("docs/b.txt").exists());
+        assert!(move_entry(root, "docs/b.txt", "docs").is_ok());
+
+        delete_entry(root, "docs/b.txt")?;
+        assert!(!root.join("docs/b.txt").exists());
+        delete_entry(root, "docs")?;
+        assert!(!root.join("docs").exists());
+
+        // 根目录不可删除。
+        assert!(delete_entry(root, ".").is_err());
+        assert!(delete_entry(root, "").is_err());
+
+        // 路径越界/绝对路径都在进入 `rename` 前被拦下。
+        create_file(root, "escape.txt")?;
+        assert!(rename_entry(root, "escape.txt", "../escape.txt").is_err());
+        assert!(create_file(root, "../outside.txt").is_err());
+        assert!(create_dir(root, "/tmp/outside").is_err());
+        assert!(move_entry(root, "escape.txt", "..").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn reveal_command_targets_the_system_file_manager() {
+        let (program, args) = reveal_command(Path::new("/tmp/demo.txt"));
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(program, "open");
+            assert_eq!(args, vec!["-R".to_string(), "/tmp/demo.txt".to_string()]);
+        }
+        #[cfg(target_os = "windows")]
+        {
+            assert_eq!(program, "explorer");
+            assert!(args[0].starts_with("/select,"));
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            assert_eq!(program, "xdg-open");
+            assert_eq!(args, vec!["/tmp".to_string()]);
+        }
     }
 
     #[test]

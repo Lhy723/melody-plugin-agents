@@ -17,10 +17,10 @@ use crate::model::ViewSelectOption;
 use crate::model::{
     AutomationRunVm, AutomationVm, BoardCardVm, BranchVm, BrowserAuditVm, BrowserTabVm, CheckVm,
     CommitVm, ConsoleEntryVm, CustomAgentVm, DelegationVm, DiffVm, DomNodeVm, FileNodeVm,
-    FileTabVm, IssueVm, McpBackupVm, McpInstallPreviewVm, McpRegistryItemVm, McpServerVm,
-    MessageVm, NoticeVm, OpenFileVm, PermissionVm, PullVm, RepoConnectionVm, ScreenshotVm,
-    SearchHitVm, SessionVm, SkillVm, TerminalPaneVm, TodoVm, TokenSummaryVm, ToolCallVm,
-    UsageToday, WorkspaceVm,
+    FileTabVm, GitStatusVm, IssueVm, McpBackupVm, McpInstallPreviewVm, McpRegistryItemVm,
+    McpServerVm, MessageVm, NoticeVm, OpenFileVm, PermissionVm, PullVm, RepoConnectionVm,
+    ScreenshotVm, SearchHitVm, SessionVm, SkillVm, TerminalPaneVm, TodoVm, TokenSummaryVm,
+    ToolCallVm, UsageToday, WorkspaceVm, WorktreeVm,
 };
 
 /// 一次数据注入。
@@ -214,6 +214,16 @@ pub enum ViewUpdate {
         tabs: Vec<FileTabVm>,
         /// 当前激活的路径。
         active: Option<String>,
+    },
+    /// 逐文件 Git 状态。
+    GitStatus {
+        /// 已暂存 + 未暂存两份列表。
+        status: GitStatusVm,
+    },
+    /// Worktree 列表。
+    Worktrees {
+        /// 全部 Worktree。
+        items: Vec<WorktreeVm>,
     },
     /// 分支列表整体替换（本地分支）。
     BranchList {

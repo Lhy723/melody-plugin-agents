@@ -84,8 +84,12 @@ description = "按 id 查委托 / 待办 / 会话的当前状态；kind 省略�
 input_schema = { type = "object", properties = { id = { type = "string", description = "委托任务 id / 待办 id / 会话 id" }, kind = { type = "string", enum = ["delegation", "todo", "session"], description = "限定查找类型" } }, required = ["id"] }
 
 # ── 设置项 ────────────────────────────────────────────────────────────────────
-# 键名与 `agents-daemon` 的 `Settings` 结构逐字段对齐（见 docs/06-CRATE-CONTRACTS.md）。
-# 宿主只负责渲染与持久化，越界值会被宿主钳制到区间内，插件侧仍要再校验一次。
+# 这里只声明**由宿主托管**的策略/边界配置：宿主设置页负责渲染与持久化，
+# 越界值会被宿主钳制到区间内，插件侧仍要再校验一次。
+#
+# 纯插件域配置（默认工作区、最大并发任务数、看板列数、最大委托深度、代码托管
+# 平台）不在清单里：它们由插件自己的「设置 → 通用」页修改，写入插件私有
+# `$CONFIG_DIR/settings.json`，不再与宿主设置形成两份可漂移的真源。
 
 [[settings]]
 type = "text"
@@ -93,24 +97,6 @@ key = "default_agent"
 label = "默认 Agent"
 description = "新会话默认使用的内置 Agent 预设 id（agents-acp 注册表键，例如 claude-code、codex-cli）"
 default = "claude-code"
-
-[[settings]]
-type = "path"
-key = "default_workspace"
-label = "默认工作区"
-description = "新建会话的默认工作区根目录；选中后宿主会把它加入本插件的文件系统授权根"
-directory = true
-default = ""
-
-[[settings]]
-type = "number"
-key = "max_parallel"
-label = "最大并发任务数"
-description = "To-do 队列与多 Agent 看板同时执行的任务上限（每个任务可能拉起一个 ACP 子进程与一个 PTY）"
-min = 1.0
-max = 16.0
-step = 1.0
-default = 4.0
 
 [[settings]]
 type = "bool"
@@ -135,19 +121,6 @@ key = "enable_notifications"
 label = "任务完成通知"
 description = "无人值守任务或 Cron 自动化结束时发送系统通知"
 default = true
-
-[[settings]]
-type = "select"
-key = "git_provider"
-label = "代码托管平台"
-description = "仓库面板默认使用的托管平台（实际连接信息保存在插件私有 SQLite 中）"
-options = [
-  { value = "github", label = "GitHub" },
-  { value = "gitlab", label = "GitLab" },
-  { value = "gitea", label = "Gitea" },
-  { value = "codeberg", label = "Codeberg" },
-]
-default = "github"
 
 [[settings]]
 type = "text"

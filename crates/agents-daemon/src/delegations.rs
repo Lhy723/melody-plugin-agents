@@ -59,6 +59,8 @@ pub struct Record {
     pub cancel: Arc<AtomicBool>,
     /// ACP 客户端槽位（与 `TaskService` 共享）。
     pub client: Arc<Mutex<Option<AcpClient>>>,
+    /// 委托实际执行所在的子会话 id（运行期记录，重启后为空）。
+    pub session_id: Option<String>,
     /// 创建时间（排序用）。
     pub created_at: i64,
 }
@@ -74,6 +76,7 @@ impl Record {
             status: self.status.clone(),
             depth: self.depth,
             queue_position,
+            session_id: self.session_id.clone(),
             parent_session_id: self.parent_session_id.clone(),
         }
     }
@@ -298,6 +301,7 @@ impl Delegations {
                 "interrupted".to_string()
             };
             records.push(Record {
+                session_id: None,
                 task_id: row.id.clone(),
                 agent: row.agent_name,
                 agent_id: row.target_agent,
@@ -495,6 +499,15 @@ impl Delegations {
             }
         }
         self.mark_dirty(task_id);
+    }
+
+    /// 记下委托执行所在的子会话（仅内存：数据库没有这一列）。
+    pub fn set_session_id(&self, task_id: &str, session_id: &str) {
+        if let Ok(mut rows) = self.inner.lock() {
+            if let Some(record) = rows.iter_mut().find(|row| row.task_id == task_id) {
+                record.session_id = Some(session_id.to_string());
+            }
+        }
     }
 
     /// 写终态（幂等：已经终态就不覆盖）。
@@ -731,6 +744,7 @@ pub async fn start_with_parent(
 
     let task_id = delegations.allocate_id();
     let record = Record {
+        session_id: None,
         task_id: task_id.clone(),
         agent: preset.name.clone(),
         agent_id: agent_id.clone(),
@@ -923,6 +937,7 @@ async fn execute(services: &Services, delegations: &Delegations, task: QueuedTas
         services.error(format!("委托创建会话失败：{error}")).await;
         return;
     }
+    delegations.set_session_id(&task_id, &session.id);
     let _ = services.reload(ReloadWhat::Sessions).await;
     delegations.set_progress(&task_id, 5, format!("会话已创建：{}", session.id));
     push(services, delegations).await;
@@ -1159,6 +1174,7 @@ mod tests {
 
     fn record(id: &str) -> Record {
         Record {
+            session_id: None,
             task_id: id.to_string(),
             agent: "Claude".to_string(),
             agent_id: "claude-code".to_string(),

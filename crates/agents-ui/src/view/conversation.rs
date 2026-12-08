@@ -239,6 +239,13 @@ impl AgentsView {
             && delegation.status.trim() != "cancelled"
             && delegation.status.trim() != "interrupted";
         let mut actions = vec![ViewNode::Spacer];
+        if self.delegation_child_session_id(delegation).is_some() {
+            actions.push(small_button(
+                &task_scoped(CONV_DELEGATION_CARD_OPEN_PREFIX, &delegation.task_id),
+                "打开子会话",
+                Some("external-link"),
+            ));
+        }
         if live {
             actions.push(ViewNode::Input {
                 id: task_scoped(CONV_DELEGATION_CARD_STEER_PREFIX, &delegation.task_id),
@@ -363,6 +370,16 @@ impl AgentsView {
             }
         }
         if session.is_some() {
+            if self
+                .active_session_vm()
+                .is_some_and(|session| session.parent_id.is_some())
+            {
+                header.push(small_button(
+                    CONV_BACK_TO_PARENT,
+                    "返回父会话",
+                    Some("arrow-up"),
+                ));
+            }
             header.push(small_button(CONV_FORK, "分叉", Some("git-branch")));
             header.push(small_button(CONV_WORKTREE, "工作树", Some("folder-plus")));
             header.push(small_button(CONV_EXPORT, "导出", Some("download")));
@@ -578,6 +595,25 @@ impl AgentsView {
         let mut body: Vec<ViewNode> = Vec::new();
         body.push(hstack(head));
 
+        // 单条消息操作：复制 / 引用对所有消息可用；重试、编辑只对用户消息
+        // 有意义（重新生成由「重试本轮」从用户输入再跑一轮完成）。
+        let mut actions = vec![ViewNode::Spacer];
+        let mut action = |prefix: &str, icon: &str, tooltip: &str| {
+            actions.push(icon_button(
+                &format!("{prefix}{}", ids.stem()),
+                icon,
+                tooltip,
+            ));
+        };
+        action(MSG_COPY_PREFIX, "copy", "复制这条消息");
+        action(MSG_QUOTE_PREFIX, "message-square", "引用到输入框");
+        if message.role == MessageRole::User {
+            action(MSG_RETRY_PREFIX, "rotate-ccw", "重试本轮");
+            action(MSG_EDIT_PREFIX, "pencil", "编辑后重发");
+        }
+        action(MSG_DELETE_PREFIX, "trash", "删除这条消息");
+        body.push(hstack_wrap(actions));
+
         body.push(ViewNode::Widget {
             kind: "markdown-preview".to_string(),
             id: ids.markdown.clone(),
@@ -640,33 +676,66 @@ impl AgentsView {
         let expanded = self.accordion_open(&ids.tool_accordion, "tools");
         let shown = message.tool_calls.len().min(MAX_TOOL_CARDS);
         let mut cards: Vec<ViewNode> = Vec::with_capacity(shown + 1);
-        for call in message.tool_calls.iter().take(shown) {
-            cards.push(plain_box(
-                Spacing::Sm,
-                vstack_gap(
-                    Spacing::Xs,
-                    vec![
-                        hstack(vec![
-                            badge(call.status.label(), tool_tone(call.status)),
-                            ViewNode::Text {
-                                id: None,
-                                content: crate::text::truncate_chars(&call.name, 64),
-                                style: TextStyle {
-                                    size: TextSize::Sm,
-                                    weight: TextWeight::Medium,
-                                    ..TextStyle::default()
-                                },
-                            },
-                            ViewNode::Spacer,
-                            muted_text(call.elapsed_label.clone()),
-                        ]),
-                        muted_text(crate::text::truncate_chars(
-                            &call.summary,
-                            TOOL_SUMMARY_CHARS,
-                        )),
-                    ],
-                ),
-            ));
+        for (index, call) in message.tool_calls.iter().take(shown).enumerate() {
+            let mut rows = vec![
+                hstack(vec![
+                    badge(call.status.label(), tool_tone(call.status)),
+                    ViewNode::Text {
+                        id: None,
+                        content: crate::text::truncate_chars(&call.name, 64),
+                        style: TextStyle {
+                            size: TextSize::Sm,
+                            weight: TextWeight::Medium,
+                            ..TextStyle::default()
+                        },
+                    },
+                    ViewNode::Spacer,
+                    muted_text(call.elapsed_label.clone()),
+                ]),
+                muted_text(crate::text::truncate_chars(
+                    &call.summary,
+                    TOOL_SUMMARY_CHARS,
+                )),
+            ];
+            if expanded {
+                if let Some(preview) = call
+                    .input_preview
+                    .as_deref()
+                    .filter(|text| !text.trim().is_empty())
+                {
+                    rows.push(muted_text("入参"));
+                    rows.push(muted_text(preview));
+                }
+                if let Some(preview) = call
+                    .output_preview
+                    .as_deref()
+                    .filter(|text| !text.trim().is_empty())
+                {
+                    rows.push(muted_text("输出"));
+                    rows.push(muted_text(preview));
+                }
+                if let Some(path) = call
+                    .diff_path
+                    .as_deref()
+                    .filter(|path| !path.trim().is_empty())
+                {
+                    rows.push(hstack(vec![
+                        muted_text(path),
+                        ViewNode::Spacer,
+                        ViewNode::Button {
+                            id: format!("{MSG_TOOL_OPEN_PREFIX}{}--{index}", ids.stem()),
+                            label: "在代码页打开".to_string(),
+                            style: ButtonStyle::Secondary,
+                            disabled: false,
+                            icon: Some("file-code".to_string()),
+                            tooltip: Some(path.to_string()),
+                            loading: false,
+                            size: ControlSize::Sm,
+                        },
+                    ]));
+                }
+            }
+            cards.push(plain_box(Spacing::Sm, vstack_gap(Spacing::Xs, rows)));
         }
         let hidden = message.tool_calls.len().saturating_sub(shown);
         if hidden > 0 {
@@ -713,14 +782,51 @@ impl AgentsView {
             None => true,
         });
         let body = match approval {
-            Some(approval) => alert(
-                format!("待审批：{}", approval.title),
-                Some(format!(
-                    "{}\n在弹窗中选择允许或拒绝后，本提示会自动消失。",
-                    approval.detail
-                )),
-                ColorToken::Warning,
-            ),
+            Some(approval) => {
+                let mut rows = vec![hstack(vec![
+                    badge(approval.kind_label(), ColorToken::Warning),
+                    text(format!("待审批：{}", approval.title)),
+                    ViewNode::Spacer,
+                    muted_text(approval.queue_label().unwrap_or_default()),
+                ])];
+                if !approval.summary.trim().is_empty() {
+                    rows.push(muted_text(approval.summary.clone()));
+                }
+                if !approval.detail.trim().is_empty() {
+                    rows.push(text(approval.detail.clone()));
+                }
+                let mut options: Vec<ViewNode> = approval
+                    .options
+                    .iter()
+                    .enumerate()
+                    .map(|(index, option)| ViewNode::Button {
+                        id: indexed(CONV_APPROVAL_OPTION_PREFIX, index),
+                        label: approval_option_label(option),
+                        style: if index == 0 {
+                            ButtonStyle::Primary
+                        } else {
+                            ButtonStyle::Secondary
+                        },
+                        disabled: false,
+                        icon: None,
+                        tooltip: Some(format!("回传决策 id：{}", option.id)),
+                        loading: false,
+                        size: ControlSize::Sm,
+                    })
+                    .collect();
+                options.push(ViewNode::Button {
+                    id: CONV_APPROVAL_REJECT.to_string(),
+                    label: "拒绝".to_string(),
+                    style: ButtonStyle::Danger,
+                    disabled: false,
+                    icon: Some("x".to_string()),
+                    tooltip: Some("拒绝后 Agent 会收到一条拒绝记录".to_string()),
+                    loading: false,
+                    size: ControlSize::Sm,
+                });
+                rows.push(hstack_wrap(options));
+                vstack_gap(Spacing::Sm, rows)
+            }
             None => ViewNode::Spacer,
         };
         boxed(CONV_APPROVAL, Spacing::None, body)
@@ -866,5 +972,40 @@ fn tool_tone(status: ToolCallStatus) -> ColorToken {
         ToolCallStatus::Success => ColorToken::Success,
         ToolCallStatus::Failed => ColorToken::Danger,
         ToolCallStatus::Rejected => ColorToken::Warning,
+    }
+}
+
+impl AgentsView {
+    /// 队首审批结束后，把队列里的下一条顶上来并刷新计数。
+    pub(crate) fn advance_approval(&mut self) {
+        if self.approval.is_none() && !self.approval_queue.is_empty() {
+            self.approval = Some(self.approval_queue.remove(0));
+        }
+        self.sync_approval_counts();
+    }
+
+    /// 队列计数写回每一条审批请求：队首是「共 N 条」，越靠后剩余越少。
+    pub(crate) fn sync_approval_counts(&mut self) {
+        let total = self.approval_queue.len() + usize::from(self.approval.is_some());
+        if let Some(approval) = self.approval.as_mut() {
+            approval.queued_count = u32::try_from(total).unwrap_or(u32::MAX);
+        }
+        for (index, approval) in self.approval_queue.iter_mut().enumerate() {
+            let remaining = total.saturating_sub(index + 1);
+            approval.queued_count = u32::try_from(remaining).unwrap_or(u32::MAX);
+        }
+    }
+}
+
+/// 审批选项按钮的文案：展示名 + 作用域提示。
+pub(crate) fn approval_option_label(option: &PermissionOptionVm) -> String {
+    let label = if option.label.trim().is_empty() {
+        "允许".to_string()
+    } else {
+        option.label.clone()
+    };
+    match option.scope.as_deref() {
+        Some(scope) if !scope.trim().is_empty() => format!("{label}（{}）", scope.trim()),
+        _ => label,
     }
 }

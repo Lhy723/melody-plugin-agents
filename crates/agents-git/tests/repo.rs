@@ -363,3 +363,89 @@ fn resolve_path_blocks_escapes_but_allows_repo_relative_ones() -> TestResult {
     assert_eq!(repo.repo_relative(Path::new("."))?, ".");
     Ok(())
 }
+
+#[test]
+fn discard_reverts_unstaged_files_and_deletes_untracked_ones() -> TestResult {
+    let fixture = TempRepo::seeded()?;
+    let repo = fixture.open()?;
+    fixture.write("README.md", "# 示例项目\n\n未暂存的改动。\n")?;
+    fixture.write("草稿.txt", "还没被跟踪\n")?;
+
+    repo.discard(&paths(&["README.md", "草稿.txt"]))?;
+    assert_eq!(
+        std::fs::read_to_string(fixture.path.join("README.md"))?,
+        "# 示例项目\n\n第一行。\n"
+    );
+    assert!(!fixture.path.join("草稿.txt").exists());
+    assert!(repo.status()?.is_clean());
+    Ok(())
+}
+
+#[test]
+fn discard_never_touches_staged_content() -> TestResult {
+    let fixture = TempRepo::seeded()?;
+    let repo = fixture.open()?;
+    fixture.write("README.md", "# 示例项目\n\n准备提交的改动。\n")?;
+    repo.stage(&paths(&["README.md"]))?;
+
+    // 暂存区内容与工作区一致时，discard 只能 checkout 已暂存版本，不能把它退回 HEAD。
+    repo.discard(&paths(&["README.md"]))?;
+    let status = repo.status()?;
+    assert!(status
+        .files
+        .iter()
+        .any(|file| file.path == "README.md" && file.staged));
+    assert_eq!(
+        std::fs::read_to_string(fixture.path.join("README.md"))?,
+        "# 示例项目\n\n准备提交的改动。\n"
+    );
+    Ok(())
+}
+
+#[test]
+fn discard_refuses_conflicted_paths() -> TestResult {
+    let fixture = TempRepo::seeded()?;
+    fixture.git(&["checkout", "-b", "feature"])?;
+    fixture.write("README.md", "# 示例项目\n\n分支版本。\n")?;
+    fixture.commit_all("分支改动")?;
+    fixture.git(&["checkout", "main"])?;
+    fixture.write("README.md", "# 示例项目\n\n主干版本。\n")?;
+    fixture.commit_all("主干改动")?;
+    let code = fixture.git_raw(&["merge", "feature"])?;
+    assert_ne!(code, 0, "两条分支改了同一行，合并必须失败");
+
+    let repo = fixture.open()?;
+    let Err(error) = repo.discard(&paths(&["README.md"])) else {
+        panic!("冲突文件不能丢弃");
+    };
+    assert!(
+        error.to_string().contains("合并冲突"),
+        "错误要说明冲突原因：{error}"
+    );
+    assert_eq!(
+        repo.conflicted_files()?,
+        vec!["README.md".to_string()],
+        "拒绝后冲突现场必须保持原样"
+    );
+    Ok(())
+}
+
+#[test]
+fn unstage_all_moves_everything_back_to_the_working_tree() -> TestResult {
+    let fixture = TempRepo::seeded()?;
+    let repo = fixture.open()?;
+    fixture.write("README.md", "# 示例项目\n\n改一下。\n")?;
+    fixture.write("新增.txt", "新文件\n")?;
+    repo.stage_all()?;
+    assert!(repo.status()?.staged().len() >= 2);
+
+    repo.unstage_all()?;
+    let status = repo.status()?;
+    assert_eq!(status.staged().len(), 0);
+    assert!(status.files.iter().any(|file| file.path == "README.md"));
+    assert!(status
+        .files
+        .iter()
+        .any(|file| file.path == "新增.txt" && file.untracked));
+    Ok(())
+}

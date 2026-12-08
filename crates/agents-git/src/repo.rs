@@ -274,6 +274,60 @@ impl GitRepo {
         Ok(())
     }
 
+    /// 取消暂存全部改动（空仓库同样可用）。
+    pub fn unstage_all(&self) -> GitResult<()> {
+        if self.head_oid()?.is_some() {
+            self.run_ok(
+                GitArgs::new("reset")
+                    .arg("-q")
+                    .arg("HEAD")
+                    .arg("--")
+                    .arg("."),
+            )?;
+        } else {
+            self.run_ok(
+                GitArgs::new("rm")
+                    .arg("--cached")
+                    .arg("-r")
+                    .arg("-q")
+                    .arg("--")
+                    .arg("."),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// 丢弃指定路径的**未暂存**改动：已跟踪文件恢复到索引版本，未跟踪文件直接删除。
+    ///
+    /// 已暂存的内容不受影响（`git checkout -- <path>` 从索引恢复工作区），
+    /// 因此不会误丢用户已经 `git add` 的代码。删除未跟踪文件不可逆，调用方
+    /// 必须先做二次确认。
+    pub fn discard(&self, paths: &[String]) -> GitResult<()> {
+        let paths = validate_paths(paths, "丢弃改动")?;
+        let status = self.status()?;
+        for path in paths {
+            let Some(file) = status.find(path) else {
+                continue;
+            };
+            if file.conflicted {
+                return Err(GitError::invalid(format!(
+                    "`{path}` 仍有合并冲突，请先解决冲突再丢弃改动"
+                )));
+            }
+            if file.untracked {
+                let absolute = self.resolve_path(Path::new(path))?;
+                if absolute.is_file() || absolute.is_symlink() {
+                    std::fs::remove_file(&absolute).map_err(|error| {
+                        GitError::invalid(format!("删除未跟踪文件失败：{error}"))
+                    })?;
+                }
+            } else {
+                self.run_ok(GitArgs::new("checkout").arg("--").arg(path))?;
+            }
+        }
+        Ok(())
+    }
+
     /// 提交已暂存内容。
     ///
     /// `sign_off` 为真时追加 `--signoff`（DCO 签署）。
