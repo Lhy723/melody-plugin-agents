@@ -114,8 +114,8 @@ fn workspaces_restore_both_split_ratios() {
     let ViewNode::Split { first, .. } = content.as_ref() else {
         panic!("content 必须是 Split");
     };
-    let ViewNode::Split { ratio, .. } = first.as_ref() else {
-        panic!("first 必须是 Split");
+    let ViewNode::Split { ratio, .. } = some(find(first, "content-hsplit"), "三栏 Split") else {
+        panic!("三栏必须是 Split");
     };
     assert!((ratio - 0.6).abs() < 0.001, "中间区占比应恢复成 0.6");
 }
@@ -142,8 +142,8 @@ fn switching_workspace_restores_its_own_layout() {
     let ViewNode::Split { first, .. } = content.as_ref() else {
         panic!("content 必须是 Split");
     };
-    let ViewNode::Split { ratio, .. } = first.as_ref() else {
-        panic!("first 必须是 Split");
+    let ViewNode::Split { ratio, .. } = some(find(first, "content-hsplit"), "三栏 Split") else {
+        panic!("三栏必须是 Split");
     };
     assert!((ratio - 0.8).abs() < 0.001);
 
@@ -155,8 +155,8 @@ fn switching_workspace_restores_its_own_layout() {
     let ViewNode::Split { first, .. } = content.as_ref() else {
         panic!("content 必须是 Split");
     };
-    let ViewNode::Split { ratio, .. } = first.as_ref() else {
-        panic!("first 必须是 Split");
+    let ViewNode::Split { ratio, .. } = some(find(first, "content-hsplit"), "三栏 Split") else {
+        panic!("三栏必须是 Split");
     };
     assert!((ratio - 0.6).abs() < 0.001, "切回 w1 应恢复 0.6");
 }
@@ -722,27 +722,26 @@ fn board_column_select_emits_set_board_columns() {
     let mut view = fixture();
     open_tab(&mut view, "center-tabs", "center-tab-board");
     let tree = rendered(&view);
-    let mut columns = 0u8;
-    walk_all(&tree, &mut |node| {
-        if let ViewNode::Grid { columns: value, .. } = node {
-            columns = *value;
-        }
-    });
-    assert_eq!(columns, 3, "默认三列");
+    let count_columns = |tree: &ViewNode| {
+        let mut columns = 0;
+        walk_all(tree, &mut |node| {
+            if let ViewNode::Box { id: Some(id), .. } = node {
+                if id.starts_with("board-column-") {
+                    columns += 1;
+                }
+            }
+        });
+        columns
+    };
+    assert_eq!(count_columns(&tree), 4, "默认四列");
 
     let effects = view.handle(select("board-columns-select", "2"));
     assert_eq!(effects, vec![Effect::SetBoardColumns { columns: 2 }]);
     let tree = rendered(&view);
-    walk_all(&tree, &mut |node| {
-        if let ViewNode::Grid { columns: value, .. } = node {
-            columns = *value;
-        }
-    });
-    assert_eq!(columns, 2, "切到两列后 Grid 必须跟着变");
+    assert_eq!(count_columns(&tree), 2, "切到两列后列数必须跟着变");
 
-    // 脏值不许把 Grid 拼成宿主会拒绝的列数。
+    // 脏值不许把列数拼成宿主会拒绝的值。
     assert!(view.handle(select("board-columns-select", "9")).is_empty());
-    assert_eq!(columns, 2);
 }
 
 #[test]
@@ -1066,11 +1065,15 @@ fn a_todo_that_is_not_in_review_cannot_be_merged() {
 }
 
 #[test]
-fn discarding_a_todo_emits_discard_todo() {
+fn discarding_a_todo_requires_confirmation_then_emits_discard_todo() {
     let mut view = fixture();
     open_tab(&mut view, "center-tabs", "center-tab-board");
     rendered(&view);
-    let effects = view.handle(click("board-todo-discard-0"));
+    // 丢弃会强删 worktree 与分支，先弹二次确认，不再点一下就执行。
+    assert!(view.handle(click("board-todo-discard-0")).is_empty());
+    let tree = rendered(&view);
+    assert!(find(&tree, "modal-confirm-delete").is_some());
+    let effects = view.handle(click("confirm-delete-ok"));
     assert_eq!(
         effects,
         vec![Effect::DiscardTodo {

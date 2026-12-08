@@ -15,17 +15,27 @@ const MAX_COMMIT_ROWS: usize = 20;
 impl AgentsView {
     /// 仓库页根节点。
     pub(crate) fn build_repo_page(&self) -> ViewNode {
-        vstack(vec![
-            hstack(vec![
-                text("仓库连接"),
-                ViewNode::Spacer,
-                muted_text(format!(
-                    "已连接 {} 个",
-                    self.repo_connections.len().min(MAX_REPO_CONNECTIONS)
-                )),
-            ]),
-            self.build_repo_page_body(),
-        ])
+        vstack_fill(
+            Spacing::None,
+            vec![
+                boxed(
+                    REPO_PAGE_HEADER,
+                    Spacing::Xs,
+                    hstack_gap(
+                        Spacing::Xs,
+                        vec![
+                            text("仓库"),
+                            ViewNode::Spacer,
+                            muted_text(format!(
+                                "已连接 {} 个",
+                                self.repo_connections.len().min(MAX_REPO_CONNECTIONS)
+                            )),
+                        ],
+                    ),
+                ),
+                fill_box(Spacing::None, self.build_repo_page_body()),
+            ],
+        )
     }
 
     /// 仓库页主体（带 id 的容器，补丁整块替换它）。
@@ -38,17 +48,20 @@ impl AgentsView {
         boxed(
             REPO_PAGE_BODY,
             Spacing::None,
-            vstack(vec![
-                self.build_git_status_section(),
-                divider(),
-                self.build_worktrees_section(),
-                divider(),
-                self.build_branch_section(),
-                divider(),
-                self.build_commits_section(),
-                divider(),
-                body,
-            ]),
+            scroll_fill(vstack_gap(
+                Spacing::Md,
+                vec![
+                    self.build_git_status_section(),
+                    divider(),
+                    self.build_worktrees_section(),
+                    divider(),
+                    self.build_branch_section(),
+                    divider(),
+                    self.build_commits_section(),
+                    divider(),
+                    body,
+                ],
+            )),
         )
     }
 
@@ -286,7 +299,7 @@ impl AgentsView {
                     muted_text(format!("本地 {} 个", self.branches.len())),
                 ]),
                 hstack_wrap(vec![
-                    select(REPO_BRANCH_SELECT, None, options, &selected),
+                    select_compact(REPO_BRANCH_SELECT, Some("分支"), options, &selected),
                     ViewNode::Input {
                         id: REPO_BRANCH_INPUT.to_string(),
                         value: self.branch_name.clone(),
@@ -296,8 +309,8 @@ impl AgentsView {
                     },
                     ViewNode::Button {
                         id: REPO_BRANCH_CREATE.to_string(),
-                        label: "新建".to_string(),
-                        style: ButtonStyle::Secondary,
+                        label: String::new(),
+                        style: ButtonStyle::Ghost,
                         disabled: !can_create,
                         icon: Some("git-branch".to_string()),
                         tooltip: Some(if can_create {
@@ -310,8 +323,8 @@ impl AgentsView {
                     },
                     ViewNode::Button {
                         id: REPO_BRANCH_CHECKOUT.to_string(),
-                        label: "切换".to_string(),
-                        style: ButtonStyle::Secondary,
+                        label: String::new(),
+                        style: ButtonStyle::Ghost,
                         disabled: !can_switch,
                         icon: Some("arrow-left-right".to_string()),
                         tooltip: Some(if can_switch {
@@ -324,8 +337,8 @@ impl AgentsView {
                     },
                     ViewNode::Button {
                         id: REPO_BRANCH_DELETE.to_string(),
-                        label: "删除".to_string(),
-                        style: ButtonStyle::Danger,
+                        label: String::new(),
+                        style: ButtonStyle::Ghost,
                         disabled: !can_delete,
                         icon: Some("trash".to_string()),
                         tooltip: Some(if can_delete {

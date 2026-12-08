@@ -91,23 +91,61 @@ impl AgentsView {
 
     /// 浏览器页根节点。
     pub(crate) fn build_browser_page(&self) -> ViewNode {
-        let mut header = vec![text("可调试浏览器"), ViewNode::Spacer];
-        if self.browser_available {
-            header.push(small_button(
-                BROWSER_REFRESH,
-                "刷新标签页",
-                Some("refresh-cw"),
-            ));
-        }
+        // 单行工具栏：地址栏 + 纯图标动作 + CUA 安全状态；子标签单独一行。
+        let mut header = vec![
+            text("浏览器"),
+            ViewNode::Input {
+                id: BROWSER_URL.to_string(),
+                value: self.browser_url.clone(),
+                label: None,
+                placeholder: Some("https://example.com".to_string()),
+                secret: false,
+            },
+            icon_button(BROWSER_REFRESH, "refresh-cw", "刷新标签页"),
+        ];
+        header.push(ViewNode::Button {
+            id: BROWSER_OPEN.to_string(),
+            label: String::new(),
+            style: ButtonStyle::Secondary,
+            disabled: self.browser_url.trim().is_empty(),
+            icon: Some("external-link".to_string()),
+            tooltip: Some(if self.browser_cua {
+                "Computer Use 已开启，打开前需要确认".to_string()
+            } else {
+                "在激活的标签页里打开".to_string()
+            }),
+            loading: false,
+            size: ControlSize::Sm,
+        });
+        header.push(badge(
+            if self.browser_cua {
+                "CUA 已开启"
+            } else {
+                "CUA 只读"
+            },
+            if self.browser_cua {
+                ColorToken::Warning
+            } else {
+                ColorToken::Muted
+            },
+        ));
+        header.push(ViewNode::Spacer);
         let subtabs = BrowserSubTab::ALL
             .into_iter()
             .map(|subtab| tab(subtab.id(), subtab.label()))
             .collect();
-        vstack(vec![
-            hstack(header),
-            tabs(BROWSER_TABS, subtabs, self.browser_subtab.id()),
-            self.build_browser_body(),
-        ])
+        vstack_fill(
+            Spacing::None,
+            vec![
+                boxed(BROWSER_HEADER, Spacing::Xs, hstack_gap(Spacing::Xs, header)),
+                boxed(
+                    BROWSER_SUBTABS,
+                    Spacing::Xs,
+                    tabs(BROWSER_TABS, subtabs, self.browser_subtab.id()),
+                ),
+                fill_box(Spacing::None, scroll_fill(self.build_browser_body())),
+            ],
+        )
     }
 
     /// 浏览器主体（带 id 的容器，补丁整块替换它）。
@@ -194,36 +232,6 @@ impl AgentsView {
                 items,
                 selected,
             });
-        }
-
-        children.push(hstack_wrap(vec![
-            ViewNode::Input {
-                id: BROWSER_URL.to_string(),
-                value: self.browser_url.clone(),
-                label: None,
-                placeholder: Some("https://example.com".to_string()),
-                secret: false,
-            },
-            ViewNode::Button {
-                id: BROWSER_OPEN.to_string(),
-                label: "打开".to_string(),
-                style: ButtonStyle::Secondary,
-                disabled: self.browser_url.trim().is_empty(),
-                icon: Some("external-link".to_string()),
-                tooltip: Some(if self.browser_cua {
-                    "Computer Use 已开启，打开前需要确认".to_string()
-                } else {
-                    "在激活的标签页里打开".to_string()
-                }),
-                loading: false,
-                size: ControlSize::Sm,
-            },
-        ]));
-
-        if !self.browser_cua {
-            children.push(muted_text(
-                "Computer Use 未开启：只能读取页面，不能代你点击与输入。",
-            ));
         }
 
         children.push(divider());
@@ -866,6 +874,9 @@ fn build_dom_level<'a>(
             icon: Some("file-code".to_string()),
             expanded: is_expanded,
             children,
+            badge: None,
+            actions: Vec::new(),
+            context_menu: Vec::new(),
         });
     }
     out

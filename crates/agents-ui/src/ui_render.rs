@@ -199,6 +199,9 @@ fn render_card(block: &serde_json::Value, notes: &mut Notes) -> Option<ViewNode>
         children.push(muted(&footer));
     }
     Some(ViewNode::Box {
+        width: None,
+        max_height: None,
+        fill: false,
         context_menu: Vec::new(),
         id: None,
         padding: Spacing::Sm,
@@ -520,6 +523,7 @@ fn axis_label_commands(labels: &[String]) -> Vec<DrawCmd> {
 
 fn stack(gap: Spacing, children: Vec<ViewNode>) -> ViewNode {
     ViewNode::VStack {
+        fill: false,
         gap,
         align: StackAlign::Stretch,
         justify: StackJustify::Start,

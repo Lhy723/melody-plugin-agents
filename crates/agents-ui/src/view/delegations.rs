@@ -11,11 +11,24 @@ use super::*;
 impl AgentsView {
     /// 委托页根节点。
     pub(crate) fn build_delegations_page(&self) -> ViewNode {
-        let mut header = vec![text("把任务派给另一个 Agent"), ViewNode::Spacer];
-        if !self.delegations.is_empty() {
-            header.push(small_button(DELEGATIONS_NEW, "新建委托", Some("plus")));
-        }
-        vstack(vec![hstack(header), self.build_delegations_body()])
+        vstack_fill(
+            Spacing::None,
+            vec![
+                boxed(
+                    DELEGATIONS_HEADER,
+                    Spacing::Xs,
+                    hstack_gap(
+                        Spacing::Xs,
+                        vec![
+                            text("委托"),
+                            ViewNode::Spacer,
+                            icon_button(DELEGATIONS_NEW, "plus", "新建委托"),
+                        ],
+                    ),
+                ),
+                fill_box(Spacing::None, self.build_delegations_body()),
+            ],
+        )
     }
 
     /// 委托主体（带 id 的容器，补丁整块替换它）。
@@ -23,17 +36,10 @@ impl AgentsView {
         let body = if self.delegations.is_empty() {
             vstack_gap(
                 Spacing::Sm,
-                vec![
-                    empty(
-                        "还没有委托",
-                        "新建委托，让另一个 Agent 在指定工作区里执行任务",
-                    ),
-                    hstack(vec![small_button(
-                        DELEGATIONS_NEW,
-                        "新建委托",
-                        Some("plus"),
-                    )]),
-                ],
+                vec![empty(
+                    "还没有委托",
+                    "新建委托，让另一个 Agent 在指定工作区里执行任务",
+                )],
             )
         } else {
             let cards: Vec<ViewNode> = self
@@ -52,7 +58,7 @@ impl AgentsView {
             }
             vstack_gap(Spacing::Sm, children)
         };
-        boxed(DELEGATIONS_BODY, Spacing::None, body)
+        boxed(DELEGATIONS_BODY, Spacing::None, scroll_fill(body))
     }
 
     fn build_delegation_card(&self, index: usize, delegation: &DelegationVm) -> ViewNode {
@@ -97,6 +103,18 @@ impl AgentsView {
             &delegation.task_id,
             24,
         )));
+        if delegation.parent_session_id.is_some() {
+            head.push(icon_button(
+                &indexed(DELEGATION_JUMP_PARENT_PREFIX, index),
+                "corner-up-left",
+                "跳到发起委托的会话",
+            ));
+        }
+        head.push(icon_button(
+            &indexed(DELEGATION_JUMP_CHILD_PREFIX, index),
+            "corner-down-right",
+            "跳到子会话",
+        ));
 
         // 排队时没有「正在执行的回合」可插话：Steer 输入换成一行说明，
         // 取消仍然可用（排队任务也能撤掉）。

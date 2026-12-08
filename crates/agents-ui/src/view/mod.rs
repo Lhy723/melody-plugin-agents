@@ -32,7 +32,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 
 use agents_protocol::{
-    SettingValue, SettingsValues, SplitDirection, UiEvent, ViewNode, ViewPatchOp,
+    SettingValue, SettingsValues, Spacing, SplitDirection, UiEvent, ViewNode, ViewPatchOp,
 };
 
 use crate::effect::{Effect, WindowContent};
@@ -497,6 +497,8 @@ enum DeleteTarget {
     },
     /// 删除工作区里的文件或目录（相对路径）。
     File(String),
+    /// 丢弃待办 worktree 里的全部改动（不可逆）。
+    Todo(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -707,7 +709,7 @@ impl RenderedSnapshot {
                 self.walk(first);
                 self.walk(second);
             }
-            ViewNode::Scroll { child } | ViewNode::Card { child, .. } => self.walk(child),
+            ViewNode::Scroll { child, .. } | ViewNode::Card { child, .. } => self.walk(child),
             ViewNode::Transition { child, .. } => self.walk(child),
             ViewNode::Text { id: Some(id), .. } => {
                 self.ids.insert(id.clone());
@@ -870,8 +872,18 @@ pub struct AgentsView {
     right_tab: RightTab,
     bottom_ratio: f32,
     right_ratio: f32,
+    /// 右栏显式开关：`None` = 按当前页默认（对话页展开、管理页收起）。
+    right_visible: Option<bool>,
+    /// 对话页会话头的标签编辑行是否展开。
+    conv_tags_open: bool,
+    /// 对话页的委托进度卡是否展开。
+    delegation_cards_open: bool,
+    /// 左侧会话树上被置顶的会话（纯前端排序 / 角标，不改后端数据）。
+    pinned_sessions: BTreeSet<String>,
 
     // —— 终端 ——
+    /// 用户是否把终端抽屉折叠成贴底单行（PTY 与缓冲都保留）。
+    terminal_collapsed: bool,
     terminals: Vec<TerminalPaneVm>,
     active_terminal: Option<String>,
     /// 每个终端 pane 已收到的输出字节数（切 tab 不丢，也不互相覆盖）。
@@ -971,6 +983,8 @@ pub struct AgentsView {
     // —— 自动化 / 仓库 / 预览 / 浏览器 / 委托 ——
     automation_modal: AutomationDraft,
     automation_history: BTreeMap<String, Vec<AutomationRunVm>>,
+    /// 自动化页左列表当前选中的自动化 id。
+    automation_selected: Option<String>,
     automation_history_open: Option<String>,
     repo_connections: Vec<RepoConnectionVm>,
     repo_form: RepoForm,
@@ -1134,7 +1148,12 @@ impl AgentsView {
             right_tab: RightTab::Files,
             bottom_ratio: DEFAULT_BOTTOM_RATIO,
             right_ratio: DEFAULT_RIGHT_RATIO,
+            right_visible: None,
+            conv_tags_open: true,
+            delegation_cards_open: true,
+            pinned_sessions: BTreeSet::new(),
 
+            terminal_collapsed: false,
             terminals: Vec::new(),
             active_terminal: None,
             terminal_bytes: BTreeMap::new(),
@@ -1213,6 +1232,7 @@ impl AgentsView {
 
             automation_modal: AutomationDraft::default(),
             automation_history: BTreeMap::new(),
+            automation_selected: None,
             automation_history_open: None,
             repo_connections: Vec::new(),
             repo_form: RepoForm::default(),
@@ -1341,6 +1361,10 @@ impl AgentsView {
     /// 得到两棵相等的树。
     pub fn render(&self) -> ViewNode {
         let tree = ViewNode::Page {
+            // 插件页自己撑满视口：宿主不再包 24px 外框，也不再套一层整页滚动。
+            fill_viewport: true,
+            padding: Some(0.0),
+            sidebar_width: Some(260.0),
             sidebar: Some(Box::new(self.build_sidebar())),
             shortcuts: page_shortcuts(),
             // 整页接收文件拖放：落到输入框 / 文件区之外的路径统一走工作区语义。
@@ -1382,10 +1406,13 @@ impl AgentsView {
         ];
         children.extend(self.build_modals());
         ViewNode::Page {
+            fill_viewport: true,
+            padding: Some(0.0),
+            sidebar_width: Some(260.0),
             sidebar: Some(Box::new(self.build_sidebar())),
             shortcuts: page_shortcuts(),
             drop_target: None,
-            content: Box::new(vstack(children)),
+            content: Box::new(vstack_fill(Spacing::None, children)),
         }
     }
 
@@ -1398,20 +1425,36 @@ impl AgentsView {
     }
 
     fn build_content(&self) -> ViewNode {
-        let main = ViewNode::Split {
-            id: Some(CONTENT_HSPLIT.to_string()),
-            direction: SplitDirection::Horizontal,
-            resizable: true,
-            first: Box::new(self.build_center()),
-            second: Box::new(self.build_right()),
-            ratio: self.right_ratio.clamp(0.05, 0.95),
+        // 右栏按页智能收展：对话页默认展开，管理页默认 100% 全宽；
+        // 用户点顶部图标后以显式状态为准，切页时恢复各页默认。
+        let body = if self.right_visible() {
+            ViewNode::Split {
+                fill: true,
+                id: Some(CONTENT_HSPLIT.to_string()),
+                direction: SplitDirection::Horizontal,
+                resizable: true,
+                first: Box::new(fill_box(Spacing::None, self.build_center())),
+                second: Box::new(fill_box(Spacing::None, self.build_right())),
+                ratio: self.right_ratio.clamp(0.05, 0.95),
+            }
+        } else {
+            self.build_center()
         };
-        // 没有终端时不占用纵向 Split：底部只留单行折叠栏，
-        // 否则默认比例会把主区压扁、空态文字还会被窗口底边裁掉。
-        if self.terminals.is_empty() {
-            return vstack(vec![main, self.build_terminal_region()]);
+        let main = vstack_fill(
+            Spacing::None,
+            vec![
+                self.build_top_nav(),
+                // 中间区自身撑满：消息流 / 各管理页内部滚动，整页不滚。
+                fill_box(Spacing::None, body),
+            ],
+        );
+        // 终端抽屉固定贴底：无 pane 或用户折叠时只有一行底栏，
+        // 只有真正展开的终端才占用纵向 Split（PTY 与缓冲都不销毁）。
+        if self.terminals.is_empty() || self.terminal_collapsed {
+            return vstack_fill(Spacing::None, vec![main, self.build_terminal_region()]);
         }
         ViewNode::Split {
+            fill: true,
             id: Some(CONTENT_VSPLIT.to_string()),
             direction: SplitDirection::Vertical,
             resizable: true,
@@ -1419,6 +1462,35 @@ impl AgentsView {
             second: Box::new(self.build_terminal_region()),
             ratio: self.top_ratio(),
         }
+    }
+
+    /// 右栏是否可见：显式开关优先，否则按当前页默认。
+    fn right_visible(&self) -> bool {
+        self.right_visible.unwrap_or_else(|| {
+            self.center_active_dynamic.is_none() && self.center_tab == CenterTab::Conversation
+        })
+    }
+
+    /// 顶部导航：7 个主视图 Tab + 右侧纯图标「展开 / 收起右栏」。
+    fn build_top_nav(&self) -> ViewNode {
+        let (icon, tooltip) = if self.right_visible() {
+            ("panel-right-close", "收起右栏，主区占满全宽")
+        } else {
+            ("panel-right-open", "展开右栏（文件 / 代码 / 差异 / 仓库）")
+        };
+        boxed(
+            TOP_NAV,
+            Spacing::Sm,
+            hstack_fill(vec![
+                tabs(
+                    CENTER_TABS,
+                    self.build_center_tabs(),
+                    &self.active_center_id(),
+                ),
+                ViewNode::Spacer,
+                icon_button(TOP_NAV_RIGHT_TOGGLE, icon, tooltip),
+            ]),
+        )
     }
 
     /// 主区（第一侧）占比 = 1 - 底部占比。
@@ -1429,18 +1501,14 @@ impl AgentsView {
     fn build_center(&self) -> ViewNode {
         let mut children = vec![
             self.build_notices(),
-            tabs(
-                CENTER_TABS,
-                self.build_center_tabs(),
-                &self.active_center_id(),
-            ),
-            self.build_active_center_content(),
+            // 各页正文自己撑满剩余高度，内层滚动而不是整页滚动。
+            fill_box(Spacing::Md, self.build_active_center_content()),
         ];
         // 模态挂在中间区末尾：宿主用窗口坐标系绘制它们，位置不受这层影响，
         // 但结构上离使用它的页面最近，也不会把 `content` 从 `Split` 变成 `VStack`
         // （三栏骨架的结构断言依赖这一点）。
         children.extend(self.build_modals());
-        vstack(children)
+        vstack_fill(Spacing::None, children)
     }
 
     /// 当前激活的中心标签 id（动态标签优先）。
@@ -1681,10 +1749,24 @@ impl AgentsView {
     }
 
     fn build_right(&self) -> ViewNode {
-        vstack(vec![
-            tabs(RIGHT_TABS, self.build_right_tabs(), self.right_tab.id()),
-            self.build_right_content(),
-        ])
+        vstack_fill(
+            Spacing::None,
+            vec![
+                boxed(
+                    RIGHT_HEADER,
+                    Spacing::Xs,
+                    hstack_gap(
+                        Spacing::Xs,
+                        vec![
+                            tabs(RIGHT_TABS, self.build_right_tabs(), self.right_tab.id()),
+                            ViewNode::Spacer,
+                            icon_button(RIGHT_COLLAPSE, "panel-right-close", "收起右栏"),
+                        ],
+                    ),
+                ),
+                fill_box(Spacing::None, self.build_right_content()),
+            ],
+        )
     }
 
     fn build_right_tabs(&self) -> Vec<agents_protocol::TabSpec> {
@@ -1771,7 +1853,7 @@ impl AgentsView {
         );
         match event {
             UiEvent::ButtonClick { id } => self.on_button(&id, &mut effects),
-            UiEvent::BoxClick { id } => self.on_box(&id),
+            UiEvent::BoxClick { id } => self.on_box(&id, &mut effects),
             UiEvent::TabSelected { id, tab_id } => self.on_tab(&id, &tab_id, &mut effects),
             UiEvent::TabClosed { id, tab_id } => self.on_tab_closed(&id, &tab_id, &mut effects),
             UiEvent::InputChanged { id, value } => self.on_input(&id, value, &mut effects),
@@ -1787,6 +1869,16 @@ impl AgentsView {
                 node_id,
                 expanded,
             } => self.on_tree_toggle(&id, &node_id, expanded, &mut effects),
+            UiEvent::TreeNodeAction {
+                id,
+                node_id,
+                action_id,
+            } => self.on_tree_action(&id, &node_id, &action_id, &mut effects),
+            UiEvent::TreeNodeContextMenu {
+                id,
+                node_id,
+                action_id,
+            } => self.on_tree_context_menu(&id, &node_id, &action_id, &mut effects),
             UiEvent::AccordionToggled {
                 id,
                 item_id,
@@ -1910,11 +2002,11 @@ impl AgentsView {
     ) -> Vec<ViewNode> {
         let (popout, float, recall) = ids;
         if self.popped.iter().any(|window| &window.content == content) {
-            vec![small_button(recall, "收回窗口", Some("x"))]
+            vec![icon_button(recall, "panel-top-close", "收回独立窗口")]
         } else {
             vec![
-                small_button(popout, "独立窗口", None),
-                small_button(float, "置顶浮窗", None),
+                icon_button(popout, "square-arrow-out-up-right", "在独立窗口打开"),
+                icon_button(float, "pin", "置顶浮窗"),
             ]
         }
     }
@@ -2044,6 +2136,22 @@ impl AgentsView {
             }
             _ => {}
         }
+    }
+
+    /// 打开文件 CRUD 弹窗（树行尾按钮与右键菜单共用）。
+    fn begin_file_op(&mut self, kind: FileOpKind, path: &str) {
+        if !self.begin_modal() {
+            return;
+        }
+        self.file_op = Some(FileOpDraft {
+            kind,
+            path: path.to_string(),
+            target: if kind == FileOpKind::Rename {
+                path.to_string()
+            } else {
+                String::new()
+            },
+        });
     }
 
     /// 右键菜单项。
@@ -2181,14 +2289,36 @@ impl AgentsView {
             return;
         }
         match id {
+            TOP_NAV_RIGHT_TOGGLE | RIGHT_COLLAPSE => {
+                let visible = self.right_visible();
+                self.right_visible = Some(!visible);
+            }
+            TERMINAL_TOGGLE => {
+                if self.terminals.is_empty() {
+                    effects.push(Effect::NewTerminal);
+                } else {
+                    self.terminal_collapsed = !self.terminal_collapsed;
+                }
+            }
+            CONV_TAGS_TOGGLE => self.conv_tags_open = !self.conv_tags_open,
+            CONV_DELEGATIONS_TOGGLE => {
+                self.delegation_cards_open = !self.delegation_cards_open;
+            }
+            RIGHT_FILE_NEW => self.begin_file_op(FileOpKind::NewFile, ""),
+            RIGHT_FILE_NEW_DIR => self.begin_file_op(FileOpKind::NewDir, ""),
+            RIGHT_FILES_REFRESH => {
+                effects.push(Effect::Refresh {
+                    what: "tree".to_string(),
+                });
+            }
+            SIDEBAR_REFRESH => {
+                effects.push(Effect::Refresh {
+                    what: "workspaces".to_string(),
+                });
+            }
             SIDEBAR_NEW_SESSION => {
-                if let (Some(workspace_id), agent) =
-                    (self.active_workspace.clone(), self.composer.agent.clone())
-                {
-                    effects.push(Effect::CreateSession {
-                        workspace_id,
-                        agent_id: agent,
-                    });
+                if let Some(workspace_id) = self.active_workspace.clone() {
+                    self.create_session_in(&workspace_id, effects);
                 }
             }
             SIDEBAR_NEW_WORKSPACE => {
@@ -2217,10 +2347,6 @@ impl AgentsView {
                         SearchScope::All => effects.push(Effect::SearchAll { query }),
                     }
                 }
-            }
-            SIDEBAR_BOARD => {
-                self.center_tab = CenterTab::Board;
-                self.center_active_dynamic = None;
             }
             SIDEBAR_RESET_LAYOUT => {
                 self.reset_layout();
@@ -2537,6 +2663,7 @@ impl AgentsView {
                             root: String::new(),
                             path,
                         }),
+                        DeleteTarget::Todo(id) => effects.push(Effect::DiscardTodo { id }),
                     }
                 }
             }
@@ -3418,11 +3545,53 @@ impl AgentsView {
         }
         if let Some(rest) = id.strip_prefix(BOARD_TODO_DISCARD_PREFIX) {
             if let Some(todo_id) = self.todo_id_at(rest) {
-                effects.push(Effect::DiscardTodo { id: todo_id });
+                if self.begin_modal() {
+                    let label = self
+                        .todos
+                        .iter()
+                        .find(|todo| todo.id == todo_id)
+                        .map(|todo| format!("丢弃「{}」的改动", todo.title))
+                        .unwrap_or_else(|| format!("丢弃待办 {todo_id} 的改动"));
+                    self.confirm_delete = Some(DeleteConfirm {
+                        label,
+                        target: DeleteTarget::Todo(todo_id),
+                    });
+                }
             }
             return;
         }
-        if let Some(rest) = id.strip_prefix(AUTOMATIONS_HISTORY_PREFIX) {
+        if let Some(rest) = id.strip_prefix(AUTOMATION_TOGGLE_BTN_PREFIX) {
+            if let Some(automation) = self.automations.get(parse_index(rest)) {
+                effects.push(Effect::ToggleAutomation {
+                    id: automation.id.clone(),
+                });
+            }
+            return;
+        }
+        if let Some(rest) = id.strip_prefix(DELEGATION_JUMP_PARENT_PREFIX) {
+            if let Some(delegation) = self.delegations.get(parse_index(rest)) {
+                if let Some(parent) = delegation.parent_session_id.clone() {
+                    self.center_tab = CenterTab::Conversation;
+                    self.center_active_dynamic = None;
+                    effects.push(Effect::SelectSession { id: parent });
+                }
+            }
+            return;
+        }
+        if let Some(rest) = id.strip_prefix(DELEGATION_JUMP_CHILD_PREFIX) {
+            if let Some(delegation) = self.delegations.get(parse_index(rest)) {
+                if let Some(child) = delegation.session_id.clone() {
+                    self.center_tab = CenterTab::Conversation;
+                    self.center_active_dynamic = None;
+                    effects.push(Effect::SelectSession { id: child });
+                }
+            }
+            return;
+        }
+        if let Some(rest) = id
+            .strip_prefix(AUTOMATIONS_HISTORY_PREFIX)
+            .or_else(|| id.strip_prefix(AUTOMATION_DETAIL_HISTORY_PREFIX))
+        {
             let index = parse_index(rest);
             if index < self.automations.len() {
                 if !self.begin_modal() {
@@ -3603,7 +3772,10 @@ impl AgentsView {
             }
             return;
         }
-        if let Some(rest) = id.strip_prefix(AUTOMATIONS_RUN_PREFIX) {
+        if let Some(rest) = id
+            .strip_prefix(AUTOMATIONS_RUN_PREFIX)
+            .or_else(|| id.strip_prefix(AUTOMATION_DETAIL_RUN_PREFIX))
+        {
             // 运行中的按钮是禁用的；这里再挡一次，过期事件不能让同一条自动化
             // 并行跑两遍。
             if let Some(automation) = self
@@ -3617,7 +3789,10 @@ impl AgentsView {
             }
             return;
         }
-        if let Some(rest) = id.strip_prefix(AUTOMATIONS_EDIT_PREFIX) {
+        if let Some(rest) = id
+            .strip_prefix(AUTOMATIONS_EDIT_PREFIX)
+            .or_else(|| id.strip_prefix(AUTOMATION_DETAIL_EDIT_PREFIX))
+        {
             let index = parse_index(rest);
             if index < self.automations.len() {
                 // 名称 / Cron / 启用 / 提示词都回填；工作区不在 VM 里（自动化建好
@@ -3639,7 +3814,10 @@ impl AgentsView {
             }
             return;
         }
-        if let Some(rest) = id.strip_prefix(AUTOMATIONS_DELETE_PREFIX) {
+        if let Some(rest) = id
+            .strip_prefix(AUTOMATIONS_DELETE_PREFIX)
+            .or_else(|| id.strip_prefix(AUTOMATION_DETAIL_DELETE_PREFIX))
+        {
             if let Some(automation) = self.automations.get(parse_index(rest)) {
                 effects.push(Effect::AutomationDelete {
                     id: automation.id.clone(),
@@ -3712,13 +3890,22 @@ impl AgentsView {
         }
     }
 
-    fn on_box(&mut self, id: &str) {
+    fn on_box(&mut self, id: &str, effects: &mut Vec<Effect>) {
         if let Some(rest) = id.strip_prefix(SIDEBAR_TAG_PREFIX) {
             let tags = self.all_tags();
             if let Some(tag) = tags.get(parse_index(rest)) {
                 if !self.tag_selected.remove(tag) {
                     self.tag_selected.insert(tag.clone());
                 }
+            }
+            return;
+        }
+        // 自动化页左列表：选中即拉这条的执行历史。
+        if let Some(rest) = id.strip_prefix(AUTOMATION_SELECT_PREFIX) {
+            if let Some(automation) = self.automations.get(parse_index(rest)) {
+                let id = automation.id.clone();
+                self.automation_selected = Some(id.clone());
+                effects.push(Effect::RefreshAutomationHistory { id });
             }
         }
     }
@@ -3729,6 +3916,8 @@ impl AgentsView {
                 if let Some(tab) = CenterTab::from_id(tab_id) {
                     self.center_tab = tab;
                     self.center_active_dynamic = None;
+                    // 每页有自己的默认收展；用户在某页的手动切换不带去下一页。
+                    self.right_visible = None;
                     return;
                 }
                 if let Some(dynamic) = self
@@ -4178,6 +4367,177 @@ impl AgentsView {
         }
     }
 
+    /// 工作区 id ↔ 树节点 id 反查（与构建用同一套 `unique_id` 规则重算）。
+    fn workspace_for_node(&self, node_id: &str) -> Option<String> {
+        let mut used = BTreeSet::new();
+        self.workspaces
+            .iter()
+            .find(|workspace| unique_id(SIDEBAR_GROUP_PREFIX, &workspace.id, &mut used) == node_id)
+            .map(|workspace| workspace.id.clone())
+    }
+
+    /// 树节点行尾动作（宿主 `TreeNodeAction`）。
+    fn on_tree_action(
+        &mut self,
+        id: &str,
+        node_id: &str,
+        action_id: &str,
+        effects: &mut Vec<Effect>,
+    ) {
+        match id {
+            SIDEBAR_SESSION_TREE => {
+                if let Some(workspace_id) = self.workspace_for_node(node_id) {
+                    match action_id {
+                        TREE_ACTION_NEW_SESSION => {
+                            self.create_session_in(&workspace_id, effects);
+                        }
+                        TREE_ACTION_REVEAL => {
+                            if let Some(path) = self
+                                .workspaces
+                                .iter()
+                                .find(|workspace| workspace.id == workspace_id)
+                                .map(|workspace| workspace.root_path.clone())
+                            {
+                                if !path.trim().is_empty() {
+                                    effects.push(Effect::RevealInFileManager { path });
+                                }
+                            }
+                        }
+                        TREE_ACTION_REMOVE_WORKSPACE => {
+                            effects.push(Effect::RemoveWorkspace { id: workspace_id });
+                        }
+                        _ => {}
+                    }
+                    return;
+                }
+                let Some(session_id) = self.session_for_node(node_id) else {
+                    return;
+                };
+                match action_id {
+                    TREE_ACTION_PIN | TREE_ACTION_UNPIN => {
+                        if !self.pinned_sessions.remove(&session_id) {
+                            self.pinned_sessions.insert(session_id);
+                        }
+                    }
+                    TREE_ACTION_CLOSE_SESSION => {
+                        effects.push(Effect::CloseSession { id: session_id });
+                    }
+                    _ => {}
+                }
+            }
+            RIGHT_FILE_TREE => {
+                let Some(path) = self.file_paths.get(node_id).cloned() else {
+                    return;
+                };
+                self.file_selected = Some(node_id.to_string());
+                match action_id {
+                    TREE_ACTION_FILE_NEW => {
+                        self.begin_file_op(FileOpKind::NewFile, &path);
+                    }
+                    TREE_ACTION_FILE_NEW_DIR => {
+                        self.begin_file_op(FileOpKind::NewDir, &path);
+                    }
+                    TREE_ACTION_FILE_RENAME => {
+                        self.begin_file_op(FileOpKind::Rename, &path);
+                    }
+                    TREE_ACTION_FILE_DELETE => {
+                        if !self.begin_modal() {
+                            return;
+                        }
+                        self.confirm_delete = Some(DeleteConfirm {
+                            label: format!("删除 {}", file_name(&path)),
+                            target: DeleteTarget::File(path),
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// 树节点右键菜单（宿主 `TreeNodeContextMenu`）。
+    fn on_tree_context_menu(
+        &mut self,
+        id: &str,
+        node_id: &str,
+        item_id: &str,
+        effects: &mut Vec<Effect>,
+    ) {
+        match id {
+            SIDEBAR_SESSION_TREE => {
+                if let Some(workspace_id) = self.workspace_for_node(node_id) {
+                    match item_id {
+                        CTX_NEW_SESSION => self.create_session_in(&workspace_id, effects),
+                        CTX_REVEAL_WORKSPACE => {
+                            if let Some(path) = self
+                                .workspaces
+                                .iter()
+                                .find(|workspace| workspace.id == workspace_id)
+                                .map(|workspace| workspace.root_path.clone())
+                            {
+                                if !path.trim().is_empty() {
+                                    effects.push(Effect::RevealInFileManager { path });
+                                }
+                            }
+                        }
+                        CTX_REMOVE_WORKSPACE => {
+                            effects.push(Effect::RemoveWorkspace { id: workspace_id });
+                        }
+                        _ => {}
+                    }
+                    return;
+                }
+                let Some(session_id) = self.session_for_node(node_id) else {
+                    return;
+                };
+                match item_id {
+                    CTX_POPOUT_SESSION => effects.push(Effect::PopOutWindow {
+                        content: WindowContent::Session {
+                            session_id: session_id.clone(),
+                        },
+                        floating: false,
+                    }),
+                    CTX_FORK_SESSION => effects.push(Effect::ForkSession { id: session_id }),
+                    CTX_DELETE_SESSION => {
+                        effects.push(Effect::CloseSession { id: session_id });
+                    }
+                    CTX_PIN_SESSION if self.pinned_sessions.remove(&session_id) => {}
+                    CTX_PIN_SESSION => {
+                        self.pinned_sessions.insert(session_id);
+                    }
+                    _ => {}
+                }
+            }
+            RIGHT_FILE_TREE => {
+                if let Some(path) = self.file_paths.get(node_id).cloned() {
+                    self.file_selected = Some(node_id.to_string());
+                    // 文件树菜单项与容器菜单共用同一套 id 与处理逻辑。
+                    let _ = path;
+                    self.on_context_menu(RIGHT_FILES_BODY, item_id, effects);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// 在指定工作区新建会话（Agent 用当前 Composer 选择，缺失时取第一个）。
+    fn create_session_in(&mut self, workspace_id: &str, effects: &mut Vec<Effect>) {
+        let agent_id = if self.composer.agent.trim().is_empty() {
+            self.agents.first().map(|agent| agent.value.clone())
+        } else {
+            Some(self.composer.agent.clone())
+        };
+        let Some(agent_id) = agent_id else {
+            return;
+        };
+        self.active_workspace = Some(workspace_id.to_string());
+        effects.push(Effect::CreateSession {
+            workspace_id: workspace_id.to_string(),
+            agent_id,
+        });
+    }
+
     fn on_accordion(&mut self, id: &str, item_id: &str, expanded: bool) {
         let key = format!("{id}/{item_id}");
         if expanded {
@@ -4460,6 +4820,7 @@ impl AgentsView {
                 self.full_render_required.set(true);
             }
             ViewUpdate::SessionRemoved { id } => {
+                self.pinned_sessions.remove(&id);
                 self.sessions.retain(|session| session.id != id);
                 self.messages.remove(&id);
                 self.messages_has_more.remove(&id);
@@ -4912,6 +5273,13 @@ impl AgentsView {
                     runs.truncate(MAX_AUTOMATION_RUNS);
                 }
                 self.automation_history.insert(automation_id, runs);
+                if self.was_rendered(AUTOMATIONS_DETAIL) {
+                    let detail = self.build_automation_detail();
+                    ops.push(ViewPatchOp::ReplaceNode {
+                        id: AUTOMATIONS_DETAIL.to_string(),
+                        node: detail,
+                    });
+                }
                 if self.was_rendered(MODAL_AUTOMATION_HISTORY) {
                     let modal = self.build_automation_history_modal();
                     ops.push(ViewPatchOp::ReplaceNode {
@@ -6727,12 +7095,44 @@ fn build_file_nodes(
             } else {
                 node.label.clone()
             };
+            // 行尾操作 + 右键菜单：目录多「新建文件 / 新建目录」，文件只有
+            // 重命名 / 删除；宿主树行操作上限 4 个，这里正好。
+            let mut actions = Vec::new();
+            if node.is_dir {
+                actions.push(tree_action(
+                    TREE_ACTION_FILE_NEW,
+                    "file-plus",
+                    Some("在此目录新建文件"),
+                ));
+                actions.push(tree_action(
+                    TREE_ACTION_FILE_NEW_DIR,
+                    "folder-plus",
+                    Some("在此目录新建子目录"),
+                ));
+            }
+            actions.push(tree_action(
+                TREE_ACTION_FILE_RENAME,
+                "pencil",
+                Some("重命名"),
+            ));
+            actions.push(tree_action(TREE_ACTION_FILE_DELETE, "trash", Some("删除")));
             agents_protocol::TreeNode {
                 id: id.clone(),
                 label,
                 icon: Some(if node.is_dir { "folder" } else { "file" }.to_string()),
                 expanded: node.expanded || expanded.contains(&id),
                 children,
+                badge: None,
+                actions,
+                context_menu: vec![
+                    menu_item(CONTEXT_NEW_FILE, "新建文件", !node.is_dir),
+                    menu_item(CONTEXT_NEW_DIR, "新建目录", !node.is_dir),
+                    menu_item(CONTEXT_RENAME, "重命名", false),
+                    menu_item(CONTEXT_DELETE, "删除", false),
+                    menu_item(CONTEXT_MOVE, "移动到目录", false),
+                    menu_item(CONTEXT_COPY_PATH, "复制路径", false),
+                    menu_item(CONTEXT_REVEAL, "在访达中显示", false),
+                ],
             }
         })
         .collect()
@@ -6843,9 +7243,10 @@ mod tests {
         );
         // 渲染出来的输入框必须仍然能被宿主校验通过（附件超限会拒收整棵树）。
         let tree = view.render();
+        let report = tree.validate();
         assert!(
-            tree.validate().is_ok(),
-            "拖入附件后整棵树仍应能通过宿主校验"
+            report.is_ok(),
+            "拖入附件后整棵树仍应能通过宿主校验：{report:?}"
         );
     }
 

@@ -39,14 +39,15 @@ impl AgentsView {
             }
             children.push(hstack(bar));
         }
-        children.push(self.build_message_area());
+        children.push(fill_box(Spacing::None, self.build_message_area()));
         // 本会话派出去的子任务直接以进度卡形式挂在对话流里：用户不必切到
         // 「委托」页才知道「我刚派出去的那个跑得怎么样」。
         children.push(self.build_delegation_cards());
         children.push(self.build_approval_panel());
         children.push(self.build_delegation_bar());
         children.push(self.build_composer());
-        vstack(children)
+        // 根部撑满：消息流占满中间剩余高度并独立滚动，输入卡片沉底。
+        vstack_fill(Spacing::None, children)
     }
 
     /// 子窗口里的会话视图：消息区 + 审批 + 输入框。
@@ -59,11 +60,14 @@ impl AgentsView {
             .get(window_id)
             .cloned()
             .unwrap_or_default();
-        vstack(vec![
-            self.build_message_area_for(session_id),
-            self.build_approval_panel_for(Some(session_id)),
-            self.build_composer_for(Some(session_id), &draft),
-        ])
+        vstack_fill(
+            Spacing::None,
+            vec![
+                fill_box(Spacing::None, self.build_message_area_for(session_id)),
+                self.build_approval_panel_for(Some(session_id)),
+                self.build_composer_for(Some(session_id), &draft),
+            ],
+        )
     }
 
     /// 活动委托条：贴在输入框上方的一行「谁在替我干活、到哪了」。
@@ -143,6 +147,9 @@ impl AgentsView {
         );
         // 只给一个淡淡的底，暗示它是「浮在上面的一层」而不是对话流的一部分。
         ViewNode::Box {
+            width: None,
+            max_height: None,
+            fill: false,
             context_menu: Vec::new(),
             id: Some(CONV_DELEGATION_BAR.to_string()),
             padding: Spacing::Sm,
@@ -175,14 +182,35 @@ impl AgentsView {
         if cards.is_empty() {
             return ViewNode::Spacer;
         }
-        let header = hstack(vec![
-            text("本会话的子任务"),
-            ViewNode::Spacer,
-            muted_text(format!("{} 个", cards.len())),
-        ]);
+        let header = hstack_gap(
+            Spacing::Xs,
+            vec![
+                text("本会话的子任务"),
+                badge(format!("{}", cards.len()), ColorToken::Primary),
+                ViewNode::Spacer,
+                icon_button(
+                    CONV_DELEGATIONS_TOGGLE,
+                    if self.delegation_cards_open {
+                        "chevron-up"
+                    } else {
+                        "chevron-down"
+                    },
+                    if self.delegation_cards_open {
+                        "收起委托进度"
+                    } else {
+                        "展开委托进度"
+                    },
+                ),
+            ],
+        );
         let mut children = vec![header];
-        children.extend(cards);
+        if self.delegation_cards_open {
+            children.extend(cards);
+        }
         ViewNode::Box {
+            width: None,
+            max_height: None,
+            fill: false,
             context_menu: Vec::new(),
             id: Some(CONV_DELEGATION_CARDS.to_string()),
             padding: Spacing::Sm,
@@ -269,6 +297,9 @@ impl AgentsView {
         }
 
         ViewNode::Box {
+            width: None,
+            max_height: None,
+            fill: false,
             context_menu: Vec::new(),
             id: Some(task_scoped(
                 CONV_DELEGATION_CARD_PREFIX,
@@ -330,22 +361,24 @@ impl AgentsView {
         };
 
         let mut header = vec![
+            ViewNode::Text {
+                id: None,
+                content: crate::text::truncate_chars(&title, 80),
+                style: TextStyle {
+                    size: TextSize::Sm,
+                    weight: TextWeight::Medium,
+                    ..TextStyle::default()
+                },
+            },
             badge(status.label(), status_tone(status)),
-            text(title),
-            ViewNode::Spacer,
         ];
-        if let Some(session_id) = self.active_session.clone() {
-            header.extend(self.window_controls(&WindowContent::Session { session_id }));
-        }
         if let Some(session) = self.active_session_vm() {
             if session.imported {
-                // 导入的历史是「只读回放」；源文件失效时要明说，别让用户以为
-                // 还能从磁盘补全。继续发送会基于库内副本开启新 ACP 会话。
                 header.push(badge(
                     if session.history_alive {
-                        "历史回放 · 源可用"
+                        "历史回放 · 源可用 · 可原地续接"
                     } else {
-                        "历史回放 · 源已失效"
+                        "历史回放 · 源已失效 · 续接将用历史种子"
                     },
                     if session.history_alive {
                         ColorToken::Muted
@@ -353,37 +386,37 @@ impl AgentsView {
                         ColorToken::Warning
                     },
                 ));
-                // 导入会话的续接有两种：源 Agent 原生 id 还在 → 直接 `session/load`
-                // 原地接上；否则只能把库内历史压成种子（「装作还记得」）。
-                header.push(badge(
-                    if session.resumable {
-                        "可原地续接"
-                    } else {
-                        "续接将用历史种子"
-                    },
-                    if session.resumable {
-                        ColorToken::Success
-                    } else {
-                        ColorToken::Primary
-                    },
-                ));
             }
         }
-        if session.is_some() {
-            if self
+        if session.is_some()
+            && self
                 .active_session_vm()
                 .is_some_and(|session| session.parent_id.is_some())
-            {
-                header.push(small_button(
-                    CONV_BACK_TO_PARENT,
-                    "返回父会话",
-                    Some("arrow-up"),
-                ));
-            }
-            header.push(small_button(CONV_FORK, "分叉", Some("git-branch")));
-            header.push(small_button(CONV_WORKTREE, "工作树", Some("folder-plus")));
-            header.push(small_button(CONV_EXPORT, "导出", Some("download")));
-            header.push(small_button(CONV_CLOSE, "关闭", Some("x")));
+        {
+            header.push(small_button(
+                CONV_BACK_TO_PARENT,
+                "返回父会话",
+                Some("corner-up-left"),
+            ));
+        }
+        header.push(ViewNode::Spacer);
+        if session.is_some() {
+            header.push(icon_button(CONV_FORK, "git-branch", "分叉会话"));
+            header.push(icon_button(CONV_WORKTREE, "folder-plus", "为会话建工作树"));
+            header.push(icon_button(CONV_EXPORT, "download", "导出对话"));
+            header.push(icon_button(
+                CONV_TAGS_TOGGLE,
+                "tags",
+                if self.conv_tags_open {
+                    "收起标签编辑"
+                } else {
+                    "编辑会话标签"
+                },
+            ));
+            header.push(icon_button(CONV_CLOSE, "x", "关闭会话"));
+        }
+        if let Some(session_id) = self.active_session.clone() {
+            header.extend(self.window_controls(&WindowContent::Session { session_id }));
         }
 
         // 交接行：选一个 Agent 把这个会话交出去。目标为 `None`（注册表还没到）
@@ -422,8 +455,8 @@ impl AgentsView {
         if !handoff_row.is_empty() {
             bars.push(hstack_wrap(handoff_row));
         }
-        // 标签属于某个会话：没选中会话时整行隐藏，别让空输入框占位。
-        if session.is_some() {
+        // 标签属于某个会话：没选中会话或用户收起时整行隐藏，别让空输入框占位。
+        if session.is_some() && self.conv_tags_open {
             let mut tag_row = vec![ViewNode::Input {
                 id: CONV_TAG_INPUT.to_string(),
                 value: self.tag_input.clone(),
@@ -508,6 +541,8 @@ impl AgentsView {
             }
         }
         ViewNode::VirtualList {
+            max_height: None,
+            fill: true,
             id: MESSAGES.to_string(),
             stick_to_bottom: true,
             children,
@@ -582,15 +617,6 @@ impl AgentsView {
                 },
             });
         }
-        // 「从这里分叉」只对用户与 Agent 的消息有意义：系统提示与工具结果不是
-        // 一段可续写的上下文，拿它们当分叉点只会得到一个空会话。
-        if matches!(message.role, MessageRole::User | MessageRole::Assistant) {
-            head.push(icon_button(
-                &ids.fork,
-                "git-branch",
-                "以这条消息为界开一个新会话（只带这条及之前的内容）",
-            ));
-        }
 
         let mut body: Vec<ViewNode> = Vec::new();
         body.push(hstack(head));
@@ -598,20 +624,25 @@ impl AgentsView {
         // 单条消息操作：复制 / 引用对所有消息可用；重试、编辑只对用户消息
         // 有意义（重新生成由「重试本轮」从用户输入再跑一轮完成）。
         let mut actions = vec![ViewNode::Spacer];
-        let mut action = |prefix: &str, icon: &str, tooltip: &str| {
-            actions.push(icon_button(
-                &format!("{prefix}{}", ids.stem()),
-                icon,
-                tooltip,
-            ));
+        let action = |prefix: &str, icon: &str, tooltip: &str| {
+            icon_button(&format!("{prefix}{}", ids.stem()), icon, tooltip)
         };
-        action(MSG_COPY_PREFIX, "copy", "复制这条消息");
-        action(MSG_QUOTE_PREFIX, "message-square", "引用到输入框");
-        if message.role == MessageRole::User {
-            action(MSG_RETRY_PREFIX, "rotate-ccw", "重试本轮");
-            action(MSG_EDIT_PREFIX, "pencil", "编辑后重发");
+        actions.push(action(MSG_COPY_PREFIX, "copy", "复制这条消息"));
+        // 分叉只对用户与 Agent 的消息有意义：系统提示与工具结果不是一段可续写
+        // 的上下文，拿它们当分叉点只会得到一个空会话。
+        if matches!(message.role, MessageRole::User | MessageRole::Assistant) {
+            actions.push(icon_button(
+                &ids.fork,
+                "git-branch",
+                "以这条消息为界开一个新会话（只带这条及之前的内容）",
+            ));
         }
-        action(MSG_DELETE_PREFIX, "trash", "删除这条消息");
+        actions.push(action(MSG_QUOTE_PREFIX, "message-square", "引用到输入框"));
+        if message.role == MessageRole::User {
+            actions.push(action(MSG_RETRY_PREFIX, "rotate-ccw", "重试本轮"));
+            actions.push(action(MSG_EDIT_PREFIX, "pencil", "编辑后重发"));
+        }
+        actions.push(action(MSG_DELETE_PREFIX, "trash", "删除这条消息"));
         body.push(hstack_wrap(actions));
 
         body.push(ViewNode::Widget {
@@ -634,7 +665,7 @@ impl AgentsView {
                 id: ids.thinking_accordion.clone(),
                 items: vec![accordion_item(
                     "thinking",
-                    "思考过程",
+                    &format!("思考过程（{} 字）", message.thinking.chars().count()),
                     expanded,
                     ViewNode::Widget {
                         kind: "markdown-preview".to_string(),
@@ -871,16 +902,28 @@ impl AgentsView {
 
         children.push(self.build_mention_input_for(composer, busy));
 
+        // 四个下拉在输入卡片内部最底行一字排开（compact + 内联前缀），
+        // 不再各占一行把 Composer 撑成一张表单。
         let mut controls = vec![
-            self.build_agent_select_for(composer),
-            self.build_model_select_for(composer),
-            select(
+            select_compact(
+                COMPOSER_AGENT,
+                Some("Agent"),
+                self.agents.clone(),
+                &composer.agent,
+            ),
+            select_compact(
+                COMPOSER_MODEL,
+                Some("模型"),
+                self.models.clone(),
+                &composer.model,
+            ),
+            select_compact(
                 COMPOSER_REASONING,
-                None,
+                Some("思考"),
                 reasoning_options(),
                 &composer.reasoning,
             ),
-            select(COMPOSER_MODE, None, mode_options(), &composer.mode),
+            select_compact(COMPOSER_MODE, Some("模式"), mode_options(), &composer.mode),
             ViewNode::Spacer,
         ];
         // 发送/停止由宿主的 MentionInput 自带（它发 ComposerSubmitted /
@@ -898,15 +941,25 @@ impl AgentsView {
                 size: ControlSize::Sm,
             });
         }
-        children.push(hstack(controls));
+        children.push(hstack_gap(Spacing::Xs, controls));
 
-        // 整块接收拖放：宿主把 `files_dropped.target_id` 回成这个容器 id，
-        // 落在输入框附近的路径一律当附件处理。
-        drop_boxed(
-            COMPOSER_REGION,
-            Spacing::Sm,
-            vstack_gap(Spacing::Sm, children),
-        )
+        // 沉底一体化卡片：外框只有一个 Box，MentionInput 用 `fused` 融进去，
+        // 拖放目标也是这张卡（宿主把 `files_dropped.target_id` 回成它）。
+        ViewNode::Box {
+            width: None,
+            max_height: None,
+            fill: false,
+            context_menu: Vec::new(),
+            id: Some(COMPOSER_REGION.to_string()),
+            padding: Spacing::Sm,
+            radius: RadiusToken::Lg,
+            background: Some(ColorToken::Surface),
+            border: Some(ColorToken::Border),
+            max_width: None,
+            clickable: false,
+            accept_drops: true,
+            child: Box::new(vstack_gap(Spacing::Xs, children)),
+        }
     }
 
     /// 提及输入框（补丁会整块替换它，用来更新候选列表）。
@@ -916,6 +969,7 @@ impl AgentsView {
 
     fn build_mention_input_for(&self, composer: &ComposerState, busy: bool) -> ViewNode {
         ViewNode::MentionInput {
+            fused: true,
             id: COMPOSER.to_string(),
             value: composer.draft.clone(),
             placeholder: Some("描述任务，@ 提及 Agent/文件/会话，/ 触发快捷命令".to_string()),
@@ -939,7 +993,12 @@ impl AgentsView {
     }
 
     fn build_agent_select_for(&self, composer: &ComposerState) -> ViewNode {
-        select(COMPOSER_AGENT, None, self.agents.clone(), &composer.agent)
+        select_compact(
+            COMPOSER_AGENT,
+            Some("Agent"),
+            self.agents.clone(),
+            &composer.agent,
+        )
     }
 
     pub(crate) fn build_model_select(&self) -> ViewNode {
@@ -947,7 +1006,12 @@ impl AgentsView {
     }
 
     fn build_model_select_for(&self, composer: &ComposerState) -> ViewNode {
-        select(COMPOSER_MODEL, None, self.models.clone(), &composer.model)
+        select_compact(
+            COMPOSER_MODEL,
+            Some("模型"),
+            self.models.clone(),
+            &composer.model,
+        )
     }
 
     fn active_session_vm(&self) -> Option<&SessionVm> {

@@ -20,15 +20,18 @@ const HEATMAP_HEIGHT: f32 = 168.0;
 impl AgentsView {
     /// 统计页根节点。
     pub(crate) fn build_tokens(&self) -> ViewNode {
-        vstack(vec![
-            hstack(vec![
-                text("Token 用量与成本"),
-                ViewNode::Spacer,
-                muted_text("用量按会话与模型统计，可切换筛选查看"),
-            ]),
-            self.build_tokens_filters(),
-            self.build_tokens_body(),
-        ])
+        vstack_fill(
+            Spacing::None,
+            vec![
+                boxed(
+                    TOKENS_HEADER,
+                    Spacing::Xs,
+                    hstack_gap(Spacing::Xs, vec![text("统计"), ViewNode::Spacer]),
+                ),
+                boxed(TOKENS_FILTER_ROW, Spacing::Xs, self.build_tokens_filters()),
+                fill_box(Spacing::None, scroll_fill(self.build_tokens_body())),
+            ],
+        )
     }
 
     /// 筛选条：工作区 / Agent / 模型 / 时间范围。
@@ -47,27 +50,31 @@ impl AgentsView {
             option("90d", "近 90 天"),
             option("all", "全部"),
         ];
-        hstack_wrap(vec![
-            select(
-                TOKENS_FILTER_WORKSPACE,
-                Some("工作区"),
-                with_all(&filter.workspaces, "工作区"),
-                TokenQuery::selection_value(&filter.workspace_id),
-            ),
-            select(
-                TOKENS_FILTER_AGENT,
-                Some("Agent"),
-                with_all(&filter.agents, "Agent"),
-                TokenQuery::selection_value(&filter.agent_id),
-            ),
-            select(
-                TOKENS_FILTER_MODEL,
-                Some("模型"),
-                with_all(&filter.models, "模型"),
-                TokenQuery::selection_value(&filter.model),
-            ),
-            select(TOKENS_FILTER_RANGE, Some("时间范围"), ranges, &filter.range),
-        ])
+        hstack_gap(
+            Spacing::Xs,
+            vec![
+                select_compact(
+                    TOKENS_FILTER_WORKSPACE,
+                    Some("工作区"),
+                    with_all(&filter.workspaces, "工作区"),
+                    TokenQuery::selection_value(&filter.workspace_id),
+                ),
+                select_compact(
+                    TOKENS_FILTER_AGENT,
+                    Some("Agent"),
+                    with_all(&filter.agents, "Agent"),
+                    TokenQuery::selection_value(&filter.agent_id),
+                ),
+                select_compact(
+                    TOKENS_FILTER_MODEL,
+                    Some("模型"),
+                    with_all(&filter.models, "模型"),
+                    TokenQuery::selection_value(&filter.model),
+                ),
+                select_compact(TOKENS_FILTER_RANGE, Some("时间"), ranges, &filter.range),
+                ViewNode::Spacer,
+            ],
+        )
     }
 
     /// 统计主体（带 id 的容器，补丁整块替换它）。

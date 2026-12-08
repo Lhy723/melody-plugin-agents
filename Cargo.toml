@@ -31,9 +31,8 @@ toml = "0.8"
 # / `PluginManifest` / `SettingsValues` 的唯一真源）。
 #
 # 用 git 依赖而不是 path 依赖：插件仓库要在 CI 的干净环境里独立构建，不能假设
-# 宿主的本地检出存在。跟随 `branch = "main"`：协议真源由宿主 main 分支推进，
-# 具体 commit 仍由 `Cargo.lock` 钉死，宿主改动协议后必须显式
-# `cargo update -p melody-plugin-api` 才能升级。
+# 宿主的本地检出存在。宿主 `melody-alpha` 的协议原语以 `main` 为唯一真源，
+# 宿主改动协议后必须显式 `cargo update -p melody-plugin-api` 才能升级。
 melody-plugin-api = { git = "https://github.com/Lhy723/melody-alpha", branch = "main" }
 
 [workspace.lints.rust]

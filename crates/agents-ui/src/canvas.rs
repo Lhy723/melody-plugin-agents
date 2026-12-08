@@ -10,7 +10,7 @@
 
 use agents_protocol::{ColorToken, DrawCmd, Point};
 
-use crate::model::{BoardCardVm, DayUsageVm};
+use crate::model::DayUsageVm;
 
 /// 柱状图最多画多少根柱子（再多的数据在 320px 宽的抽屉里也读不出来）。
 pub(crate) const MAX_BARS: usize = 60;
@@ -34,77 +34,6 @@ pub(crate) fn clamp(value: f32, max: f32) -> f32 {
 /// 画布尺寸是否可用（宿主要求 `> 0` 且有限，且不超过 8192）。
 fn usable(width: f32, height: f32) -> bool {
     width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0
-}
-
-/// 并行会话柱状图：每根柱子是一个会话的进度。
-///
-/// 空数据也会画出一条基线与一行说明，避免「画布一片空白」看起来像渲染失败。
-pub(crate) fn board_load_commands(cards: &[BoardCardVm], width: f32, height: f32) -> Vec<DrawCmd> {
-    if !usable(width, height) {
-        return Vec::new();
-    }
-    let mut commands = Vec::new();
-    let baseline_y = clamp(height - 2.0, height);
-    commands.push(DrawCmd::Line {
-        from: Point {
-            x: 0.0,
-            y: baseline_y,
-        },
-        to: Point {
-            x: width,
-            y: baseline_y,
-        },
-        color: ColorToken::Border,
-        width: 1.0,
-        hit_id: None,
-    });
-
-    let shown = cards.len().min(MAX_BARS);
-    let slot = if shown == 0 {
-        width
-    } else {
-        width / shown as f32
-    };
-    let bar_width = (slot - 2.0).max(1.0).min(width);
-    for (index, card) in cards.iter().take(shown).enumerate() {
-        let x = clamp(index as f32 * slot, width - bar_width);
-        let ratio = clamp(card.progress, 1.0);
-        let bar_height = (ratio * (height - 8.0)).max(1.0).min(height);
-        let y = clamp(baseline_y - bar_height, height);
-        let tone = match card.status {
-            crate::model::SessionStatus::Error => ColorToken::Danger,
-            crate::model::SessionStatus::WaitingApproval => ColorToken::Warning,
-            crate::model::SessionStatus::Running => ColorToken::Primary,
-            crate::model::SessionStatus::Idle => ColorToken::Muted,
-        };
-        commands.push(DrawCmd::Rect {
-            x,
-            y,
-            width: bar_width,
-            height: bar_height,
-            fill: Some(tone),
-            stroke: None,
-            corner_radius: 1.0,
-            hit_id: Some(format!("board-bar-{index}")),
-        });
-    }
-
-    let caption = if cards.is_empty() {
-        "当前没有运行中的会话".to_string()
-    } else {
-        format!("并行会话 {} 个", cards.len())
-    };
-    commands.push(DrawCmd::Text {
-        position: Point {
-            x: clamp(6.0, width),
-            y: clamp(14.0, height),
-        },
-        text: caption,
-        color: ColorToken::Muted,
-        size: 12.0,
-        hit_id: None,
-    });
-    commands
 }
 
 /// Token 趋势柱状图：每天一根柱子，高度按「输入 + 输出」归一化。
@@ -257,53 +186,9 @@ pub(crate) fn token_heatmap_commands(days: &[DayUsageVm], width: f32, height: f3
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::SessionStatus;
-
-    fn card(progress: f32) -> BoardCardVm {
-        BoardCardVm {
-            session_id: "s".to_string(),
-            title: "会话".to_string(),
-            agent_label: "Claude Code".to_string(),
-            status: SessionStatus::Running,
-            progress,
-            elapsed_label: "1 秒".to_string(),
-            ..BoardCardVm::default()
-        }
-    }
-
-    #[test]
-    fn empty_board_still_draws_a_baseline_and_caption() {
-        let commands = board_load_commands(&[], 320.0, 96.0);
-        assert!(commands.len() >= 2);
-        assert!(commands
-            .iter()
-            .any(|command| matches!(command, DrawCmd::Text { .. })));
-    }
-
-    #[test]
-    fn bar_geometry_stays_inside_the_canvas() {
-        let cards: Vec<BoardCardVm> = (0..40).map(|i| card(i as f32 / 40.0)).collect();
-        let commands = board_load_commands(&cards, 320.0, 96.0);
-        for command in &commands {
-            if let DrawCmd::Rect {
-                x,
-                y,
-                width,
-                height,
-                ..
-            } = command
-            {
-                assert!(*x >= 0.0 && *x <= 320.0, "x 越界：{x}");
-                assert!(*y >= 0.0 && *y <= 96.0, "y 越界：{y}");
-                assert!(*width > 0.0 && *width <= 320.0);
-                assert!(*height > 0.0 && *height <= 96.0);
-            }
-        }
-    }
 
     #[test]
     fn invalid_canvas_sizes_produce_no_commands() {
-        assert!(board_load_commands(&[card(0.5)], 0.0, 96.0).is_empty());
         assert!(token_trend_commands(&[], f32::NAN, 96.0).is_empty());
         assert!(token_heatmap_commands(&[], 320.0, -1.0).is_empty());
     }

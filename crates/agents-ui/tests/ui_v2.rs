@@ -45,6 +45,10 @@ fn select(id: &str, value: &str) -> UiEvent {
 
 /// 切到右栏「仓库」：中栏不再重复 代码 / 差异 / 仓库。
 fn open_right_repo(view: &mut agents_ui::AgentsView) {
+    // 管理页默认收起右栏；先点顶部图标展开，再选仓库标签。
+    if find(&view.render(), "right-tabs").is_none() {
+        let _ = view.handle(click("topnav-right-toggle"));
+    }
     let _ = view.handle(UiEvent::TabSelected {
         id: "right-tabs".to_string(),
         tab_id: "right-tab-repo".to_string(),
@@ -651,10 +655,7 @@ fn rendered_status_words_are_chinese_on_every_new_page() {
     }
 
     // 右抽屉的仓库页与设置里的自动化列表也走同一张映射表。
-    view.handle(UiEvent::TabSelected {
-        id: "right-tabs".to_string(),
-        tab_id: "right-tab-repo".to_string(),
-    });
+    open_right_repo(&mut view);
     let tree = rendered(&view);
     all.push_str(&flat_text(&tree));
     view.handle(UiEvent::TabSelected {

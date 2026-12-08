@@ -61,59 +61,55 @@ impl AgentsView {
             .filter(|path| !path.trim().is_empty())
             .unwrap_or_else(|| self.office_path.trim().to_string());
         let can_refresh = !refresh_path.trim().is_empty();
-        let top = hstack_wrap(vec![
-            ViewNode::Input {
-                id: OFFICE_PATH.to_string(),
-                value: self.office_path.clone(),
-                label: None,
-                placeholder: Some("Office / PDF 文件路径".to_string()),
-                secret: false,
-            },
-            ViewNode::Button {
-                id: OFFICE_PICK.to_string(),
-                label: "选择文件".to_string(),
-                style: agents_protocol::ButtonStyle::Ghost,
-                disabled: false,
-                icon: Some("folder-open".to_string()),
-                tooltip: Some("用系统选择器挑一个 Office / PDF / 图片".to_string()),
-                loading: false,
-                size: agents_protocol::ControlSize::Sm,
-            },
-            ViewNode::Button {
-                id: OFFICE_PREVIEW.to_string(),
-                label: "预览".to_string(),
-                style: agents_protocol::ButtonStyle::Secondary,
-                disabled: !can_preview,
-                icon: Some("eye".to_string()),
-                tooltip: Some("解析后在这里以 Markdown 或表格展示".to_string()),
-                loading: false,
-                size: agents_protocol::ControlSize::Sm,
-            },
-            ViewNode::Button {
-                id: OFFICE_NEW.to_string(),
-                label: "新建".to_string(),
-                style: agents_protocol::ButtonStyle::Ghost,
-                disabled: false,
-                icon: Some("plus".to_string()),
-                tooltip: Some("新建 .docx / .xlsx / .pptx".to_string()),
-                loading: false,
-                size: agents_protocol::ControlSize::Sm,
-            },
-            ViewNode::Button {
-                id: OFFICE_REFRESH.to_string(),
-                label: "刷新".to_string(),
-                style: agents_protocol::ButtonStyle::Ghost,
-                disabled: !can_refresh,
-                icon: Some("refresh-cw".to_string()),
-                tooltip: Some(if can_refresh {
-                    "重新解析当前文件（内容可能已被外部修改）".to_string()
-                } else {
-                    "先选一个文件或输入路径".to_string()
-                }),
-                loading: false,
-                size: agents_protocol::ControlSize::Sm,
-            },
-        ]);
+        // 工具条严格单行：输入框吃满剩余宽度，动作全是纯图标 + tooltip。
+        let pick = icon_button(OFFICE_PICK, "folder-open", "选择文件");
+        let preview = ViewNode::Button {
+            id: OFFICE_PREVIEW.to_string(),
+            label: String::new(),
+            style: agents_protocol::ButtonStyle::Secondary,
+            disabled: !can_preview,
+            icon: Some("eye".to_string()),
+            tooltip: Some("解析后在这里以 Markdown 或表格展示".to_string()),
+            loading: false,
+            size: agents_protocol::ControlSize::Sm,
+        };
+        let new_doc = icon_button(OFFICE_NEW, "plus", "新建 .docx / .xlsx / .pptx");
+        let refresh = ViewNode::Button {
+            id: OFFICE_REFRESH.to_string(),
+            label: String::new(),
+            style: agents_protocol::ButtonStyle::Ghost,
+            disabled: !can_refresh,
+            icon: Some("refresh-cw".to_string()),
+            tooltip: Some(if can_refresh {
+                "重新解析当前文件（内容可能已被外部修改）".to_string()
+            } else {
+                "先选一个文件或输入路径".to_string()
+            }),
+            loading: false,
+            size: agents_protocol::ControlSize::Sm,
+        };
+        let top = boxed(
+            OFFICE_TOOLBAR,
+            Spacing::Xs,
+            hstack_gap(
+                Spacing::Xs,
+                vec![
+                    ViewNode::Input {
+                        id: OFFICE_PATH.to_string(),
+                        value: self.office_path.clone(),
+                        label: None,
+                        placeholder: Some("Office / PDF 文件路径".to_string()),
+                        secret: false,
+                    },
+                    pick,
+                    preview,
+                    new_doc,
+                    refresh,
+                    icon_button(OFFICE_OPEN_SYSTEM, "external-link", "用系统应用打开"),
+                    ViewNode::Spacer,
+                ],
+            ),
+        );
 
         let mut right: Vec<ViewNode> = Vec::new();
         let sheets = self
@@ -148,37 +144,29 @@ impl AgentsView {
                 right.push(select(OFFICE_SHEET, Some("工作表"), options, &active_sheet));
             }
         }
-        right.push(hstack_wrap(vec![
-            ViewNode::Button {
-                id: OFFICE_OPEN_SYSTEM.to_string(),
-                label: "用系统应用打开".to_string(),
-                style: agents_protocol::ButtonStyle::Ghost,
-                // 解析器打不开的格式（透视表、宏）最终还是要交给原生应用。
-                disabled: refresh_path.trim().is_empty(),
-                icon: Some("external-link".to_string()),
-                tooltip: Some("交给系统默认应用，插件不再解析".to_string()),
-                loading: false,
-                size: agents_protocol::ControlSize::Sm,
-            },
-            ViewNode::Spacer,
-        ]));
-        right.push(self.build_office_body());
+        // 「用系统应用打开」只在顶部单行工具栏保留一个入口，避免同树重复 id。
+        right.push(fill_box(Spacing::None, self.build_office_body()));
         right.push(self.build_office_editor());
 
         ViewNode::VStack {
-            gap: agents_protocol::Spacing::Sm,
+            fill: true,
+            gap: agents_protocol::Spacing::Xs,
             align: agents_protocol::StackAlign::Stretch,
             justify: agents_protocol::StackJustify::Start,
             children: vec![
                 top,
                 ViewNode::Split {
+                    fill: true,
                     id: Some(OFFICE_SPLIT.to_string()),
                     direction: agents_protocol::SplitDirection::Horizontal,
                     // 并排只为「一边看一边读」，比例固定 55%，不提供拖拽 ——
                     // 拖拽只对持久化布局有意义，这里没有可存的列。
                     resizable: false,
-                    first: Box::new(self.build_office_messages()),
-                    second: Box::new(vstack_gap(agents_protocol::Spacing::Xs, right)),
+                    first: Box::new(fill_box(
+                        Spacing::None,
+                        scroll_fill(self.build_office_messages()),
+                    )),
+                    second: Box::new(vstack_fill(agents_protocol::Spacing::Xs, right)),
                     ratio: 0.55,
                 },
             ],
@@ -219,6 +207,9 @@ impl AgentsView {
             _ => "`#slide=1` 指定页码，第一行标题，其余为正文",
         };
         ViewNode::Box {
+            width: None,
+            max_height: None,
+            fill: false,
             context_menu: Vec::new(),
             id: Some(OFFICE_EDITOR.to_string()),
             padding: Spacing::Xs,

@@ -39,9 +39,84 @@ pub(crate) const SIDEBAR_SESSION_TREE: &str = "sidebar-session-tree";
 /// 侧栏：今日用量卡片。
 pub(crate) const SIDEBAR_USAGE: &str = "sidebar-usage";
 /// 侧栏：看板与待办入口。
-pub(crate) const SIDEBAR_BOARD: &str = "sidebar-board";
 /// 侧栏：重置布局（分栏比例 / 动态标签 / 持久化标签一起回到默认）。
 pub(crate) const SIDEBAR_RESET_LAYOUT: &str = "sidebar-reset-layout";
+
+// ── Wave 3 IDE 骨架 / 树行操作 ──────────────────────────────────────────────
+
+/// 左侧栏顶部刷新（重新拉取工作区与会话）。
+pub(crate) const SIDEBAR_REFRESH: &str = "sidebar-refresh";
+/// 顶部导航右侧「展开 / 收起右栏」。
+pub(crate) const TOP_NAV_RIGHT_TOGGLE: &str = "topnav-right-toggle";
+/// 右栏头部的「收起右栏」。
+pub(crate) const RIGHT_COLLAPSE: &str = "right-collapse";
+/// 右栏头部容器（Tabs + 收起按钮）。
+pub(crate) const RIGHT_HEADER: &str = "right-header";
+/// 右栏文件页：新建文件 / 新建目录 / 刷新。
+pub(crate) const RIGHT_FILE_NEW: &str = "right-file-new";
+pub(crate) const RIGHT_FILE_NEW_DIR: &str = "right-file-new-dir";
+pub(crate) const RIGHT_FILES_REFRESH: &str = "right-files-refresh";
+/// 右栏文件页的头 / 过滤行 / 仓库页头。
+pub(crate) const RIGHT_FILES_HEADER: &str = "right-files-header";
+pub(crate) const RIGHT_FILE_FILTER_ROW: &str = "right-file-filter-row";
+pub(crate) const RIGHT_REPO_HEADER: &str = "right-repo-header";
+/// 中间区仓库页的头容器。
+pub(crate) const REPO_PAGE_HEADER: &str = "repo-page-header";
+/// 看板页头与「待处理」列。
+pub(crate) const BOARD_HEADER: &str = "board-header";
+pub(crate) const BOARD_COLUMN_TODO: &str = "board-column-todo";
+pub(crate) const BOARD_TODO_CARD_PREFIX: &str = "board-todo-card-";
+/// 统计页头 / 单行筛选条。
+pub(crate) const TOKENS_HEADER: &str = "tokens-header";
+pub(crate) const TOKENS_FILTER_ROW: &str = "tokens-filter-row";
+/// 自动化页：头 / 左右栏 / 列表选中 / 启停按钮。
+pub(crate) const AUTOMATIONS_HEADER: &str = "automations-header";
+pub(crate) const AUTOMATIONS_SPLIT: &str = "automations-split";
+pub(crate) const AUTOMATIONS_LIST: &str = "automations-list";
+/// 详情栏的「立即运行」：与左列表行内按钮区分 id，避免同树重复。
+pub(crate) const AUTOMATION_DETAIL_RUN_PREFIX: &str = "automation-detail-run-";
+pub(crate) const AUTOMATION_DETAIL_HISTORY_PREFIX: &str = "automation-detail-history-";
+pub(crate) const AUTOMATION_DETAIL_EDIT_PREFIX: &str = "automation-detail-edit-";
+pub(crate) const AUTOMATION_DETAIL_DELETE_PREFIX: &str = "automation-detail-delete-";
+pub(crate) const AUTOMATIONS_DETAIL: &str = "automations-detail";
+pub(crate) const AUTOMATION_SELECT_PREFIX: &str = "automation-select-";
+pub(crate) const AUTOMATION_TOGGLE_BTN_PREFIX: &str = "automation-toggle-btn-";
+/// 预览页单行工具栏。
+pub(crate) const OFFICE_TOOLBAR: &str = "office-toolbar";
+/// 浏览器页单行工具栏与子标签条。
+pub(crate) const BROWSER_HEADER: &str = "browser-header";
+pub(crate) const BROWSER_SUBTABS: &str = "browser-subtabs";
+/// 委托页：头 / 父会话 / 子会话跳转。
+pub(crate) const DELEGATIONS_HEADER: &str = "delegations-header";
+pub(crate) const DELEGATION_JUMP_PARENT_PREFIX: &str = "delegation-jump-parent-";
+pub(crate) const DELEGATION_JUMP_CHILD_PREFIX: &str = "delegation-jump-child-";
+/// 终端抽屉的折叠 / 展开。
+pub(crate) const TERMINAL_TOGGLE: &str = "terminal-toggle";
+/// 对话页会话头的标签开关。
+pub(crate) const CONV_TAGS_TOGGLE: &str = "conv-tags-toggle";
+/// 对话页委托卡片的收起 / 展开。
+pub(crate) const CONV_DELEGATIONS_TOGGLE: &str = "conv-delegations-toggle";
+
+/// 树节点行尾动作 id（宿主回 `TreeNodeAction.action_id`）。
+pub(crate) const TREE_ACTION_NEW_SESSION: &str = "new-session";
+pub(crate) const TREE_ACTION_PIN: &str = "pin";
+pub(crate) const TREE_ACTION_UNPIN: &str = "unpin";
+pub(crate) const TREE_ACTION_CLOSE_SESSION: &str = "close-session";
+pub(crate) const TREE_ACTION_REVEAL: &str = "reveal";
+pub(crate) const TREE_ACTION_REMOVE_WORKSPACE: &str = "remove-workspace";
+pub(crate) const TREE_ACTION_FILE_NEW: &str = "file-new";
+pub(crate) const TREE_ACTION_FILE_NEW_DIR: &str = "file-new-dir";
+pub(crate) const TREE_ACTION_FILE_RENAME: &str = "file-rename";
+pub(crate) const TREE_ACTION_FILE_DELETE: &str = "file-delete";
+
+/// 会话 / 工作区树右键菜单项 id。
+pub(crate) const CTX_NEW_SESSION: &str = "ctx-new-session";
+pub(crate) const CTX_REVEAL_WORKSPACE: &str = "ctx-reveal-workspace";
+pub(crate) const CTX_REMOVE_WORKSPACE: &str = "ctx-remove-workspace";
+pub(crate) const CTX_POPOUT_SESSION: &str = "ctx-popout-session";
+pub(crate) const CTX_FORK_SESSION: &str = "ctx-fork-session";
+pub(crate) const CTX_DELETE_SESSION: &str = "ctx-delete-session";
+pub(crate) const CTX_PIN_SESSION: &str = "ctx-pin-session";
 /// 侧栏：工作区分组节点前缀。
 pub(crate) const SIDEBAR_GROUP_PREFIX: &str = "sidebar-group-";
 /// 侧栏：会话节点前缀。
@@ -53,6 +128,8 @@ pub(crate) const CONTENT_VSPLIT: &str = "content-vsplit";
 pub(crate) const CONTENT_HSPLIT: &str = "content-hsplit";
 /// 主区：中间标签页。
 pub(crate) const CENTER_TABS: &str = "center-tabs";
+/// 骨架顶部导航条（7 个主视图 Tab + 右栏开关）。
+pub(crate) const TOP_NAV: &str = "top-nav";
 /// 主区：中间区域的通知条。
 pub(crate) const CENTER_NOTICES: &str = "center-notices";
 /// 主区：单条通知的关闭按钮前缀（后接通知 id，含 `notice-` 前缀之外的部分）。

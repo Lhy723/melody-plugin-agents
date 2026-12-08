@@ -1664,7 +1664,7 @@ pub fn board_column_options() -> Vec<ViewSelectOption> {
 }
 
 /// 默认看板列数。
-pub const DEFAULT_BOARD_COLUMNS: u8 = 3;
+pub const DEFAULT_BOARD_COLUMNS: u8 = 4;
 
 /// 拉取请求的合并方式（值必须与 daemon 的 `merge` / `squash` / `rebase` 对齐）。
 pub fn merge_method_options() -> Vec<ViewSelectOption> {
